@@ -7,7 +7,7 @@ exclude = ["fuzz"]  # cargo-fuzz 独立 crate（需 nightly，E-7）
 members = ["crates/store", "crates/core", "crates/claude", "crates/codex", "crates/gemini", "crates/ilink", "crates/wecom", "crates/feishu", "crates/relay", "crates/web", "crates/localterm"]
 
 [workspace.package]
-version = "1.45.0"
+version = "1.45.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -69,7 +69,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
 toml = "1"
-# 敏感输入关回显（P3-f，code-review v14；bin 经 workspace 引用）。
+# 敏感输入关回显（P3-f，code-review v13；bin 经 workspace 引用）。
 rpassword = "7"
 # RUSTSEC-2024-0437：默认特性的 protobuf 2.28 有递归崩溃漏洞，我们只用文本
 # 格式指标（registry/text encoding），关掉 protobuf 导出器特性即可移除该依赖。
@@ -144,7 +144,7 @@ serde = { workspace = true }
 # join 向导：config.toml 合并写入（toml::Table 反序列化-改-序列化保形）。
 toml = { workspace = true }
 reqwest = { workspace = true }
-# setup 向导 / login wecom 的敏感输入关回显（P3-f，code-review v14）——
+# setup 向导 / login wecom 的敏感输入关回显（P3-f，code-review v13）——
 # 终端 termios 由 rpassword 处理；非 TTY（管道）由调用方回退 read_line。
 rpassword = { workspace = true }
 # rustls 0.23 需显式安装 CryptoProvider（process-level）；飞书 open-lark 走 rustls TLS。

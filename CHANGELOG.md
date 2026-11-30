@@ -2,6 +2,18 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.45.1] — 2026-12-01
+
+> 无产品行为变更的工程健康版本：注释引用治理 + 前端测试进 CI。
+
+### Changed
+- **web-ui 测试进 CI**：新增 `web-ui` job——`npm ci` → tsc 类型检查 → vitest（node 24 LTS）。此前前端 26 个测试文件 / 1049 条用例只有本地手跑，CI 零覆盖
+- **注释轮次引用治理**：根 Cargo.toml、ci.yml、fuzz.yml 注释里悬空的 `code-review v14` 引用改指 v13（v14 修复批真实存在过，但 `CODE_REVIEW_v14.md` 从未落盘归档；归档后子 crate 注释与 CHANGELOG 的历史指称再统一回 v14，见下「已知遗留」）
+- **check_docs.sh 新增断言**：Cargo.toml 注释中 `code[-_ ]review` 形态的轮次引用编号不得超过 docs/ 下最大编号（历史指称允许 ≤）——文档漏归档类的漂移从静默过 CI 变为显式拦截
+
+### 已知遗留
+- 子 crate（feishu/wecom/ilink）Cargo.toml 注释仍是 v14 历史指称、CHANGELOG 历史条目含 v14 记载：待 `CODE_REVIEW_v14.md` 正式归档后统一，本轮不改历史记录
+
 ## [1.45.0] — 2026-11-30
 
 > 驾驶舱现在能回答 agent 的提问了。Claude Code 调 `AskUserQuestion` 时，网页驾驶舱此前把它当成
