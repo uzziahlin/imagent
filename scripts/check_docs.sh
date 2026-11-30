@@ -19,7 +19,10 @@
 #   2. review 轮次：docs/ 下最大编号的 CODE_REVIEW_vN.md（只看 docs/ 根，
 #      docs/internal/ 是历史归档）
 #      ← CLAUDE.md 同行含 CODE_REVIEW 且含「当前」的 vN；
-#      ← README.md 同行含「最新一轮」的 CODE_REVIEW_vN。
+#      ← README.md 同行含「最新一轮」的 CODE_REVIEW_vN；
+#      ← Cargo.toml 注释里 code[-_ ]review 形态的 vN（历史指称，允许 ≤ 最大
+#        编号；引用 docs/ 不存在的轮次——修复批注释先于文档落盘/文档漏归档——
+#        在此拦截）。
 #   3. 版本号：Cargo.toml [workspace.package] version
 #      ← README.md「当前版本 / 当前 release / 当前稳定版」后的 vX.Y.Z。
 #        取舍说明：本仓 README 的既定写法是「以 CHANGELOG.md 最新版本为准」
@@ -161,6 +164,24 @@ while IFS= read -r numbered; do
         fi
     fi
 done < <(grep -n '' README.md)
+
+# Cargo.toml 注释的轮次指称是历史归属（该依赖出自哪轮修复批），允许 ≤ 最大编号
+# ——与 CLAUDE.md/README 的「当前指称」不同，不要求 == MAX_REVIEW。大小写与
+# 连字符/下划线变体一并覆盖（仓库现有两种写法：CODE_REVIEW_v13、code-review v13）。
+while IFS= read -r numbered; do
+    no=${numbered%%:*}
+    line=${numbered#*:}
+    # `|| true`：无匹配时 grep 退出 1，pipefail + set -e 会误杀（合法的「本行无指称」）。
+    # grep -o 逐匹配一行，再对每行取末尾 vN 的数字——不能把匹配串交给 for 分词：
+    # `code-review v13` 含空格，按 IFS 拆开后前缀词会被 ${ref##*[Vv]} 剥成垃圾。
+    nums=$(printf '%s' "$line" | grep -oiE 'code[-_ ]review[-_ ]?v[0-9]+' \
+        | sed -E 's/.*[Vv]//' || true)
+    for n in $nums; do
+        if [ "$n" -gt "$MAX_REVIEW" ]; then
+            err "Cargo.toml:$no 注释引用 code-review v$n 超过 docs/ 下最大编号 CODE_REVIEW_v$MAX_REVIEW.md（轮次文档未落盘？）：$line"
+        fi
+    done
+done < <(grep -n '' Cargo.toml)
 
 # ---------------------------------------------------------------------------
 # 规则 3：README「当前版本 vX.Y.Z」= Cargo.toml [workspace.package] version
