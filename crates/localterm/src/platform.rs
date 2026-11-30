@@ -989,6 +989,7 @@ mod tests {
                 message: None,
                 raw_text: None,
                 cancelled: false,
+                answers: None,
             },
         )
         .await

@@ -151,6 +151,7 @@ pub fn fixed_reply(mode: PermissionMode) -> PermissionReply {
             message: None,
             raw_text: None,
             cancelled: false,
+            answers: None,
         },
         PermissionMode::Deny => PermissionReply {
             allow: false,
@@ -158,6 +159,7 @@ pub fn fixed_reply(mode: PermissionMode) -> PermissionReply {
             message: Some("denied by imagent permission_mode=deny".into()),
             raw_text: None,
             cancelled: false,
+            answers: None,
         },
         // Off / Ask 不应走固定策略；兜底 deny。
         _ => PermissionReply {
@@ -166,6 +168,7 @@ pub fn fixed_reply(mode: PermissionMode) -> PermissionReply {
             message: Some("imagent permission mode does not allow".into()),
             raw_text: None,
             cancelled: false,
+            answers: None,
         },
     }
 }
@@ -214,6 +217,7 @@ pub fn handle_request(
                     message: Some("ask/off not handled in pure handler".into()),
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 }
             };
             let input = req
@@ -256,7 +260,9 @@ pub fn extract_call_args(req: &Value) -> (String, Value) {
 ///
 /// 协议（一行 JSON 请求 / 一行 JSON 回复）：
 /// - 请求：`{ "conv_id": "...", "request_id": "...", "tool_name": "...", "input": {...} }`
-/// - 回复：`{ "allow": bool, "message": null|string }`
+/// - 回复：`{ "allow": bool, "message": null|string, "answers"?: [...] }`——`answers`
+///   （v1.45）是 AskUserQuestion 的结构化答案（形状见 [`crate::question`]），
+///   缺席于普通审批的回复；解析见 [`parse_socket_reply`]。
 pub async fn ask_via_socket(
     sock: &str,
     conv_id: &str,
@@ -315,18 +321,39 @@ pub async fn ask_via_socket(
     }
     let v: Value = serde_json::from_str(buf.trim())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("parse reply: {e}")))?;
-    let allow = v.get("allow").and_then(|a| a.as_bool()).unwrap_or(false);
-    let message = v
-        .get("message")
-        .and_then(|m| m.as_str())
-        .map(|s| s.to_string());
-    Ok(PermissionReply {
-        allow,
+    Ok(parse_socket_reply(&v))
+}
+
+/// 权限 socket 回复行 → [`PermissionReply`]（纯函数，便于单测）：`allow` 缺失 /
+/// 非 bool 按 false；`message` 缺失 / 非字符串按 None。v1.45 起 `answers` 键：
+/// 存在且通过 [`crate::question::parse_answer_entries`] 校验 → `answers: Some(..)`；
+/// 存在但不合规 → warn 并按 None 处理（调用方退回 deny + message 的既有兜底，
+/// fail-closed）；缺席 → None。
+pub(crate) fn parse_socket_reply(v: &Value) -> PermissionReply {
+    let answers = match v.get("answers") {
+        None => None,
+        Some(raw) => match crate::question::parse_answer_entries(raw) {
+            Some(entries) => Some(entries),
+            None => {
+                warn!(
+                    target: "imagent::mcp",
+                    "权限 socket 回复的 answers 不合规，按无结构化答案处理"
+                );
+                None
+            }
+        },
+    };
+    PermissionReply {
+        allow: v.get("allow").and_then(|a| a.as_bool()).unwrap_or(false),
         always: false,
-        message,
+        message: v
+            .get("message")
+            .and_then(|m| m.as_str())
+            .map(|s| s.to_string()),
         raw_text: None,
         cancelled: false,
-    })
+        answers,
+    }
 }
 
 /// `kind = "bitable"` 的 socket roundtrip（T12 数据面）：op + 可选 fields →
@@ -572,6 +599,7 @@ pub async fn run_mcp_server(
                     message: Some(format!("imagent socket error: {e}")),
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             };
             let result = build_call_response(&reply, &input);
@@ -1334,6 +1362,7 @@ mod tests {
             message: None,
             raw_text: None,
             cancelled: false,
+            answers: None,
         };
         let resp = build_call_response(&reply, &json!({"command": "ls"}));
         let text = resp["content"][0]["text"].as_str().unwrap();
@@ -1351,6 +1380,7 @@ mod tests {
             message: Some("nope".into()),
             raw_text: None,
             cancelled: false,
+            answers: None,
         };
         let resp = build_call_response(&reply, &json!({}));
         let text = resp["content"][0]["text"].as_str().unwrap();
@@ -1524,6 +1554,151 @@ mod tests {
         assert_eq!(req["op"], "append_row");
         assert_eq!(req["fields"]["任务"], "巡检");
         assert_eq!(req["fields"]["状态"], "通过");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// v1.45：权限 socket 回复行解析（`answers` 键）与 ask_via_socket 端到端透传。
+#[cfg(test)]
+mod permission_reply_parse_tests {
+    use super::*;
+    use crate::question::AnswerEntry;
+
+    fn entry(question: &str, header: &str, answers: &[&str]) -> AnswerEntry {
+        AnswerEntry {
+            question: question.into(),
+            header: header.into(),
+            answers: answers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 纯函数：answers 缺席 → None；合规 → Some（trim / 去重）；存在但不合规
+    /// （题面重复 / 非数组 / null / 字段缺失）→ None。allow / message 的既有
+    /// 宽松口径不变。
+    #[test]
+    fn parse_socket_reply_answers_shapes() {
+        // 既有口径。
+        let r = parse_socket_reply(&json!({}));
+        assert!(!r.allow && r.message.is_none() && r.answers.is_none());
+        let r = parse_socket_reply(&json!({"allow": "yes", "message": 42}));
+        assert!(!r.allow && r.message.is_none());
+        let r = parse_socket_reply(&json!({"allow": true, "message": "x"}));
+        assert!(r.allow && r.message.as_deref() == Some("x") && r.answers.is_none());
+
+        // 合规。
+        let r = parse_socket_reply(&json!({
+            "allow": false, "message": "用户选择：a",
+            "answers": [{"question": " Q ", "header": "环境", "answers": [" a ", "a"]}],
+        }));
+        assert_eq!(
+            r.answers,
+            Some(vec![entry("Q", "环境", &["a"])]),
+            "trim 并去重保序"
+        );
+        assert!(!r.allow && !r.always && !r.cancelled);
+
+        // 存在但不合规 → None（fail-closed：调用方退回 deny + message）。
+        for bad in [
+            json!({"allow": false, "answers": null}),
+            json!({"allow": false, "answers": "x"}),
+            json!({"allow": false, "answers": []}),
+            json!({"allow": false, "answers": [{"question": "Q"}]}),
+            json!({"allow": false, "answers": [{"question": "Q", "answers": ["a"]}, {"question": "Q", "answers": ["b"]}]}),
+        ] {
+            assert!(parse_socket_reply(&bad).answers.is_none(), "应判负: {bad}");
+        }
+    }
+
+    /// 端到端（mock 主进程）：回复行带合规 `answers` → 调用方拿到 `answers`；
+    /// 不合规 / 缺席 → None；请求行形状不变（token / conv_id / request_id /
+    /// tool_name / input）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ask_via_socket_passes_answers_through() {
+        let dir = std::env::temp_dir().join(format!("imagent-mcp-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("permission.token"), "tok-ask\n").unwrap();
+        let sock_path = dir.join("permission.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let captured = tokio::spawn(async move {
+            async fn serve_once(s: &mut UnixStream, reply: &str) -> (String, String) {
+                let mut lr = BufReader::new(s);
+                let mut token_line = String::new();
+                lr.read_line(&mut token_line).await.unwrap();
+                let mut req_line = String::new();
+                lr.read_line(&mut req_line).await.unwrap();
+                lr.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                lr.get_mut().flush().await.unwrap();
+                (token_line, req_line)
+            }
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let first = serve_once(
+                &mut s1,
+                concat!(
+                    r#"{"allow":false,"message":"用户选择：国服生产（cn）","#,
+                    r#""answers":[{"question":"Q","answers":["国服生产（cn）","国服生产（cn）"]}]}"#,
+                    "\n",
+                ),
+            )
+            .await;
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let second = serve_once(
+                &mut s2,
+                concat!(
+                    r#"{"allow":false,"message":"用户选择：x","#,
+                    r#""answers":[{"question":"Q","answers":["a"]},{"question":"Q","answers":["b"]}]}"#,
+                    "\n",
+                ),
+            )
+            .await;
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let third =
+                serve_once(&mut s3, "{\"allow\":false,\"message\":\"用户选择：y\"}\n").await;
+            (first, second, third)
+        });
+
+        let sock = sock_path.to_string_lossy().into_owned();
+        async fn ask(sock: &str, id: &str) -> io::Result<PermissionReply> {
+            ask_via_socket(
+                sock,
+                "feishu:ou_x",
+                id,
+                "AskUserQuestion",
+                &json!({"questions": [{"question": "Q"}]}),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        }
+
+        let reply = ask(&sock, "p-1").await.expect("socket 层应成功");
+        assert!(!reply.allow);
+        assert_eq!(reply.message.as_deref(), Some("用户选择：国服生产（cn）"));
+        assert_eq!(
+            reply.answers,
+            Some(vec![entry("Q", "", &["国服生产（cn）"])]),
+            "answers 透传（重复值去重）"
+        );
+
+        // 不合规（题面重复）→ answers None，message 照旧。
+        let reply = ask(&sock, "p-2").await.expect("socket 层应成功");
+        assert!(reply.answers.is_none(), "不合规 answers 按 None 处理");
+        assert_eq!(reply.message.as_deref(), Some("用户选择：x"));
+
+        // 缺席 → None（普通审批的回复行）。
+        let reply = ask(&sock, "p-3").await.expect("socket 层应成功");
+        assert!(reply.answers.is_none());
+        assert_eq!(reply.message.as_deref(), Some("用户选择：y"));
+
+        let ((token_line, req_line), (token2, _), (token3, _)) = captured.await.unwrap();
+        assert_eq!(token_line.trim(), "tok-ask", "首行必须是握手 token");
+        assert_eq!((token2.trim(), token3.trim()), ("tok-ask", "tok-ask"));
+        let req: Value = serde_json::from_str(req_line.trim()).unwrap();
+        assert_eq!(req["conv_id"], "feishu:ou_x");
+        assert_eq!(req["request_id"], "p-1");
+        assert_eq!(req["tool_name"], "AskUserQuestion");
+        assert_eq!(req["input"]["questions"][0]["question"], "Q");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

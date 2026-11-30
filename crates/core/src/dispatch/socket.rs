@@ -247,11 +247,7 @@ impl Dispatcher {
     #[cfg(unix)]
     async fn write_permission_reply(stream: &mut tokio::net::UnixStream, reply: PermissionReply) {
         use tokio::io::AsyncWriteExt;
-        let resp = serde_json::json!({
-            "allow": reply.allow,
-            "message": reply.message,
-        });
-        let mut out = resp.to_string();
+        let mut out = permission_reply_line(&reply);
         out.push('\n');
         let _ = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let _ = stream.write_all(out.as_bytes()).await;
@@ -961,6 +957,7 @@ impl Dispatcher {
                     message: Some("auto-allowed: tool not in approval_tools".into()),
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -989,6 +986,7 @@ impl Dispatcher {
                     ),
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1045,6 +1043,7 @@ impl Dispatcher {
                         message: Some("send_text failed: IM 不可达".into()),
                         raw_text: None,
                         cancelled: false,
+                        answers: None,
                     },
                 )
                 .await;
@@ -1099,6 +1098,7 @@ impl Dispatcher {
                     message: Some("permission router dropped".into()),
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 }
             }
             super::AskWaitOutcome::TimedOut => {
@@ -1144,12 +1144,40 @@ impl Dispatcher {
                     )),
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 }
             }
         };
         // 写回 socket（一行 JSON）。
         Self::write_permission_reply(&mut stream, reply).await;
     }
+}
+
+/// 权限 socket 回复行的序列化形状（不带 cfg(unix)：纯函数，任何平台都可单测）。
+/// struct 序列化保证键序 `allow, message, answers`——`serde_json::json!` 的对象
+/// 字面量按 `serde_json::Map` 的迭代序输出，未启用 preserve_order 的构建里是
+/// 字母序，会把 `answers` 排到 `message` 之前。
+#[derive(serde::Serialize)]
+struct PermissionReplyLine<'a> {
+    allow: bool,
+    message: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    answers: Option<&'a [crate::question::AnswerEntry]>,
+}
+
+/// 权限 socket 回复行（一行 JSON，不含换行）：
+/// `{"allow":bool,"message":null|string}`；v1.45 起回复带结构化答案时追加
+/// `"answers":[…]`（[`PermissionReply::answers`] 为 None 时不带键——普通审批的
+/// 回复行与 v1.44 逐字节一致）。
+pub(crate) fn permission_reply_line(reply: &PermissionReply) -> String {
+    // bool / Option<String> / Option<&[AnswerEntry]>，序列化不可失败；万一失败
+    // 产出空行，对端解析失败按 Err → deny（fail-closed）。
+    serde_json::to_string(&PermissionReplyLine {
+        allow: reply.allow,
+        message: &reply.message,
+        answers: reply.answers.as_deref(),
+    })
+    .unwrap_or_default()
 }
 
 /// socket 请求的 kind 分类（纯函数，便于单测）：ask=终端问答、notify=单向通知、
@@ -1349,5 +1377,99 @@ mod v8_tests {
         ] {
             assert!(mode.needs_socket(), "{mode:?} 应走询问链路");
         }
+    }
+}
+
+/// v1.45：权限 socket 回复行的逐字节形态。
+#[cfg(test)]
+mod permission_reply_line_tests {
+    use super::*;
+    use crate::question::{encode_answer_text, AnswerEntry};
+
+    fn reply(allow: bool, message: Option<&str>) -> PermissionReply {
+        PermissionReply {
+            allow,
+            always: false,
+            message: message.map(String::from),
+            raw_text: None,
+            cancelled: false,
+            answers: None,
+        }
+    }
+
+    fn entry(question: &str, header: &str, answers: &[&str]) -> AnswerEntry {
+        AnswerEntry {
+            question: question.into(),
+            header: header.into(),
+            answers: answers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 不带结构化答案（普通审批 / 自动放行 / 超时 / 取消）：与 v1.44 逐字节一致、
+    /// 不出现 answers 键。对照基准 = v1.44 的 `json!` 行原样重算。
+    #[test]
+    fn permission_reply_line_without_answers_is_byte_identical() {
+        fn legacy(allow: bool, message: Option<&str>) -> String {
+            serde_json::json!({ "allow": allow, "message": message }).to_string()
+        }
+        for (allow, message) in [
+            (true, None),
+            (false, None),
+            (false, Some("denied by user reply: n")),
+            (true, Some("auto-allowed: tool not in approval_tools")),
+            (false, Some("permission ask timed out after 900s")),
+            (false, Some("引号\" 反斜杠\\ 换行\n")),
+        ] {
+            let got = permission_reply_line(&reply(allow, message));
+            assert_eq!(
+                got,
+                legacy(allow, message),
+                "allow={allow} message={message:?}"
+            );
+            assert!(!got.contains("answers"), "{got}");
+        }
+        assert_eq!(
+            permission_reply_line(&reply(true, None)),
+            r#"{"allow":true,"message":null}"#
+        );
+        assert_eq!(
+            permission_reply_line(&reply(false, Some("用户选择：先做数据库迁移"))),
+            r#"{"allow":false,"message":"用户选择：先做数据库迁移"}"#
+        );
+    }
+
+    /// 带结构化答案：键序 `allow, message, answers`（answers 恒在末尾），answers
+    /// 条目键序 `question, header, answers`、header 为空省略键。
+    #[test]
+    fn permission_reply_line_with_answers_key_order() {
+        let text = encode_answer_text(&[entry("要查哪个环境的日志？", "", &["国服生产（cn）"])]);
+        let r = parse_reply(&text);
+        assert_eq!(
+            permission_reply_line(&r),
+            concat!(
+                r#"{"allow":false,"message":"用户选择：国服生产（cn）","#,
+                r#""answers":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}]}"#,
+            )
+        );
+        let r = parse_reply(&encode_answer_text(&[
+            entry("要查哪个环境的日志？", "环境", &["国服生产（cn）"]),
+            entry("跑哪些检查？", "检查项", &["单测", "性能回归"]),
+        ]));
+        assert_eq!(
+            permission_reply_line(&r),
+            concat!(
+                r#"{"allow":false,"message":"用户选择：环境=国服生产（cn）；检查项=单测、性能回归","#,
+                r#""answers":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]},"#,
+                r#"{"question":"跑哪些检查？","header":"检查项","answers":["单测","性能回归"]}]}"#,
+            )
+        );
+        // 经 mcp 侧解析后还原为同一份 answers（socket 两侧形状一致）。
+        let line = permission_reply_line(&r);
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            crate::mcp::parse_socket_reply(&v).answers,
+            r.answers,
+            "解析失败说明两侧形状不一致: {line}"
+        );
     }
 }

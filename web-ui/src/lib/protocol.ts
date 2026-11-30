@@ -126,6 +126,13 @@
 //   e2e_close（封在 enc 里的 `{"v":1,"type":"e2e_close"}`）在 pagehide 时对每台
 //   已加密机器各发一帧，通知网关回收本标签页的会话密钥（多标签页并存的修复
 //   在网关侧：每个登录会话保留多把密钥；SPA 不选主）。
+// - v1.45 驾驶舱问题卡：Claude Code 的 AskUserQuestion 经权限请求到达网关时，
+//   approval_request / approvals 条目可选携带 questions[{header, question,
+//   multiSelect, options[{label, description}]}]（网关仅在该工具的 input 解析
+//   成功时携带；缺席 = 通用审批面板，旧行为不变）。SPA 渲染成问题卡，以
+//   approval_response{decision:"answer", answers:[{question, header?, answers}]}
+//   回答——未答的题不出现在数组里；decision 为其它值时帧字节与此前完全一致。
+//   网关回 approval_resolved{decision:"answered", message:<答案摘要>}。
 
 export const PROTOCOL_VERSION = 1;
 
@@ -338,7 +345,212 @@ export type MessageFrame = {
   clientId?: string;
 };
 
+// ---------------------------------------------------------------------------
+// v1.45 驾驶舱问题卡（Claude Code 的 AskUserQuestion；契约见头注）：类型、形状
+// 校验与作答纯函数。帧侧只扩展字段，不新增帧类型。
+// ---------------------------------------------------------------------------
+
+export type QuestionOption = {
+  label: string;
+  /** 可空串。 */
+  description: string;
+};
+
+/** approval_request / approvals 条目的可选 questions 段元素（字段名与网关
+ *  Question 结构体逐字一致；四个键恒在——网关下发的是结构体序列化）。 */
+export type Question = {
+  /** 小标题；可空串（渲染层非空才显示）。 */
+  header: string;
+  question: string;
+  /** true = 多选（答案 ≥1 项）；false = 单选（答案恰 1 项）。 */
+  multiSelect: boolean;
+  /** 可空数组（纯自由输入的题）。 */
+  options: QuestionOption[];
+};
+
+/** 一道题的答案条目（浏览器 → 网关 → core → 后端全程同一形状）：question 是
+ *  题面原文（与 Question.question 精确匹配）；header 可选、只用于人读摘要；
+ *  answers 每项 trim 后非空，单选 1 项、多选 ≥1 项。键序 question, header,
+ *  answers（header 非空才带）。 */
+export type AnswerEntry = {
+  question: string;
+  header?: string;
+  answers: string[];
+};
+
+/** 上限（契约 §1，与网关 core 的 question 模块同值）。字符数一律按 Unicode 码点
+ *  计（对齐 Rust chars().count()；JS length 是 UTF-16 码元，emoji 会算 2）。 */
+export const MAX_QUESTIONS = 8;
+export const MAX_OPTIONS = 16;
+export const MAX_ANSWERS_PER_QUESTION = 16;
+export const HEADER_MAX_CHARS = 64;
+export const QUESTION_MAX_CHARS = 4000;
+export const LABEL_MAX_CHARS = 300;
+export const DESCRIPTION_MAX_CHARS = 2000;
+export const ANSWER_MAX_CHARS = 500;
+
+const charCount = (s: string): number => Array.from(s).length;
+
+/** trim 后非空且码点数 ≤ max（question / label / 答案项同规）。 */
+const trimmedTextOk = (v: unknown, max: number): boolean =>
+  typeof v === "string" && v.trim() !== "" && charCount(v.trim()) <= max;
+
+/** 可空的受限文本（header / description）：字符串且 trim 后码点数 ≤ max。 */
+const boundedTextOk = (v: unknown, max: number): boolean =>
+  typeof v === "string" && charCount(v.trim()) <= max;
+
+const questionOptionOk = (o: unknown): boolean => {
+  if (typeof o !== "object" || o === null) {
+    return false;
+  }
+  const r = o as Record<string, unknown>;
+  return trimmedTextOk(r.label, LABEL_MAX_CHARS) && boundedTextOk(r.description, DESCRIPTION_MAX_CHARS);
+};
+
+const questionOk = (q: unknown): boolean => {
+  if (typeof q !== "object" || q === null) {
+    return false;
+  }
+  const r = q as Record<string, unknown>;
+  return (
+    boundedTextOk(r.header, HEADER_MAX_CHARS) &&
+    trimmedTextOk(r.question, QUESTION_MAX_CHARS) &&
+    typeof r.multiSelect === "boolean" &&
+    Array.isArray(r.options) &&
+    r.options.length <= MAX_OPTIONS &&
+    r.options.every(questionOptionOk)
+  );
+};
+
+/** v1.45 approval_request / approvals 条目的可选 questions 段：条目数、各字段
+ *  类型与上限同网关解析 AskUserQuestion input 的规则，但**不截断**——网关已截断
+ *  过，到前端还超限说明帧可疑，整帧拒收。
+ *
+ *  缺失 / 类型错同样判畸形，不回落网关解析时的缺省值（header 缺失当 ""、
+ *  options 缺失当空……）：那是网关面对模型产出的 input 时的宽容；本函数是布尔
+ *  谓词，放行的帧原样进 reducer 与渲染层，一个非字符串的 header 或缺席的
+ *  options 放过去就是一个类型对不上的 Question。网关下发的是 Question 结构体
+ *  的序列化（四个键恒在、类型恒对），严格在这里换不来兼容性，只消掉风险。 */
+export function questionsOk(v: unknown): v is Question[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_QUESTIONS) {
+    return false;
+  }
+  return v.every(questionOk);
+}
+
+/** v1.45 approval_response{decision:"answer"} 的 answers 载荷（出站前的最后一道
+ *  形状闸；与网关校验入站 answers 同规则——不合规的帧网关整帧丢弃，用户却以为
+ *  已答）：条目数 1..MAX_QUESTIONS；每条目 question trim 后非空、header 可选
+ *  字符串、answers 1..MAX_ANSWERS_PER_QUESTION 且每项 trim 后非空 ≤ 上限；各条目
+ *  的 question 互不相同。不要求去重（网关侧重复值去重保序、不判负）。 */
+export function answerEntriesOk(v: unknown): v is AnswerEntry[] {
+  if (!Array.isArray(v) || v.length < 1 || v.length > MAX_QUESTIONS) {
+    return false;
+  }
+  const seen = new Set<string>();
+  return v.every((e) => {
+    if (typeof e !== "object" || e === null) {
+      return false;
+    }
+    const r = e as Record<string, unknown>;
+    const question = r.question;
+    if (
+      typeof question !== "string" ||
+      !trimmedTextOk(question, QUESTION_MAX_CHARS) ||
+      !(r.header === undefined || boundedTextOk(r.header, HEADER_MAX_CHARS)) ||
+      !Array.isArray(r.answers) ||
+      r.answers.length < 1 ||
+      r.answers.length > MAX_ANSWERS_PER_QUESTION ||
+      !r.answers.every((a) => trimmedTextOk(a, ANSWER_MAX_CHARS)) ||
+      seen.has(question)
+    ) {
+      return false;
+    }
+    seen.add(question);
+    return true;
+  });
+}
+
+/** v1.45 一道题的作答状态（QuestionPanel 的受控状态）：selected = 选中选项的
+ *  下标（多选可多个，答案恒按选项原序）；text = 自由输入原文。 */
+export type QuestionPick = { selected: number[]; text: string };
+
+const EMPTY_PICK: QuestionPick = { selected: [], text: "" };
+
+/** 一道题的答案字符串数组：自由输入 trim 后非空 → 恰为该文本（覆盖选项
+ *  选择）；否则为选中选项的 label；两者皆无 = 未作答 → 空数组。 */
+export function answerOf(q: Question, pick: QuestionPick): string[] {
+  const text = pick.text.trim();
+  if (text !== "") {
+    return [text];
+  }
+  return q.options.filter((_, i) => pick.selected.includes(i)).map((o) => o.label);
+}
+
+/** 问题卡 → answers 载荷：已作答的题各一条目（未答的题不出现），题序照原问；
+ *  header 非空才带（契约 §2.1）。
+ *
+ *  同题面的题合并成一条：入站 questions 不禁止两道题题面相同（与网关解析规则
+ *  一致），而出站要求各条目 question 互不相同（否则网关整帧丢弃）、网关回填
+ *  也只按题面取值——不合并的话，这种卡一旦两题都答就永远提交不出去。合并时
+ *  答案去重保序，header 取首次出现的那题。 */
+export function buildAnswerEntries(
+  questions: readonly Question[],
+  picks: readonly QuestionPick[],
+): AnswerEntry[] {
+  const out: AnswerEntry[] = [];
+  const byQuestion = new Map<string, AnswerEntry>();
+  questions.forEach((q, i) => {
+    const answers = answerOf(q, picks[i] ?? EMPTY_PICK);
+    if (answers.length === 0) {
+      return;
+    }
+    const prev = byQuestion.get(q.question);
+    if (prev !== undefined) {
+      for (const a of answers) {
+        if (!prev.answers.includes(a)) {
+          prev.answers.push(a);
+        }
+      }
+      return;
+    }
+    const entry: AnswerEntry = { question: q.question, ...(q.header !== "" ? { header: q.header } : {}), answers };
+    byQuestion.set(q.question, entry);
+    out.push(entry);
+  });
+  return out;
+}
+
+/** 是否每道题都有答案（选了选项或填了文字）——「提交回答」可点的条件。 */
+export function allAnswered(questions: readonly Question[], picks: readonly QuestionPick[]): boolean {
+  return questions.every((q, i) => answerOf(q, picks[i] ?? EMPTY_PICK).length > 0);
+}
+
+/** 一段自由文本是否为合法答案项（trim 后非空且 ≤ ANSWER_MAX_CHARS）：输入框
+ *  直答与题内自由输入共用——超长的答案网关整帧丢弃，必须在发出前拦下。 */
+export function answerTextOk(text: string): boolean {
+  return trimmedTextOk(text, ANSWER_MAX_CHARS);
+}
+
+/** 问题卡 aria-label 用的题面截断长度（码点）：只求可辨识，不求读完。 */
+const QUESTION_LABEL_MAX_CHARS = 40;
+
+/** 问题卡的无障碍名称素材：首行按码点截 40 字，超长加省略号（中文 / emoji 不
+ *  劈半；题面可长达 4000 字，整段当 aria-label 读屏念不完）。 */
+export function questionLabel(question: string): string {
+  const chars = Array.from(firstLine(question));
+  return chars.length > QUESTION_LABEL_MAX_CHARS
+    ? `${chars.slice(0, QUESTION_LABEL_MAX_CHARS).join("")}…`
+    : chars.join("");
+}
+
 export type ApprovalDecision = "allow" | "deny" | "always";
+
+/** v1.45 approval_response 的决定值：既有三种 + "answer"（回答问题卡，帧带
+ *  answers）。单列一个类型而不并入 ApprovalDecision：后者是审批决定的语义，
+ *  approval_resolved 用的也是 "answered" 而非 "answer"，并入会让 resolvedLabel /
+ *  ApprovalPanel 的 allow·deny·always 分支多出一个永不出现的取值。 */
+export type ApprovalResponseDecision = ApprovalDecision | "answer";
 
 /** convId / requestId 必须原样回传 approval_request 帧里的值。 */
 export type ApprovalResponseFrame = {
@@ -346,7 +558,10 @@ export type ApprovalResponseFrame = {
   type: "approval_response";
   convId: string;
   requestId: string;
-  decision: ApprovalDecision;
+  decision: ApprovalResponseDecision;
+  /** v1.45 仅 decision === "answer" 时携带（契约 §2.1：answers 在 decision 之后、
+   *  machine 之前）：已作答的题目各一条目，未答的题不出现。其它决定不带该键。 */
+  answers?: AnswerEntry[];
   /** 目标机器（v1.1）：审批来自哪台机器就回哪台（非当前选中机器的审批
    *  也要能批）。 */
   machine?: string;
@@ -734,9 +949,16 @@ export type ApprovalRequestFrame = {
   /** v1.37 该次审批的超时预算（秒，非剩余时间）：SPA 以本地收到时刻起倒数。
    *  缺席 = 旧网关，条目不渲染倒计时。 */
   timeoutSecs?: number;
+  /** v1.45 问题卡题目（契约 §2.2）：仅 tool 为 AskUserQuestion 且网关解析其
+   *  input 成功时携带；存在即渲染成问题卡（点选 / 自由输入回答），缺席 = 通用
+   *  审批面板（旧网关，或 input 解析失败退回通用审批）。存在时形状须通过
+   *  questionsOk，否则整帧拒收。 */
+  questions?: Question[];
 };
 
-export type ResolvedDecision = ApprovalDecision | "cancelled";
+/** v1.45：approval_resolved 的决定值多一个 "answered"——用户回答了问题卡
+ *  （message 为答案摘要，如 `环境=国服生产（cn）；检查项=单测、性能回归`）。 */
+export type ResolvedDecision = ApprovalDecision | "cancelled" | "answered";
 
 export type ApprovalResolvedFrame = {
   v: typeof PROTOCOL_VERSION;
@@ -945,6 +1167,9 @@ export type ApprovalSnapshotItem = {
    *  两者落同一个 PendingApproval.timeoutSecs 字段，但锚点 at 不同：实时条目
    *  的 at 是收到预算的时刻，快照条目的 at 是套用快照的时刻，截止时刻一致。 */
   timeoutSecs: number;
+  /** v1.45 问题卡题目（契约 §2.3，键序在 inputSummary 之后、timeoutSecs 之前；
+   *  缺席省略）：与 approval_request 同形，存在即问题卡。 */
+  questions?: Question[];
 };
 
 /** v1.42 待审批快照（网关 → 浏览器，E2E 业务帧）：items = 该机器当前**全部**
@@ -1369,7 +1594,9 @@ const historyEntryOk = (e: unknown): boolean => {
 /** v1.42 approvals.items 元素形状：convId / requestId / tool 非空字符串、
  *  inputSummary 字符串（可空）、timeoutSecs **剩余**秒数须为正整数（0 = 已
  *  过期，网关不应下发；小数 / 负数 / 非数字一律畸形）。任一项畸形整帧拒收
- *  （见 INBOUND_CHECKS.approvals）。 */
+ *  （见 INBOUND_CHECKS.approvals）。
+ *  v1.45：可选 questions 段（问题卡）存在时须通过 questionsOk——快照会把面板上
+ *  的待审批集合整体替换，畸形的题目段不能拿去渲染。 */
 const approvalItemOk = (it: unknown): boolean => {
   if (typeof it !== "object" || it === null) {
     return false;
@@ -1383,7 +1610,8 @@ const approvalItemOk = (it: unknown): boolean => {
     typeof r.inputSummary === "string" &&
     typeof t === "number" &&
     Number.isInteger(t) &&
-    t > 0
+    t > 0 &&
+    (r.questions === undefined || questionsOk(r.questions))
   );
 };
 
@@ -1412,7 +1640,8 @@ const windowOk = (w: unknown): boolean => {
   );
 };
 
-const RESOLVED_DECISIONS: readonly string[] = ["allow", "deny", "always", "cancelled"];
+// v1.45 多一个 "answered"（问题卡已回答）
+const RESOLVED_DECISIONS: readonly string[] = ["allow", "deny", "always", "cancelled", "answered"];
 
 /** v1.4 e2e_ack 的网关身份公钥字段：ik（规范名）/ id / pk（宽容别名）任一
  *  为字符串即可（首次连接必须携带，否则 TOFU 无从展示指纹）。 */
@@ -1455,13 +1684,16 @@ const INBOUND_CHECKS: Record<string, FieldCheck> = {
   text: (o) => isStr(o, "convId") && isStr(o, "text") && machineOk(o) && atOk(o),
   card: (o) => cardShapeOk(o) && machineOk(o),
   card_patch: (o) => cardShapeOk(o) && machineOk(o),
+  // v1.45：可选 questions 段存在时须通过 questionsOk，否则整帧拒收——问题卡
+  // 会把「允许 / 拒绝」换成选项按钮，畸形的题目段不能拿去渲染。
   approval_request: (o) =>
     isStr(o, "convId") &&
     isStr(o, "requestId") &&
     isStr(o, "tool") &&
     isStr(o, "inputSummary") &&
     machineOk(o) &&
-    timeoutSecsOk(o),
+    timeoutSecsOk(o) &&
+    (o.questions === undefined || questionsOk(o.questions)),
   approval_resolved: (o) =>
     isStr(o, "convId") &&
     isStr(o, "requestId") &&
@@ -1593,7 +1825,8 @@ export type CardEntry = Extract<StreamEntry, { kind: "card" }>;
 /** pending 审批（弹层渲染；requestId 为幂等 key）。machine = 审批来源机器，
  *  回传 approval_response 时必须带同一 machine（relay 按机器路由）。
  *  v1.37：at = 本地收到时刻（ms，倒计时锚点）；timeoutSecs = 帧携带的超时
- *  预算（秒，缺席 = 旧网关不渲染倒计时）。 */
+ *  预算（秒，缺席 = 旧网关不渲染倒计时）。
+ *  v1.45：questions = 问题卡题目（非空数组才落键，缺席 = 普通审批）。 */
 export type PendingApproval = {
   machine: string;
   convId: string;
@@ -1602,7 +1835,51 @@ export type PendingApproval = {
   inputSummary: string;
   at: number;
   timeoutSecs?: number;
+  questions?: Question[];
 };
+
+/** v1.45 问题卡形态的待审批条目（questions 恒为非空数组）。 */
+export type PendingQuestion = PendingApproval & { questions: Question[] };
+
+/** v1.45 该待审批条目是否为问题卡：questions 为非空数组（与「非空数组才落键」
+ *  同一个判据——两个面板据此互补分拣，每个条目恰进其中一个：ApprovalPanel
+ *  渲染 !isQuestion、QuestionPanel 渲染 isQuestion，既不重复也不遗漏）。
+ *  Array.isArray 兜住「键存在但不是数组」的病态情形（未经 parseFrame 的手造帧）。 */
+export function isQuestion(p: PendingApproval): p is PendingQuestion {
+  return Array.isArray(p.questions) && p.questions.length > 0;
+}
+
+/** v1.45 帧 / 快照条目的 questions 段落 PendingApproval 时的形态：非空数组才
+ *  落键，其余（缺席 / 空）不带该键——与 isQuestion 同一判据，addApproval 与
+ *  applyApprovalsSnapshot 共用。 */
+const questionsField = (questions: Question[] | undefined): { questions?: Question[] } =>
+  Array.isArray(questions) && questions.length > 0 ? { questions } : {};
+
+/** v1.45 输入框直答的定位：该会话的 pending 里**恰好一个**问题卡且**恰好一题**
+ *  时返回它，否则 null——多个待答或多题时无法判断这句文本在回答哪一题，文本
+ *  照旧走 message 帧。普通审批不参与计数（与问题卡并存时不影响直答）。 */
+export function soleQuestionCard(pending: readonly PendingApproval[]): PendingQuestion | null {
+  const cards = pending.filter(isQuestion);
+  return cards.length === 1 && cards[0].questions.length === 1 ? cards[0] : null;
+}
+
+/** v1.37 审批倒计时的剩余秒数（向上取整；到 0 封底不再负数——「即将超时」态
+ *  由网关超时兜底）。timeoutSecs 缺席（旧网关）返回 null = 不渲染倒计时。
+ *  v1.45 从 ApprovalPanel 提出为纯函数：问题卡与审批条目共用同一套倒计时。 */
+export function approvalRemainSecs(p: PendingApproval, now: number): number | null {
+  if (p.timeoutSecs === undefined) {
+    return null;
+  }
+  return Math.max(0, Math.ceil((p.at + p.timeoutSecs * 1000 - now) / 1000));
+}
+
+/** v1.45 问题卡的定位键：本机已作答、等网关确认的记录（AppState.localAnswers）
+ *  用它去匹配 approval_resolved。requestId 只在单个会话内幂等，跨机器 / 跨会话
+ *  可能撞号，三者都进键。拼接风格同 App 的 historyKey；requestId 放末尾，自身
+ *  含 `||` 也不产生歧义。传空 requestId 即得「该机器该会话」的前缀。 */
+export function answerKey(machine: string, convId: string, requestId: string): string {
+  return `${machine}||${convId}||${requestId}`;
+}
 
 export type ConvState = {
   entries: StreamEntry[];
@@ -1687,6 +1964,12 @@ export type AppState = {
    *  即「不支持回执」，该机器的本机回显不带 ack 状态。加密会话换代
    *  （gateway_info_forget）时清掉：上一代会话里问到的能力对新进程不算数。 */
   gatewayInfo: Record<string, GatewayInfo>;
+  /** v1.45 本机已作答（点选项 / 点「提交回答」）、等网关 approval_resolved 确认的
+   *  问题卡键（answerKey）。提交后条目被 approval_sent 乐观移除，网关的 answered
+   *  帧到达时 pending 里已经没有它——不留这份记录，作答的这台设备上就永远不出
+   *  「已回答」（别的设备 pending 还在，照常有）。输入框直答不入此集合（用户
+   *  气泡就是记录）。不持久化：刷新后 pending 也为空，两边一起丢。 */
+  localAnswers: string[];
   lastError: { code: string; at: number } | null;
   lastNotice: MachineNotice | null;
 };
@@ -1752,6 +2035,7 @@ export function initialState(): AppState {
     workspaces: {},
     windows: {},
     gatewayInfo: {},
+    localAnswers: [],
     lastError: null,
     lastNotice: null,
   };
@@ -1763,13 +2047,23 @@ export type Action =
    *  user:<clientId>；该机器支持回执时条目带 ack:"pending"。image = 这条消息
    *  带图（条目带上 image 标记，界面不给重发）。 */
   | { type: "send_echo"; convId: string; text: string; clientId: string; machine?: string; image?: boolean }
+  /** v1.45 问题卡直答的本地回显（输入框里打的字被当作答案发出，见 App 的
+   *  sendMessage）：它**不是 message 帧**，没有 clientId、也永远等不到 ack——
+   *  带上就是一直「发送中」→ 超时「未确认送达」。键用 user:ans-<seq>（ans 与
+   *  message 回显的 clientId 键空间 m_… 互不相交；IndexedDB 恢复的条目另有
+   *  h: 前缀，刷新后 seq 归零也不撞键）。 */
+  | { type: "send_echo"; convId: string; text: string; answer: true; machine?: string }
   /** v1.44 送达回执超时：把该机器该会话里仍是 pending 的那条回显置为
    *  unconfirmed（App 的定时 effect 按 timedOutAcks 的结果派发）。 */
   | { type: "ack_timeout"; machine: string; convId: string; clientId: string }
   /** v1.44 该机器的加密会话已换代（E2E active）：作废上一代会话里问到的网关
    *  能力并重查（App 层随即发 gateway_info_query）。 */
   | { type: "gateway_info_forget"; machine: string }
-  | { type: "approval_sent"; convId: string; requestId: string; machine?: string }
+  /** v1.45：answer = true 表示这是一次问题卡作答（点选项 / 点「提交回答」）——
+   *  reducer 把它记入 localAnswers，网关的 approval_resolved{answered} 到达时
+   *  据此在本机留「已回答」记录。输入框直答不带该标记（用户气泡就是记录）；
+   *  普通审批的 allow / deny / always 也不带（行为不变）。 */
+  | { type: "approval_sent"; convId: string; requestId: string; machine?: string; answer?: boolean }
   /** 用户在机器切换器点选机器（currentConv 同时回到该机器默认会话）。 */
   | { type: "select_machine"; machine: string }
   /** 用户点选会话（仅切换 SPA 本地当前 conv，不发包；清该 conv 未读）。 */
@@ -1799,6 +2093,9 @@ function resolvedLabel(decision: ResolvedDecision): string {
       return "已批准（始终允许）";
     case "cancelled":
       return "已取消";
+    // v1.45 问题卡：用户已回答（message 为答案摘要）
+    case "answered":
+      return "已回答";
   }
 }
 
@@ -2010,8 +2307,16 @@ function deleteConv(state: AppState, machine: string, convId: string): AppState 
   const convs = { ...space.convs };
   delete convs[convId];
   const convOrder = space.convOrder.filter((c) => c !== convId);
+  // v1.45：该会话里「本机已作答、等网关确认」的问题卡键一并清掉——会话都删了，
+  // 迟到的 approval_resolved{answered} 不能再把它复活成只有一条记录的幽灵会话
+  //（与 text 帧落 DEFAULT_CONV 不落被删会话同一条纪律）。
+  const prefix = answerKey(machine, convId, "");
+  const localAnswers = state.localAnswers.some((k) => k.startsWith(prefix))
+    ? state.localAnswers.filter((k) => !k.startsWith(prefix))
+    : state.localAnswers;
   return {
     ...state,
+    localAnswers,
     currentConv:
       state.currentMachine === machine && state.currentConv === convId
         ? DEFAULT_CONV
@@ -2048,6 +2353,8 @@ function addApproval(state: AppState, machine: string, frame: ApprovalRequestFra
                 // 收到时刻即倒计时锚点（at + timeoutSecs = 截止）；缺席不落键
                 at: Date.now(),
                 ...(frame.timeoutSecs !== undefined ? { timeoutSecs: frame.timeoutSecs } : {}),
+                // v1.45 问题卡题目：非空数组才落键（缺席 = 普通审批）
+                ...questionsField(frame.questions),
               },
             ],
           },
@@ -2057,31 +2364,44 @@ function addApproval(state: AppState, machine: string, frame: ApprovalRequestFra
   };
 }
 
-/** 移出 pending 并在流里留终态记录；无对应 pending 则忽略（防 sync 噪声）。 */
+/** 移出 pending 并在流里留终态记录；无对应 pending 则忽略（防 sync 噪声）。
+ *
+ *  v1.45 例外——本机作答过的问题卡：点选项提交后条目已被 approval_sent 乐观
+ *  移除，网关的 answered 帧到达时 pending 里没有它。此时若键还在 localAnswers
+ *  （本机发出过答案、尚未被确认）→ 照常留「已回答」记录（摘要取网关的 message，
+ *  不自己拼）。只有 answered 补记录：别的决定（如超时 cancelled）对已作答的卡
+ *  不编造结局，维持忽略。任何命中该键的 approval_resolved 都把键清掉——确认
+ *  已经到了，无论哪一种，这个键都不必再等。 */
 function resolveApproval(
   state: AppState,
   machine: string,
   frame: ApprovalResolvedFrame,
 ): AppState {
   const conv = spaceOf(state, machine).convs[frame.convId];
-  if (!conv) {
-    return state;
+  const pending = conv?.pending.filter((p) => p.requestId !== frame.requestId);
+  const inPending = conv !== undefined && pending !== undefined && pending.length !== conv.pending.length;
+  const key = answerKey(machine, frame.convId, frame.requestId);
+  const answeredHere = state.localAnswers.includes(key);
+  if (!inPending && !(answeredHere && frame.decision === "answered")) {
+    return answeredHere ? { ...state, localAnswers: state.localAnswers.filter((k) => k !== key) } : state;
   }
-  const pending = conv.pending.filter((p) => p.requestId !== frame.requestId);
-  if (pending.length === conv.pending.length) {
-    return state;
-  }
-  const stripped: AppState = {
-    ...state,
-    spaces: {
-      ...state.spaces,
-      [machine]: {
-        ...state.spaces[machine],
-        convs: { ...state.spaces[machine].convs, [frame.convId]: { ...conv, pending } },
+  let next: AppState = state;
+  if (inPending) {
+    next = {
+      ...state,
+      spaces: {
+        ...state.spaces,
+        [machine]: {
+          ...state.spaces[machine],
+          convs: { ...state.spaces[machine].convs, [frame.convId]: { ...conv, pending } },
+        },
       },
-    },
-  };
-  return appendEntry(stripped, machine, frame.convId, {
+    };
+  }
+  if (answeredHere) {
+    next = { ...next, localAnswers: next.localAnswers.filter((k) => k !== key) };
+  }
+  return appendEntry(next, machine, frame.convId, {
     kind: "approval_note",
     key: `note:${state.seq + 1}`,
     text: resolvedLabel(frame.decision),
@@ -2089,9 +2409,34 @@ function resolveApproval(
   });
 }
 
+/** v1.45 两份 questions 是否逐题逐选项相等（深比较：题目对象每次帧都是新引用，
+ *  按引用比较会让「内容相同」永不成立）。 */
+function sameQuestions(a: readonly Question[] | undefined, b: readonly Question[] | undefined): boolean {
+  if (a === b) {
+    return true;
+  }
+  if (!a || !b || a.length !== b.length) {
+    return false;
+  }
+  return a.every((p, i) => {
+    const q = b[i];
+    return (
+      p.header === q.header &&
+      p.question === q.question &&
+      p.multiSelect === q.multiSelect &&
+      p.options.length === q.options.length &&
+      p.options.every((x, j) => {
+        const y = q.options[j];
+        return x.label === y.label && x.description === y.description;
+      })
+    );
+  });
+}
+
 /** 两份 pending 列表的条目值是否完全相同（machine / convId / requestId / tool /
- *  inputSummary / timeoutSecs 逐项同序相等）。at 不参与：快照条目的 at 是套用
- *  快照的时刻，让它参与会让「内容相同」永不成立、每次快照都白渲染一遍。 */
+ *  inputSummary / timeoutSecs 逐项同序相等；v1.45 questions 深比较）。at 不参与：
+ *  快照条目的 at 是套用快照的时刻，让它参与会让「内容相同」永不成立、每次快照
+ *  都白渲染一遍。 */
 function samePending(a: readonly PendingApproval[], b: readonly PendingApproval[]): boolean {
   return (
     a.length === b.length &&
@@ -2103,7 +2448,8 @@ function samePending(a: readonly PendingApproval[], b: readonly PendingApproval[
         p.requestId === q.requestId &&
         p.tool === q.tool &&
         p.inputSummary === q.inputSummary &&
-        p.timeoutSecs === q.timeoutSecs
+        p.timeoutSecs === q.timeoutSecs &&
+        sameQuestions(p.questions, q.questions)
       );
     })
   );
@@ -2154,6 +2500,8 @@ export function applyApprovalsSnapshot(
       // 套用时刻即倒计时锚点（at + timeoutSecs = 截止；timeoutSecs 是剩余量）
       at,
       timeoutSecs: it.timeoutSecs,
+      // v1.45 问题卡题目：非空数组才落键（缺席 = 普通审批）
+      ...questionsField(it.questions),
     };
     if (list) {
       list.push(entry);
@@ -2798,6 +3146,16 @@ export function reducer(state: AppState, action: Action): AppState {
     case "send_echo": {
       // machine 缺省落 default 空间（既有单机测试路径兼容）
       const machine = action.machine ?? DEFAULT_MACHINE;
+      // v1.45：问题卡直答回显——它不是 message 帧，没有 clientId 也永远等不到
+      // ack，故不生成 clientId、不落 ack 状态；键用 user:ans-<seq>（appendEntry
+      // 每追加一条 seq 恰 +1，与 message 回显的 user:<clientId> 不撞键）。
+      if ("answer" in action) {
+        return appendEntry(state, machine, action.convId, {
+          kind: "user",
+          key: `user:ans-${state.seq + 1}`,
+          text: action.text,
+        });
+      }
       // v1.44：键取 user:<clientId>（每次发送全局唯一，刷新后 seq 归零也不会
       // 与恢复条目撞键）；回显恒带 clientId 供迟到的回执关联。ack:"pending"
       // 只在**发出时该机器支持回执**才带——不支持的机器永远不会回 ack，带上
@@ -2834,17 +3192,22 @@ export function reducer(state: AppState, action: Action): AppState {
     }
     case "approval_sent": {
       const machine = action.machine ?? DEFAULT_MACHINE;
+      // v1.45：问题卡作答 → 记入「本机已答、等网关确认」（幂等）。先于 pending
+      // 判断：条目即便已被快照对齐移走，答案确实发出去了，网关仍会回 answered。
+      const key = answerKey(machine, action.convId, action.requestId);
+      const localAnswers =
+        action.answer === true && !state.localAnswers.includes(key)
+          ? [...state.localAnswers, key]
+          : state.localAnswers;
       const space = state.spaces[machine];
       const conv = space?.convs[action.convId];
-      if (!conv) {
-        return state;
-      }
-      const pending = conv.pending.filter((p) => p.requestId !== action.requestId);
-      if (pending.length === conv.pending.length) {
-        return state;
+      const pending = conv?.pending.filter((p) => p.requestId !== action.requestId);
+      if (conv === undefined || pending === undefined || pending.length === conv.pending.length) {
+        return localAnswers === state.localAnswers ? state : { ...state, localAnswers };
       }
       return {
         ...state,
+        localAnswers,
         spaces: {
           ...state.spaces,
           [machine]: {

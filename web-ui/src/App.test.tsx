@@ -16,8 +16,15 @@ import App from "./App";
 import { __resetAdminToken } from "./lib/admin";
 import { historyStore, memoryHistoryBackend, setHistoryBackend } from "./lib/historyStore";
 import { fingerprint, openBox, sealFrame } from "./lib/e2e";
-import { ACK_TIMEOUT_MS, ACK_TIMEOUT_TICK_MS, type InboundFrame, type WindowInfo } from "./lib/protocol";
+import { ACK_TIMEOUT_MS, ACK_TIMEOUT_TICK_MS, ANSWER_MAX_CHARS, type InboundFrame, type Question, type WindowInfo } from "./lib/protocol";
 import { WsManager, type WsEvent } from "./lib/ws";
+
+// v1.45：输入框直答的分流要覆盖「带图片仍走 message 帧」这一情形，需在 jsdom 里
+// 走通选图管道——jsdom 无 canvas，图片压缩经 vi.mock 替换（同 Composer.test）。
+// 本文件其余用例都不触及选图流程，不受影响。
+vi.mock("./lib/imageCompress", () => ({
+  compressImage: async (f: File) => ({ name: f.name.replace(/\.[^.]+$/, ".jpg"), mime: "image/jpeg", b64: "AAAA" }),
+}));
 
 /** 可控 fake WebSocket：手动 emit 事件、记录出站帧（形状对齐 ws.test.ts）。 */
 class FakeWebSocket {
@@ -2712,6 +2719,47 @@ describe("App 切回前台兜底补拉 + queryHistory 拒发重试（v1.40.1）"
     expect(sentCount(fake, query)).toBe(2);
   });
 
+  // v1.45：回前台的兜底补拉一并补查待审批与窗口快照——中继向浏览器转发业务帧
+  // 是 try_send、每连接队列打满即丢；后台不读 socket 时一次性的 approval_request
+  // 可能被丢，而探活只保连接活性（连接活着不重连），只补卡片与历史的话错过的
+  // 提问 / 审批回不来。
+  it("v1.45 visible 且 ready：对全部在线机器各补发一帧 approvals_query，并补一帧 windows_query（仅当前机器）", () => {
+    const fake = mountApp();
+    handshake(fake, ["mac-demo", "mac-alt"]); // 当前机器 mac-demo
+    const qHome = { v: 1, type: "approvals_query", machine: "mac-demo" };
+    const qWork = { v: 1, type: "approvals_query", machine: "mac-alt" };
+    const wHome = { v: 1, type: "windows_query", machine: "mac-demo" };
+    const wWork = { v: 1, type: "windows_query", machine: "mac-alt" };
+    // 锚点：首帧 machines 后的 ready 触发点已各发一次
+    expect(sentCount(fake, qHome)).toBe(1);
+    expect(sentCount(fake, qWork)).toBe(1);
+    expect(sentCount(fake, wHome)).toBe(1);
+    goVisible();
+    // 待审批集合跨机器 → 全部在线机器各补一帧；窗口快照只补当前机器
+    expect(sentCount(fake, qHome)).toBe(2);
+    expect(sentCount(fake, qWork)).toBe(2);
+    expect(sentCount(fake, wHome)).toBe(2);
+    expect(sentCount(fake, wWork)).toBe(1);
+  });
+
+  it("v1.45 未 ready / hidden：visible 派发不补查待审批与窗口快照", () => {
+    const fake = mountApp();
+    const qHome = { v: 1, type: "approvals_query", machine: "mac-demo" };
+    const wHome = { v: 1, type: "windows_query", machine: "mac-demo" };
+    // 未 ready（连接中）：派发不动作
+    goVisible();
+    expect(sentCount(fake, qHome)).toBe(0);
+    expect(sentCount(fake, wHome)).toBe(0);
+    handshake(fake, ["mac-demo"]);
+    // hidden：不补查（基数仍是 ready 触发点的那一次）
+    setVisibility("hidden");
+    act(() => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(sentCount(fake, qHome)).toBe(1);
+    expect(sentCount(fake, wHome)).toBe(1);
+  });
+
   it("未 ready 或 hidden：visible 派发不动作", () => {
     const fake = mountApp();
     // 未 ready（连接中）：visible 派发不补拉
@@ -4867,5 +4915,443 @@ describe("v1.44 送达回执 + 网关版本", () => {
     } finally {
       setHistoryBackend(null);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.45 驾驶舱问题卡（App 集成）：问题卡与审批条并存 / 点选项发 answer 帧 + 乐观
+// 移除 / approval_resolved{answered} 终态 / 输入框直答（分流各情形 + 回显无送达
+// 状态）
+// ---------------------------------------------------------------------------
+
+/** 契约 §2.2 示例形状的单选单题（带小标题与描述）。 */
+const QUESTION_ENV: Question = {
+  header: "环境",
+  question: "要查哪个环境的日志？",
+  multiSelect: false,
+  options: [
+    { label: "国服生产（cn）", description: "国服生产环境" },
+    { label: "国际（global）", description: "国际环境" },
+  ],
+};
+/** 多选一题。 */
+const QUESTION_CHECKS: Question = {
+  header: "检查项",
+  question: "跑哪些检查？",
+  multiSelect: true,
+  options: [{ label: "单测", description: "" }, { label: "性能回归", description: "" }],
+};
+/** 带 questions 的 approval_request（问题卡）；缺省落 mac-demo 的 web:default、单题单选。 */
+const questionCard = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+  v: 1,
+  type: "approval_request",
+  convId: "web:default",
+  requestId: "q1",
+  tool: "AskUserQuestion",
+  inputSummary: "{}",
+  machine: "mac-demo",
+  questions: [QUESTION_ENV],
+  ...extra,
+});
+/** 普通（非问题卡）审批请求。 */
+const plainApproval = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+  v: 1,
+  type: "approval_request",
+  convId: "web:default",
+  requestId: "r1",
+  tool: "Bash",
+  inputSummary: "rm -rf /tmp/x",
+  machine: "mac-demo",
+  ...extra,
+});
+const Q_CARD = "问题卡 要查哪个环境的日志？";
+const Q_APPROVAL = "审批请求 Bash";
+/** 契约 §2.1 形态：对 web:default / q1 回答「国服生产（cn）」的帧字节。 */
+const ANSWER_WIRE =
+  '{"v":1,"type":"approval_response","convId":"web:default","requestId":"q1","decision":"answer","answers":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]}],"machine":"mac-demo"}';
+/** 挂载 + 握手到 ready（mac-demo 在线，当前会话 web:default）。 */
+const mountQuestionReady = (): FakeWebSocket => {
+  const fake = mountApp();
+  handshake(fake, ["mac-demo"]);
+  return fake;
+};
+const outFrames = (fake: FakeWebSocket): Record<string, unknown>[] =>
+  fake.sent.map((raw) => JSON.parse(raw) as Record<string, unknown>);
+const outType = (fake: FakeWebSocket, type: string): Record<string, unknown>[] =>
+  outFrames(fake).filter((f) => f.type === type);
+const composerBox = (): HTMLTextAreaElement => screen.getByLabelText("消息输入框") as HTMLTextAreaElement;
+/** 输入框打字 + 点「发送」。 */
+const sendText = (text: string): void => {
+  fireEvent.change(composerBox(), { target: { value: text } });
+  fireEvent.click(screen.getByRole("button", { name: "发送" }));
+};
+/** 该机器支持送达回执（普通消息的回显才会带 ack 状态）。 */
+const ACKS_CAPABLE = { v: 1, type: "gateway_info", machine: "mac-demo", version: "1.45.0", caps: ["acks"] };
+/** 把 mac-demo 标成「用户已显式选择仍以明文连接」。需要用假时钟推进较长时间的用例
+ *  必须先调它：否则 machines 帧会发起 E2E 握手，而测试里的网关从不回 ack，推进
+ *  十几秒后握手超时进入 fail-closed——发送被拦、输入框禁用，与被测逻辑无关。 */
+const optPlaintextHome = (): void => {
+  localStorage.setItem("imagent.e2ePlaintext", JSON.stringify({ "mac-demo": true }));
+};
+
+describe("v1.45 驾驶舱问题卡（问题卡与审批条并存、发帧与终态）", () => {
+  it("问题卡与审批条同时存在：两个 alertdialog 都在文档里，各归各的面板（不互相覆盖）", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+      fake.recv(plainApproval());
+    });
+    const card = screen.getByRole("alertdialog", { name: Q_CARD });
+    const approval = screen.getByRole("alertdialog", { name: Q_APPROVAL });
+    expect(screen.getAllByRole("alertdialog")).toHaveLength(2);
+    // 审批条：三按钮、没有选项；问题卡：选项按钮、没有三按钮
+    expect(within(approval).getAllByRole("button").map((b) => b.textContent)).toEqual([
+      "允许",
+      "拒绝",
+      "始终允许",
+      "前往会话",
+    ]);
+    expect(within(approval).queryByRole("radio")).toBeNull();
+    for (const name of ["允许", "拒绝", "始终允许"]) {
+      expect(within(card).queryByRole("button", { name })).toBeNull();
+    }
+    expect(within(card).getByRole("radio", { name: "国服生产（cn）" })).toBeTruthy();
+    // 审批条自己的行为不受影响：拒绝照旧回传 deny（不带 answers 键）
+    fireEvent.click(within(approval).getByRole("button", { name: "拒绝" }));
+    expect(fake.sent).toContain(
+      '{"v":1,"type":"approval_response","convId":"web:default","requestId":"r1","decision":"deny","machine":"mac-demo"}',
+    );
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy(); // 问题卡不受牵连
+  });
+
+  it("ApprovalPanel 不渲染问题条目：只有问题卡时没有「允许 / 拒绝 / 始终允许」，出的是选项按钮", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+    });
+    expect(screen.getAllByRole("alertdialog")).toHaveLength(1);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+    expect(screen.queryByRole("alertdialog", { name: "审批请求 AskUserQuestion" })).toBeNull();
+    for (const name of ["允许", "拒绝", "始终允许"]) {
+      expect(screen.queryByRole("button", { name })).toBeNull();
+    }
+    expect(screen.getAllByRole("radio")).toHaveLength(2);
+  });
+
+  it("旧网关 / input 解析失败的 AskUserQuestion（帧不带 questions）：仍是通用审批面板", () => {
+    const fake = mountQuestionReady();
+    const { questions: _dropped, ...withoutQuestions } = questionCard();
+    act(() => {
+      fake.recv(withoutQuestions);
+    });
+    expect(screen.getByRole("alertdialog", { name: "审批请求 AskUserQuestion" })).toBeTruthy();
+    expect(screen.queryByRole("alertdialog", { name: Q_CARD })).toBeNull();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.getByRole("button", { name: "允许" })).toBeTruthy();
+  });
+
+  it("畸形 questions 的 approval_request 整帧拒收：界面上没有任何卡片（不降级成通用审批）", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard({ questions: [{ header: "环境", question: "   ", multiSelect: false, options: [] }] }));
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("点选项 → approval_response{decision:answer}（帧字节与契约 §2.1 一致：convId / requestId 原样、machine 为来源机器）并乐观移除；不发 message 帧", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard({ convId: "web:s-7", requestId: "req-42" }));
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "国服生产（cn）" }));
+    expect(fake.sent).toContain(
+      '{"v":1,"type":"approval_response","convId":"web:s-7","requestId":"req-42","decision":"answer","answers":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]}],"machine":"mac-demo"}',
+    );
+    expect(outType(fake, "message")).toEqual([]);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("多题卡：题未答全时「提交回答」禁用；答全后提交，帧内按题序各一条", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard({ questions: [QUESTION_ENV, QUESTION_CHECKS] }));
+    });
+    const submit = screen.getByRole("button", { name: "提交回答" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.click(screen.getByRole("radio", { name: "国际（global）" }));
+    expect(submit.disabled).toBe(true);
+    expect(outType(fake, "approval_response")).toEqual([]);
+    fireEvent.click(screen.getByRole("checkbox", { name: "性能回归" }));
+    expect(submit.disabled).toBe(false);
+    fireEvent.click(submit);
+    expect(fake.sent).toContain(
+      '{"v":1,"type":"approval_response","convId":"web:default","requestId":"q1","decision":"answer","answers":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国际（global）"]},{"question":"跑哪些检查？","header":"检查项","answers":["性能回归"]}],"machine":"mac-demo"}',
+    );
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("发不出去（连接未 ready）时点选项：不出帧，卡片留在原地", () => {
+    const fake = mountApp(); // 未握手：status 连接中，发送一律返回 false
+    act(() => {
+      fake.recv(questionCard());
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "国服生产（cn）" }));
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+  });
+
+  it("approval_resolved{decision:\"answered\"}：卡片移出，消息流留「⚑ 审批已回答 · <答案摘要>」", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+    });
+    act(() => {
+      fake.recv({
+        v: 1,
+        type: "approval_resolved",
+        convId: "web:default",
+        requestId: "q1",
+        decision: "answered",
+        message: "环境=国服生产（cn）",
+        machine: "mac-demo",
+      });
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByText("⚑ 审批已回答 · 环境=国服生产（cn）")).toBeTruthy();
+  });
+
+  // v1.45 E2E 补充：点选项提交后条目被乐观移除，网关的 answered 帧到达时
+  // pending 里已没有它——作答的这台设备靠 approval_sent{answer:true} 留下的
+  // 「本机已答」键补出「已回答」记录；输入框直答不重复留（气泡就是记录）。
+  // 上一条用例即「另一台设备的路径」（pending 仍在）。
+  const ANSWERED = {
+    v: 1,
+    type: "approval_resolved",
+    convId: "web:default",
+    requestId: "q1",
+    decision: "answered",
+    message: "国服生产（cn）",
+    machine: "mac-demo",
+  };
+
+  it("v1.45 本机点选项作答：卡片乐观移除后，网关的 answered 到达 → 流里出现「⚑ 审批已回答 · <网关摘要>」，且只一条", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "国服生产（cn）" }));
+    // 发帧 + 乐观移除；确认到达前不留记录
+    expect(outType(fake, "approval_response")).toHaveLength(1);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.queryByText(/审批已回答/)).toBeNull();
+    act(() => {
+      fake.recv(ANSWERED);
+    });
+    expect(screen.getByText("⚑ 审批已回答 · 国服生产（cn）")).toBeTruthy();
+    // 同一条 answered 重放：不重复留记录
+    act(() => {
+      fake.recv(ANSWERED);
+    });
+    expect(screen.getAllByText("⚑ 审批已回答 · 国服生产（cn）")).toHaveLength(1);
+  });
+
+  it("v1.45 输入框直答：网关的 answered 到达后不重复留「已回答」记录（用户气泡就是记录）", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+    });
+    sendText("国服生产（cn）");
+    expect(outType(fake, "approval_response")).toHaveLength(1);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(within(screen.getByRole("main")).getByText("国服生产（cn）").closest(".bg-emerald-600")).toBeTruthy(); // 右侧用户气泡
+    act(() => {
+      fake.recv(ANSWERED);
+    });
+    expect(screen.queryByText(/审批已回答/)).toBeNull();
+    // 会话里带这段文字的仍只有那一个气泡
+    expect(within(screen.getByRole("main")).getAllByText("国服生产（cn）")).toHaveLength(1);
+  });
+
+  it("待审批快照（approvals）条目带 questions：同样渲染成问题卡，剩余秒数即倒计时", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv({
+        v: 1,
+        type: "approvals",
+        machine: "mac-demo",
+        items: [
+          { convId: "web:default", requestId: "q1", tool: "AskUserQuestion", inputSummary: "{}", timeoutSecs: 731, questions: [QUESTION_ENV] },
+        ],
+      });
+    });
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+    expect(screen.getByText("731s")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "允许" })).toBeNull();
+  });
+});
+
+describe("v1.45 输入框直答（App.sendMessage）", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("恰好一个问题卡且一题：输入框的普通文本走 answer；本地回显的用户气泡没有送达状态（不带 ack）", () => {
+    vi.useFakeTimers();
+    optPlaintextHome();
+    const fake = mountQuestionReady();
+    // 该机器支持回执：普通消息的回显会带 ack（「发送中」→ 超时「未确认送达」+「重发」）
+    // ——直答回显是对照面，它不该带
+    act(() => {
+      fake.recv(ACKS_CAPABLE);
+      fake.recv(questionCard());
+    });
+    sendText("  国服生产（cn）  ");
+    expect(fake.sent).toContain(ANSWER_WIRE); // 文本已 trim；帧字节照契约
+    expect(outType(fake, "message")).toEqual([]); // 不走 message 帧
+    expect(screen.queryByRole("alertdialog")).toBeNull(); // 卡片乐观移除
+    expect(composerBox().value).toBe(""); // 发送成功 → 输入框清空
+    // 回显：右侧用户气泡，文字为 trim 后的答案，没有「发送中」
+    const bubble = within(screen.getByRole("main")).getByText("国服生产（cn）");
+    const wrap = bubble.closest(".bg-emerald-600")!.parentElement as HTMLElement;
+    expect(wrap.textContent).not.toContain("发送中");
+    expect(screen.queryByText("发送中")).toBeNull();
+    // 推进超过回执超时：直答回显不会变成「未确认送达」，也不出「重发」
+    act(() => {
+      vi.advanceTimersByTime(ACK_TIMEOUT_TICK_MS * 10);
+    });
+    expect(wrap.textContent).not.toMatch(/发送中|未确认送达|重发/);
+    expect(screen.queryByText("未确认送达")).toBeNull();
+    expect(screen.queryByRole("button", { name: "重发这条消息" })).toBeNull();
+    // 对照：问题卡已答掉，再发一句普通文本走 message 帧，回显带送达状态
+    sendText("普通消息");
+    expect(sentMessage(fake, { v: 1, type: "message", convId: "web:default", text: "普通消息", machine: "mac-demo" })).toBe(true);
+    expect(outType(fake, "approval_response")).toHaveLength(1); // 仍只有那一次直答
+    expect(screen.getByText("发送中")).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(ACK_TIMEOUT_TICK_MS * 10);
+    });
+    expect(screen.getByText("未确认送达")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "重发这条消息" })).toHaveLength(1);
+  });
+
+  it("以 / 开头的文本仍走 message 帧（命令优先，即便有单题问题卡待答）；卡片保留", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+    });
+    sendText("/stop");
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(sentMessage(fake, { v: 1, type: "message", convId: "web:default", text: "/stop", machine: "mac-demo" })).toBe(true);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+  });
+
+  it("带图片的消息仍走 message 帧（图片随帧上行，文字不被改写成答案）；卡片保留", async () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+    });
+    // 粘贴一张图进输入框（压缩管道已 mock）
+    await act(async () => {
+      fireEvent.paste(composerBox(), { clipboardData: { files: [new File(["p"], "shot.png", { type: "image/png" })] } });
+    });
+    expect(screen.getByLabelText("移除图片")).toBeTruthy();
+    sendText("国服生产（cn）");
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(
+      sentMessage(fake, {
+        v: 1,
+        type: "message",
+        convId: "web:default",
+        text: "国服生产（cn）",
+        machine: "mac-demo",
+        media: { name: "shot.jpg", mime: "image/jpeg", b64: "AAAA" },
+      }),
+    ).toBe(true);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+  });
+
+  it("多题问题卡待答：文本仍走 message 帧（无从判断在回答哪一题）；卡片保留", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard({ questions: [QUESTION_ENV, QUESTION_CHECKS] }));
+    });
+    sendText("国服生产（cn）");
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(sentMessage(fake, { v: 1, type: "message", convId: "web:default", text: "国服生产（cn）", machine: "mac-demo" })).toBe(true);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+  });
+
+  it("多个待答（两张单题问题卡）：文本仍走 message 帧；两张卡都保留", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+      fake.recv(questionCard({ requestId: "q2" }));
+    });
+    sendText("国服生产（cn）");
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(sentMessage(fake, { v: 1, type: "message", convId: "web:default", text: "国服生产（cn）", machine: "mac-demo" })).toBe(true);
+    expect(screen.getAllByRole("alertdialog")).toHaveLength(2);
+  });
+
+  it("问题卡在别的会话 / 别的机器：当前会话打字仍走 message 帧；卡片保留", () => {
+    const fake = mountApp();
+    handshake(fake, ["mac-demo", "mac-alt"]); // 当前机器 mac-demo、当前会话 web:default
+    act(() => {
+      fake.recv(questionCard({ convId: "web:other" })); // 同机器别的会话
+      fake.recv(questionCard({ machine: "mac-alt" })); // 别的机器
+    });
+    sendText("国服生产（cn）");
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(sentMessage(fake, { v: 1, type: "message", convId: "web:default", text: "国服生产（cn）", machine: "mac-demo" })).toBe(true);
+    expect(screen.getAllByRole("alertdialog")).toHaveLength(2);
+  });
+
+  it("回答过长（超过 ANSWER_MAX_CHARS）：不发帧、不出回显、卡片保留，文字留在输入框并 toast 提示", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard());
+    });
+    const tooLong = "答".repeat(ANSWER_MAX_CHARS + 1);
+    sendText(tooLong);
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(outType(fake, "message")).toEqual([]);
+    expect(composerBox().value).toBe(tooLong);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+    expect(within(screen.getByRole("main")).queryByText(tooLong)).toBeNull(); // 没有回显
+    expect(screen.getByText(`回答过长（上限 ${ANSWER_MAX_CHARS} 字），请精简后重发`)).toBeTruthy();
+  });
+
+  it("「重发」不参与直答：重发的是过去的一条消息，始终走 message 帧（即便此刻有单题问题卡待答）", () => {
+    vi.useFakeTimers();
+    optPlaintextHome();
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(ACKS_CAPABLE);
+    });
+    sendText("旧消息"); // 问题卡到达之前发出的普通消息
+    act(() => {
+      vi.advanceTimersByTime(ACK_TIMEOUT_TICK_MS * 10); // 回执超时 → 未确认送达 → 出「重发」
+    });
+    act(() => {
+      fake.recv(questionCard());
+    });
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "重发这条消息" }));
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(outType(fake, "message").map((f) => f.text)).toEqual(["旧消息", "旧消息"]);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
+  });
+
+  it("空态示例不参与直答：点示例始终走 message 帧（示例是通用任务，不是对问题卡的回答）", () => {
+    const fake = mountQuestionReady();
+    act(() => {
+      fake.recv(questionCard()); // 会话还没有任何消息 → 空态示例可见
+    });
+    fireEvent.click(screen.getByRole("button", { name: "看看这个项目结构" }));
+    expect(outType(fake, "approval_response")).toEqual([]);
+    expect(
+      sentMessage(fake, { v: 1, type: "message", convId: "web:default", text: "看看这个项目结构", machine: "mac-demo" }),
+    ).toBe(true);
+    expect(screen.getByRole("alertdialog", { name: Q_CARD })).toBeTruthy();
   });
 });

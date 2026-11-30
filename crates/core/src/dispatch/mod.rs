@@ -2154,6 +2154,7 @@ impl Dispatcher {
                                         ),
                                         raw_text: reply.raw_text,
                                         cancelled: false,
+                                        answers: None,
                                     };
                                 }
                             }
@@ -2178,12 +2179,10 @@ impl Dispatcher {
                                 // permission_decision 审计——action/tool/decision/sender。
                                 // 「始终允许」的 allow-set 写入在 router.route 内完成
                                 //（pending 条目携带 tool_name）。
-                                let decision_word = match crate::permission::parse_decision(text)
-                                {
-                                    crate::permission::Decision::AllowAlways => "allow_always",
-                                    crate::permission::Decision::Allow => "allow",
-                                    crate::permission::Decision::Deny => "deny",
-                                };
+                                // v1.45：问题卡的结构化答案记 `answered`（action 仍是
+                                // permission_decision；指标标签不动，仍记 deny）。
+                                let decision_word =
+                                    crate::permission::parse_decision(text).audit_word();
                                 let audit_detail = format!(
                                     "tool={} decision={} sender={} waited_secs={}",
                                     decision.tool_name.as_deref().unwrap_or("<unknown>"),

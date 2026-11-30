@@ -15,7 +15,7 @@ import {
   type WebSocketLike,
 } from "./ws";
 import { openBox, sealFrame, signatureMessage, type E2eEvent } from "./e2e";
-import type { InboundFrame, SessionInfo, WindowInfo } from "./protocol";
+import type { AnswerEntry, InboundFrame, SessionInfo, WindowInfo } from "./protocol";
 
 /** 可控 fake WebSocket：手动 emit 事件、记录出站帧。 */
 class FakeWebSocket implements WebSocketLike {
@@ -1050,6 +1050,49 @@ describe("WsManager E2E（v1.4）", () => {
     expect(h.mgr.sendApprovalsQuery("home-mac")).toBe(false);
     expect(sock.sent).toHaveLength(before);
     expect(sock.sent.some((s) => s.includes('"approvals_query"'))).toBe(false);
+  });
+
+  // ---- v1.45 问题卡回答（连接层）：approval_response{answer} 的 E2E 选路 ----
+
+  /** 契约 §2.1 示例原文（多机形态带 machine）。 */
+  const ANSWER_WIRE =
+    '{"v":1,"type":"approval_response","convId":"web:s-1","requestId":"req-9","decision":"answer","answers":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}],"machine":"mac-demo"}';
+  const ANSWER_ENTRIES = [{ question: "要查哪个环境的日志？", answers: ["国服生产（cn）"] }];
+
+  it("v1.45 approval_response{answer} 在业务帧集合内：握手窗口（pending）明文直发契约原文；active 后走 enc（网关密钥解回同一字节）", () => {
+    const gw = makeGateway();
+    const h = makeE2eManager("mac-demo");
+    h.mgr.connect();
+    const sock = readyFlow(h);
+    // ready 时尚未收到 machines 帧（无 e2e 条目）：单机形态明文
+    expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", ANSWER_ENTRIES)).toBe(true);
+    expect(sock.sent.at(-1)).toBe(ANSWER_WIRE);
+    // machines 帧后条目为 pending（握手中）：仍是明文直发（v1.1 既有窗口行为）
+    pushMachines(sock, ["mac-demo"]);
+    expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", ANSWER_ENTRIES)).toBe(true);
+    expect(sock.sent.at(-1)).toBe(ANSWER_WIRE);
+    // 握手完成（active）后：同一帧走密文，网关密钥可解回契约原文
+    const key = toActive(sock, gw, h, "mac-demo");
+    expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", ANSWER_ENTRIES)).toBe(true);
+    const wire = JSON.parse(sock.sent.at(-1) ?? "{}") as { type: string; machine: string; box: string };
+    expect(wire.type).toBe("enc");
+    expect(wire.machine).toBe("mac-demo");
+    expect(openBox(key, wire.box)).toBe(ANSWER_WIRE);
+    // 密文帧里不泄漏明文（中继盲化）：answers 原文不出现在出站字节里
+    expect(sock.sent.at(-1)).not.toContain("国服生产");
+  });
+
+  it("v1.45 approval_response{answer} 在 confirming（待确认指纹，fail-closed）期被拒发：返回 false、不出明文", () => {
+    const gw = makeGateway();
+    const h = makeE2eManager("mac-demo");
+    h.mgr.connect();
+    const sock = readyFlow(h);
+    pushMachines(sock, ["mac-demo"]);
+    ackLatest(sock, gw, "mac-demo"); // → confirming（TOFU 弹层）
+    const before = sock.sent.length;
+    expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", ANSWER_ENTRIES)).toBe(false);
+    expect(sock.sent).toHaveLength(before);
+    expect(sock.sent.some((s) => s.includes('"approval_response"'))).toBe(false);
   });
 
   it("v1.42 网关应答 approvals（enc 内帧）经 onFrame 上抛；内帧漏带 machine 时注入信封 machine", () => {
@@ -2892,5 +2935,83 @@ describe("WsManager 送达回执 + 网关版本（v1.44）", () => {
       version: "1.44.0",
       caps: ["acks"],
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.45 问题卡回答：sendApprovalResponse 的 answer 形态（键序照契约 §2.1；其它
+// 决定的帧字节与此前完全一致）与 answers 形状闸。E2E 选路用例见上方 E2E 组。
+// ---------------------------------------------------------------------------
+
+describe("WsManager 问题卡回答（v1.45）", () => {
+  const ENTRIES: AnswerEntry[] = [{ question: "要查哪个环境的日志？", answers: ["国服生产（cn）"] }];
+  const approvalResponses = (sock: FakeWebSocket): string[] => sock.sentOfType("approval_response");
+
+  it("sendApprovalResponse(answer)：帧字节与契约 §2.1 示例一致（answers 在 decision 之后、machine 之前；machine 缺省省略）", () => {
+    const h = makeManager();
+    h.mgr.connect();
+    const sock = readyFlow(h);
+    expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", ENTRIES)).toBe(true);
+    expect(sock.sent.at(-1)).toBe(
+      '{"v":1,"type":"approval_response","convId":"web:s-1","requestId":"req-9","decision":"answer","answers":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}],"machine":"mac-demo"}',
+    );
+    // 单机模式不带 machine：answers 仍在 decision 之后，帧尾没有 machine
+    expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", undefined, ENTRIES)).toBe(true);
+    expect(sock.sent.at(-1)).toBe(
+      '{"v":1,"type":"approval_response","convId":"web:s-1","requestId":"req-9","decision":"answer","answers":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}]}',
+    );
+    // 条目带 header（非空才带，位置在 question 与 answers 之间）与多项答案（多选）
+    expect(
+      h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", [
+        { question: "要查哪个环境的日志？", header: "环境", answers: ["国服生产（cn）"] },
+        { question: "跑哪些检查？", header: "检查项", answers: ["单测", "性能回归"] },
+      ]),
+    ).toBe(true);
+    expect(sock.sent.at(-1)).toBe(
+      '{"v":1,"type":"approval_response","convId":"web:s-1","requestId":"req-9","decision":"answer","answers":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]},{"question":"跑哪些检查？","header":"检查项","answers":["单测","性能回归"]}],"machine":"mac-demo"}',
+    );
+  });
+
+  it("其它决定字节级不变：allow / deny / always 不带 answers 键（即便调用方传了 answers）", () => {
+    const h = makeManager();
+    h.mgr.connect();
+    const sock = readyFlow(h);
+    for (const decision of ["allow", "deny", "always"] as const) {
+      expect(h.mgr.sendApprovalResponse("web:work", "req-1", decision, "mac-demo", ENTRIES)).toBe(true);
+      expect(sock.sent.at(-1)).toBe(
+        `{"v":1,"type":"approval_response","convId":"web:work","requestId":"req-1","decision":"${decision}","machine":"mac-demo"}`,
+      );
+      expect(h.mgr.sendApprovalResponse("web:work", "req-1", decision)).toBe(true);
+      expect(sock.sent.at(-1)).toBe(
+        `{"v":1,"type":"approval_response","convId":"web:work","requestId":"req-1","decision":"${decision}"}`,
+      );
+    }
+    expect(approvalResponses(sock).some((s) => s.includes('"answers"'))).toBe(false);
+  });
+
+  it("answers 形状闸：decision=answer 而 answers 缺席 / 空数组 / 畸形 → 拒发（返回 false、不出站）", () => {
+    const h = makeManager();
+    h.mgr.connect();
+    const sock = readyFlow(h);
+    const bad: unknown[] = [
+      undefined,
+      [],
+      "x",
+      [{}],
+      [{ question: "", answers: ["a"] }],
+      [{ question: "q", answers: [] }],
+      [{ question: "q", answers: ["x".repeat(501)] }],
+      [{ question: "q", answers: ["a"] }, { question: "q", answers: ["b"] }], // 题面重复
+    ];
+    for (const answers of bad) {
+      expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", answers as AnswerEntry[]), JSON.stringify(answers)).toBe(false);
+    }
+    expect(approvalResponses(sock)).toEqual([]);
+  });
+
+  it("未 ready 时 answer 同样返回 false（与其它决定一致）", () => {
+    const h = makeManager();
+    h.mgr.connect();
+    expect(h.mgr.sendApprovalResponse("web:s-1", "req-9", "answer", "mac-demo", ENTRIES)).toBe(false);
   });
 });

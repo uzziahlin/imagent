@@ -26,6 +26,10 @@
 //! `loopback_multi_tab_same_session_two_keys_and_e2e_close`）；送达回执 `ack`
 //! 与网关信息 `gateway_info`（明文期字节级 + E2E 活跃时 enc 包装，见
 //! `loopback_ack_and_gateway_info_frames`）。
+//! v1.45 增补：驾驶舱问题卡——`approval_request` / `approvals` 快照带 `questions`、
+//! `approval_response(answer)` → recv 得 `ask:` + JSON → `approval_resolved:
+//! answered`（明文期见 `loopback_question_card_roundtrip`，E2E 活跃时 enc 包装见
+//! `loopback_question_card_e2e_encrypted`）。
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -557,6 +561,7 @@ async fn loopback_approval_roundtrip() {
             message: None,
             raw_text: None,
             cancelled: false,
+            answers: None,
         },
     )
     .await
@@ -863,6 +868,7 @@ async fn loopback_approvals_query_snapshot() {
             message: None,
             raw_text: None,
             cancelled: false,
+            answers: None,
         },
     )
     .await
@@ -2980,6 +2986,238 @@ async fn loopback_ack_and_gateway_info_frames() {
     assert_eq!(
         inner,
         r#"{"v":1,"type":"ack","machine":"test-mac","clientId":"m_enc00002","convId":"web:work","status":"rejected","reason":"not_allowed","message":"发送者未获授权，消息未被处理"}"#
+    );
+
+    let _ = std::fs::remove_file(&key_path);
+    handle.shutdown();
+    handle.wait().await;
+    drop(p);
+}
+
+// ---------------------------------------------------------------------------
+// v1.45 驾驶舱问题卡：真实 WS 回环
+// ---------------------------------------------------------------------------
+
+/// AskUserQuestion 的合法入参（一题两选项）。
+const AUQ_INPUT: &str = r#"{"questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"timeoutSecs":900}"#;
+
+/// `questions` 段在帧里的字节形态（位置：inputSummary 之后、timeoutSecs 之前）。
+const AUQ_QUESTIONS_TAIL: &str = concat!(
+    r#","questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"#,
+    r#""options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"#,
+);
+
+/// 问题卡全链路（明文期）：approval_request 带 `questions`（帧尾逐字节）→
+/// approvals 快照条目带 `questions` → 浏览器 `approval_response(answer)` → recv
+/// 得 ask_req + `ask:` + JSON → resolve 出 `approval_resolved{decision:answered}`
+/// （逐字节）；不合规的 answer 被丢弃不进 recv；问题卡的取消文案为「提问已取消」。
+#[tokio::test]
+async fn loopback_question_card_roundtrip() {
+    let (handle, p, mut br) = setup().await;
+
+    p.send_permission_ask(
+        &conv(),
+        "req-q",
+        "AskUserQuestion",
+        AUQ_INPUT,
+        &ReplyHint::None,
+    )
+    .await
+    .unwrap();
+    let raw = next_raw_of_type(&mut br, "approval_request").await;
+    assert!(
+        raw.ends_with(&format!("{AUQ_QUESTIONS_TAIL}\"timeoutSecs\":300}}")),
+        "问题卡帧尾逐字节（questions 在 timeoutSecs 之前）：{raw}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(v["requestId"], "req-q");
+    assert_eq!(v["tool"], "AskUserQuestion");
+    assert_eq!(v["convId"], CONV);
+    assert_eq!(v["machine"], MACHINE);
+
+    // 待审批快照：条目带 questions。
+    br.send(Message::text(format!(
+        r#"{{"v":1,"type":"approvals_query","machine":"{MACHINE}"}}"#
+    )))
+    .await
+    .unwrap();
+    let v = next_of_type(&mut br, "approvals").await;
+    let items = v["items"].as_array().expect("items 为数组");
+    assert_eq!(items.len(), 1, "{v}");
+    assert_eq!(items[0]["requestId"], "req-q");
+    assert_eq!(items[0]["tool"], "AskUserQuestion");
+    assert_eq!(
+        items[0]["questions"][0]["question"], "要查哪个环境的日志？",
+        "快照条目带 questions：{v}"
+    );
+    assert_eq!(
+        items[0]["questions"][0]["options"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // 浏览器回答：convId 原样回传（真实 SPA 行为）。
+    br.send(Message::text(
+        r#"{"v":1,"type":"approval_response","convId":"web:work","requestId":"req-q","decision":"answer","answers":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]}],"machine":"test-mac"}"#,
+    ))
+    .await
+    .unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(5), p.recv())
+        .await
+        .expect("recv 超时")
+        .unwrap();
+    assert_eq!(m.conv_id.0, CONV);
+    assert_eq!(m.ask_req.as_deref(), Some("req-q"));
+    assert_eq!(
+        m.text.as_deref(),
+        Some(
+            r#"ask:{"a":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]}]}"#
+        )
+    );
+    let reply = imagent_core::parse_reply(m.text.as_deref().unwrap());
+    assert!(
+        !reply.allow && reply.answers.is_some(),
+        "core 识别为结构化答案"
+    );
+
+    // resolve → approval_resolved(answered)：逐字节（message = 去前缀的答案摘要）。
+    p.resolve_permission_ask(&conv(), "req-q", &reply)
+        .await
+        .unwrap();
+    let raw = next_raw_of_type(&mut br, "approval_resolved").await;
+    assert_eq!(
+        raw,
+        format!(
+            r#"{{"v":1,"type":"approval_resolved","machine":"{MACHINE}","convId":"{CONV}","requestId":"req-q","decision":"answered","message":"国服生产（cn）"}}"#
+        )
+    );
+
+    // 不合规的 answer（题面重复）：Warn 丢弃，不进 recv。
+    br.send(Message::text(
+        r#"{"v":1,"type":"approval_response","convId":"web:work","requestId":"req-x","decision":"answer","answers":[{"question":"Q","answers":["a"]},{"question":"Q","answers":["b"]}]}"#,
+    ))
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), p.recv())
+            .await
+            .is_err(),
+        "不合规的 answer 不得进入 recv"
+    );
+
+    // 问题卡的取消文案（cancel_all = /stop 措辞）。
+    p.send_permission_ask(
+        &conv(),
+        "req-c",
+        "AskUserQuestion",
+        AUQ_INPUT,
+        &ReplyHint::None,
+    )
+    .await
+    .unwrap();
+    let _ = next_of_type(&mut br, "approval_request").await;
+    p.cancel_all_permission_asks(&conv()).await.unwrap();
+    let v = next_of_type(&mut br, "approval_resolved").await;
+    assert_eq!(v["requestId"], "req-c");
+    assert_eq!(v["decision"], "cancelled");
+    assert_eq!(v["message"], "提问已取消（任务被 /stop 中断）");
+
+    handle.shutdown();
+    handle.wait().await;
+    drop(p);
+}
+
+/// E2E 活跃时问题卡的往返全部走 enc：带 `questions` 的 approval_request，中继
+/// 可见的帧体不泄露类型 / 题面 / 选项；浏览器 enc 包裹的 `approval_response
+/// (answer)` 进网关，解密后进 recv（ask_req + `ask:` + JSON）。新增字段自动受
+/// E2E 保护——业务帧白名单未动。
+#[tokio::test]
+async fn loopback_question_card_e2e_encrypted() {
+    let (handle, sk) = spawn_test_relay().await;
+    let addr = handle.addr;
+    let key_path = e2e_test_key_path("question-card");
+    let p = WebPlatform::new_with_e2e(
+        format!("ws://{addr}/gateway"),
+        GatewayCredential::Key(sk),
+        "default".to_string(),
+        MACHINE.to_string(),
+        &key_path,
+        loopback_store("question-card").await,
+        valid_ws_dir(),
+        nop_models(),
+        Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
+        imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
+        300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+    );
+    eventually(Duration::from_secs(10), || p.is_online()).await;
+
+    let mut br = connect_ws(&addr, "/ws", None).await;
+    br.send(Message::text(format!(
+        r#"{{"v":1,"type":"hello","token":"{USER_TOKEN}"}}"#
+    )))
+    .await
+    .unwrap();
+    let ack: serde_json::Value = serde_json::from_str(&next_text(&mut br).await).unwrap();
+    let sid = ack["session"]["id"].as_str().unwrap().to_string();
+    let _machines = next_of_type(&mut br, "machines").await;
+    let k = e2e_handshake(&mut br, &sid).await;
+
+    // 问题卡请求：enc 包裹的 approval_request（带 questions）。
+    let conv = ConvId("web:s-ab12".into());
+    p.send_permission_ask(
+        &conv,
+        "req-9",
+        "AskUserQuestion",
+        AUQ_INPUT,
+        &ReplyHint::None,
+    )
+    .await
+    .unwrap();
+    let envelope = next_raw_of_type(&mut br, "enc").await;
+    let boxed = serde_json::from_str::<serde_json::Value>(&envelope).unwrap()["box"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let inner = e2e_open(&k, &boxed);
+    assert!(
+        !envelope.contains(r#""type":"approval_request""#)
+            && !envelope.contains("要查哪个环境")
+            && !envelope.contains("国服生产"),
+        "中继可见的 enc 帧体不得泄露内帧类型 / 题面 / 选项：{envelope}"
+    );
+    let v: serde_json::Value = serde_json::from_str(&inner).unwrap();
+    assert_eq!(v["type"], "approval_request", "{inner}");
+    assert_eq!(v["requestId"], "req-9");
+    assert!(
+        inner.contains(AUQ_QUESTIONS_TAIL),
+        "enc 内帧带 questions：{inner}"
+    );
+    assert_eq!(v["questions"][0]["question"], "要查哪个环境的日志？");
+
+    // 浏览器回答：enc 包裹的 approval_response(answer)。
+    br.send(Message::text(
+        serde_json::json!({
+            "v": 1, "type": "enc", "machine": MACHINE,
+            "box": e2e_seal(
+                &k,
+                r#"{"v":1,"type":"approval_response","convId":"web:s-ab12","requestId":"req-9","decision":"answer","answers":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}]}"#,
+            ),
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+    let m = tokio::time::timeout(Duration::from_secs(5), p.recv())
+        .await
+        .expect("recv 超时")
+        .unwrap();
+    assert_eq!(m.conv_id.0, "web:s-ab12");
+    assert_eq!(m.ask_req.as_deref(), Some("req-9"));
+    assert_eq!(
+        m.text.as_deref(),
+        Some(r#"ask:{"a":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}]}"#)
     );
 
     let _ = std::fs::remove_file(&key_path);

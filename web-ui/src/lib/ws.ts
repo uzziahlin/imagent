@@ -95,13 +95,18 @@
 // pagehide 时对每台已加密（active）的机器各发一帧密文 e2e_close，通知网关
 // 回收本标签页的会话密钥（best-effort；崩溃 / 被杀的标签页发不出，由网关的
 // 空闲回收兜底）。监听随 connect 注册、close 与终态移除（与 visibility 同纪律）。
+// v1.45 问题卡：sendApprovalResponse 增可选 answers（仅 decision === "answer"
+// 携带，键序照契约 §2.1；其它决定的帧字节与此前完全一致；answers 不合规提前
+// 拒发）。
 
 import {
   DEFAULT_MACHINE,
+  answerEntriesOk,
   encodeFrame,
   normalizeExpiryMs,
   parseFrame,
-  type ApprovalDecision,
+  type AnswerEntry,
+  type ApprovalResponseDecision,
   type AsrResultFrame,
   type EncFrame,
   type E2eAckFrame,
@@ -455,13 +460,26 @@ export class WsManager {
   }
 
   /** convId / requestId 原样回传 approval_request 帧里的值；machine =
-   *  审批来源机器（非当前选中机器的审批也回对应机器）。 */
+   *  审批来源机器（非当前选中机器的审批也回对应机器）。
+   *  v1.45：decision === "answer"（回答问题卡）时 answers 是必带载荷，键序照
+   *  契约 §2.1——v / type / convId / requestId / decision / answers / machine
+   *  （answers 在 decision 之后、machine 之前；machine 缺省省略）。answers 须
+   *  通过 answerEntriesOk：网关对不合规的帧整帧丢弃（用户却以为已答），这里
+   *  提前拒发——返回 false，调用方据此不移除问题卡。其它决定不带 answers 键，
+   *  帧字节与此前完全一致（既有用例逐字节钉着）。 */
   sendApprovalResponse(
     convId: string,
     requestId: string,
-    decision: ApprovalDecision,
+    decision: ApprovalResponseDecision,
     machine?: string,
+    answers?: AnswerEntry[],
   ): boolean {
+    if (decision === "answer") {
+      if (!answerEntriesOk(answers)) {
+        return false;
+      }
+      return this.send({ v: 1, type: "approval_response", convId, requestId, decision, answers, machine });
+    }
     return this.send({ v: 1, type: "approval_response", convId, requestId, decision, machine });
   }
 

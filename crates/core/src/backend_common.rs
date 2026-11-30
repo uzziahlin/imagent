@@ -496,10 +496,89 @@ fn steer_user_message(text: &str) -> String {
     )
 }
 
+/// 把一个值序列化成 JSON 文本（[`ordered_object_json`] 的值片段）。
+/// `serde_json::Value` / `String` 序列化不可失败；万一失败给 `null`（Claude Code
+/// 据此拒绝该响应，fail-closed）。
+fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "null".to_string())
+}
+
+/// 保序 JSON 对象：`(键, 值 JSON 文本)` 列表 → `{"k1":v1,"k2":v2}`，键序 = 列表
+/// 顺序，键经 serde_json 转义。**不用 `serde_json::Map`**——它的迭代序随
+/// `preserve_order` 特性有无而变（本仓库该特性只在整包二进制的构建图里被统一
+/// 进来，单编 core 时没有），承载不了字节级键序契约。
+fn ordered_object_json(pairs: &[(String, String)]) -> String {
+    let mut out = String::from("{");
+    for (i, (key, value)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&json_text(key));
+        out.push(':');
+        out.push_str(value);
+    }
+    out.push('}');
+    out
+}
+
+/// v1.45 问题卡回填：`tool_name` 是 [`crate::question::QUESTION_TOOL`] 且回复带
+/// 结构化答案并至少命中 input 里的一题（见
+/// [`crate::question::updated_input_answers`]）才返回 `Some`。
+///
+/// 产出形态（实验实证 Claude Code 2.1.332：`allow` + `updatedInput.answers` 让
+/// AskUserQuestion 成功，`answers` 以**题面原文**为键；只回 `allow` 得到「用户
+/// 未回答」）：`updatedInput` = input 对象各键（原样、原序）+ **末尾** `answers`
+/// （内部键序 = input.questions 的顺序；单答案是字符串、多答案是字符串数组）。
+fn control_response_answered_line(
+    request_id: &str,
+    reply: &crate::permission::PermissionReply,
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> Option<String> {
+    if tool_name != crate::question::QUESTION_TOOL {
+        return None;
+    }
+    let answers = crate::question::updated_input_answers(input, reply.answers.as_deref())?;
+    let mut pairs: Vec<(String, String)> = input
+        .as_object()?
+        .iter()
+        .map(|(k, v)| (k.clone(), json_text(v)))
+        .collect();
+    let answers_json = ordered_object_json(
+        &answers
+            .iter()
+            .map(|(k, v)| (k.clone(), json_text(v)))
+            .collect::<Vec<_>>(),
+    );
+    pairs.push(("answers".to_string(), answers_json));
+    Some(format!(
+        concat!(
+            "{{\"type\":\"control_response\",\"response\":{{\"subtype\":\"success\",",
+            "\"request_id\":{},\"response\":{{\"behavior\":\"allow\",",
+            "\"message\":\"\",\"updatedInput\":{}}}}}}}\n"
+        ),
+        json_text(request_id),
+        ordered_object_json(&pairs),
+    ))
+}
+
 /// 组装 control_response 响应行（写回子进程 stdin）。形态按 Agent SDK 双工协议
 /// （**待真机校准**：字段名/大小写以实测为准，错则 claude 视为未答复挂起——
 /// 兜底见 spawn 循环的 error 响应）。
-fn control_response_line(request_id: &str, reply: &crate::permission::PermissionReply) -> String {
+///
+/// v1.45：`tool_name` 是 AskUserQuestion 且回复带结构化答案时改写为 `allow` +
+/// `updatedInput`（见 [`control_response_answered_line`]）；其余情况（普通审批 /
+/// 答非所问 / 超时 / 取消 / legacy 路径）输出与 v1.44 **逐字节一致**的
+/// `{behavior, message}`。
+fn control_response_line(
+    request_id: &str,
+    reply: &crate::permission::PermissionReply,
+    tool_name: &str,
+    input: &serde_json::Value,
+) -> String {
+    if let Some(line) = control_response_answered_line(request_id, reply, tool_name, input) {
+        return line;
+    }
     // 真机校准（2026-08-30 实测 2.1.250）：request_id/subtype 嵌在 response 内、
     // 决定再嵌一层（顶层形态 claude 不认，表现为审批后无 tool_result）。
     // L16（code-review v8）：always 语义不回传 updatedPermissions——网关侧
@@ -803,9 +882,10 @@ pub async fn spawn_cli_backend(
                                     message: Some(format!("control 通道询问失败: {e}")),
                                     raw_text: None,
                                     cancelled: false,
+                                    answers: None,
                                 },
                             };
-                            control_response_line(&request_id, &reply)
+                            control_response_line(&request_id, &reply, &tool_name, &parsed_input)
                         } else {
                             // 未知 subtype：回 error 控制响应防挂起（清单外形态，
                             // 真机校准补充）。
@@ -2131,5 +2211,270 @@ mod tests {
         // 空/全杂行 → None。
         assert!(parse_task_list_snapshot("no tasks here").is_none());
         assert!(parse_task_list_snapshot("").is_none());
+    }
+}
+
+/// v1.45 驾驶舱问题卡：control_response_line 的回填形态与「其余情况逐字节不变」。
+#[cfg(test)]
+mod control_response_question_tests {
+    use super::*;
+    use crate::permission::parse_reply;
+    use crate::question::{encode_answer_text, AnswerEntry, QUESTION_TOOL};
+
+    /// v1.44 的 control_response 行（`json!` 宏独立重算）——「逐字节不变」的对照
+    /// 基准，不依赖被测函数。
+    fn legacy_line(request_id: &str, reply: &crate::permission::PermissionReply) -> String {
+        let behavior = if reply.allow { "allow" } else { "deny" };
+        format!(
+            "{}\n",
+            serde_json::json!({
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": request_id,
+                    "response": {
+                        "behavior": behavior,
+                        "message": reply.message.clone().unwrap_or_default(),
+                    }
+                }
+            })
+        )
+    }
+
+    fn auq_input() -> serde_json::Value {
+        // 各层键名都让「字母序 == 声明序」：未启用 preserve_order 的构建里
+        // `serde_json::Map`（含嵌套对象）按字母序输出，字面量断言在两种构建下
+        // 一致；「原始键序被保留」由 preserve_order 条件用例单独钉。
+        serde_json::json!({
+            "questions": [
+                {"header": "环境", "multiSelect": false,
+                 "options": [{"description": "国服生产环境", "label": "国服生产（cn）"},
+                             {"description": "国际环境", "label": "国际（global）"}],
+                 "question": "要查哪个环境的日志？"},
+                {"header": "检查项", "multiSelect": true,
+                 "options": [{"label": "单测"}, {"label": "性能回归"}],
+                 "question": "跑哪些检查？"},
+            ],
+            "zzz": {"hook": true, "toolUseID": "toolu_1"},
+        })
+    }
+
+    fn entry(question: &str, header: &str, answers: &[&str]) -> AnswerEntry {
+        AnswerEntry {
+            question: question.into(),
+            header: header.into(),
+            answers: answers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn control_response_answered_line_byte_level() {
+        let reply = parse_reply(&encode_answer_text(&[
+            entry("要查哪个环境的日志？", "环境", &["国服生产（cn）"]),
+            entry("跑哪些检查？", "", &["单测", "性能回归"]),
+        ]));
+        let line = control_response_line("req_1", &reply, QUESTION_TOOL, &auq_input());
+        assert_eq!(
+            line,
+            concat!(
+                r#"{"type":"control_response","response":{"subtype":"success","request_id":"req_1","#,
+                r#""response":{"behavior":"allow","message":"","updatedInput":{"questions":["#,
+                r#"{"header":"环境","multiSelect":false,"options":[{"description":"国服生产环境","label":"国服生产（cn）"},"#,
+                r#"{"description":"国际环境","label":"国际（global）"}],"question":"要查哪个环境的日志？"},"#,
+                r#"{"header":"检查项","multiSelect":true,"options":[{"label":"单测"},{"label":"性能回归"}],"question":"跑哪些检查？"}],"#,
+                r#""zzz":{"hook":true,"toolUseID":"toolu_1"},"answers":{"要查哪个环境的日志？":"国服生产（cn）","跑哪些检查？":["单测","性能回归"]}}}}}"#,
+                "\n",
+            ),
+            "behavior=allow、message 空、updatedInput = input 各键在前 + answers 恒在末尾；answers 键序 = input.questions 顺序、单答案字符串 / 多答案数组"
+        );
+    }
+
+    /// answers 内部键序 = input.questions 的顺序（与题面字母序相反），且不依赖
+    /// `serde_json::Map` 的迭代序。
+    #[test]
+    fn control_response_answers_follow_input_question_order() {
+        let input = serde_json::json!({"questions": [{"question": "B 题"}, {"question": "A 题"}]});
+        let reply = parse_reply(&encode_answer_text(&[
+            entry("A 题", "", &["a"]),
+            entry("B 题", "", &["b"]),
+        ]));
+        // 条目给出的顺序（A 在前）也不影响输出序。
+        let line = control_response_line("r", &reply, QUESTION_TOOL, &input);
+        // 行尾：answers 对象之后还有 updatedInput / response.response / response /
+        // 顶层 共 4 个右花括号 + 换行。
+        assert!(
+            line.ends_with(concat!(
+                r#""updatedInput":{"questions":[{"question":"B 题"},{"question":"A 题"}],"answers":{"B 题":"b","A 题":"a"}"#,
+                "}}}}\n",
+            )),
+            "{line}"
+        );
+        assert_eq!(
+            line.matches(r#""answers":"#).count(),
+            1,
+            "answers 键恰一个: {line}"
+        );
+    }
+
+    /// 启用了 preserve_order 的构建（整包二进制 / workspace 级构建）：input 的
+    /// 原始键序被保留、answers 仍恒在末尾。未启用的构建里 `serde_json::Map` 本身
+    /// 不保序，无从断言「原序」，跳过。
+    #[test]
+    fn control_response_keeps_input_key_order_when_preserve_order() {
+        let probe = serde_json::to_string(&serde_json::json!({"z": 1, "a": 2})).unwrap();
+        if !probe.starts_with(r#"{"z":"#) {
+            eprintln!("serde_json 未启用 preserve_order，跳过原序断言");
+            return;
+        }
+        let input = serde_json::json!({"zeta": 1, "questions": [{"question": "Q"}], "alpha": 2});
+        let reply = parse_reply(&encode_answer_text(&[entry("Q", "", &["a"])]));
+        assert_eq!(
+            control_response_line("r", &reply, QUESTION_TOOL, &input),
+            concat!(
+                r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","#,
+                r#""response":{"behavior":"allow","message":"","updatedInput":{"zeta":1,"questions":[{"question":"Q"}],"alpha":2,"answers":{"Q":"a"}}}}}"#,
+                "\n",
+            )
+        );
+    }
+
+    /// request_id 含需转义字符时仍产出合法 JSON（逐字节）。
+    #[test]
+    fn control_response_answered_escapes_request_id() {
+        let input = serde_json::json!({"questions": [{"question": "Q"}]});
+        let reply = parse_reply(&encode_answer_text(&[entry("Q", "", &["说\"hi\""])]));
+        assert_eq!(
+            control_response_line("a\"b\\c", &reply, QUESTION_TOOL, &input),
+            concat!(
+                r#"{"type":"control_response","response":{"subtype":"success","request_id":"a\"b\\c","#,
+                r#""response":{"behavior":"allow","message":"","updatedInput":{"questions":[{"question":"Q"}],"answers":{"Q":"说\"hi\""}}}}}"#,
+                "\n",
+            )
+        );
+    }
+
+    /// 其余情况输出与 v1.44 **逐字节一致**（对照 `json!` 独立重算的基准）：
+    /// 普通 allow / deny+message、AskUserQuestion 的 allow / deny / 取消、
+    /// 非 AskUserQuestion 工具即使带 answers（input 是 / 不是 AskUserQuestion 形状
+    /// 各有；工具名大小写与首尾空白敏感）、answers 答非所问、input 形状不对。
+    #[test]
+    fn control_response_other_cases_byte_identical() {
+        let allow = crate::permission::PermissionReply {
+            allow: true,
+            always: false,
+            message: None,
+            raw_text: Some("y".into()),
+            cancelled: false,
+            answers: None,
+        };
+        let deny = parse_reply("n");
+        let answered = parse_reply(&encode_answer_text(&[entry("Q", "", &["a"])]));
+        let cancelled = crate::permission::PermissionReply {
+            allow: false,
+            always: false,
+            message: Some("cancelled（任务被 /stop 中断或审批超时）".into()),
+            raw_text: None,
+            cancelled: true,
+            answers: None,
+        };
+        let bash_input = serde_json::json!({"command": "ls"});
+        let auq = auq_input();
+        // 命中 auq 题面的结构化答案（只有工具名也对得上时才允许回填）。
+        let hit = parse_reply(&encode_answer_text(&[entry(
+            "要查哪个环境的日志？",
+            "环境",
+            &["国服生产（cn）"],
+        )]));
+        let off = parse_reply(&encode_answer_text(&[entry("别的题", "", &["a"])]));
+        let scalar = serde_json::json!("not an object");
+        let empty = serde_json::json!({});
+        let cases: Vec<(
+            &str,
+            &crate::permission::PermissionReply,
+            &str,
+            &serde_json::Value,
+        )> = vec![
+            ("r1", &allow, "Bash", &bash_input),
+            ("r2", &deny, "Bash", &bash_input),
+            ("r3", &allow, QUESTION_TOOL, &auq),
+            ("r4", &deny, QUESTION_TOOL, &auq),
+            ("r5", &cancelled, QUESTION_TOOL, &auq),
+            ("r6", &answered, "Bash", &bash_input),
+            ("r7", &answered, "Write", &auq),
+            // 工具名门（安全门，变异 M9 的区分点）：非 AskUserQuestion 的工具即使
+            // input 恰好是 AskUserQuestion 形状、答案也**命中**题面，也**不得**被改写
+            // 成 allow + updatedInput——否则一次 Bash 审批会被当成问题卡放行。
+            // （答案不命中时 updated_input_answers 自己就返回 None，区分不出这道门。）
+            ("r7b", &hit, "Bash", &auq),
+            ("r7c", &hit, "askuserquestion", &auq),
+            ("r7d", &hit, "AskUserQuestion ", &auq),
+            ("r7e", &hit, "", &auq),
+            ("r8", &answered, QUESTION_TOOL, &scalar),
+            ("r9", &answered, QUESTION_TOOL, &empty),
+            ("r10", &off, QUESTION_TOOL, &auq),
+        ];
+        for (id, reply, tool, input) in cases {
+            let got = control_response_line(id, reply, tool, input);
+            assert_eq!(
+                got,
+                legacy_line(id, reply),
+                "须与 v1.44 逐字节一致：{id} / {tool}"
+            );
+            assert!(
+                !got.contains("updatedInput"),
+                "{id} / {tool} 不得出现 updatedInput"
+            );
+        }
+        // 文档化形态（手写字面量，防对照基准与实现一起漂移）。v1.44 的行由
+        // `json!` 宏产出，字节形态随 serde_json 是否启用 preserve_order 而变
+        // （整包二进制 = 声明序；单编 core = 字母序）——两种都钉住。
+        let preserve_order = serde_json::to_string(&serde_json::json!({"z": 1, "a": 2}))
+            .unwrap()
+            .starts_with(r#"{"z":"#);
+        let (deny_line, allow_line, choice_line) = if preserve_order {
+            (
+                concat!(
+                    r#"{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"behavior":"deny","message":"denied by user reply: n"}}}"#,
+                    "\n",
+                ),
+                concat!(
+                    r#"{"type":"control_response","response":{"subtype":"success","request_id":"req_1","response":{"behavior":"allow","message":""}}}"#,
+                    "\n",
+                ),
+                concat!(
+                    r#"{"type":"control_response","response":{"subtype":"success","request_id":"r","response":{"behavior":"deny","message":"用户选择：先做数据库迁移"}}}"#,
+                    "\n",
+                ),
+            )
+        } else {
+            (
+                concat!(
+                    r#"{"response":{"request_id":"req_1","response":{"behavior":"deny","message":"denied by user reply: n"},"subtype":"success"},"type":"control_response"}"#,
+                    "\n",
+                ),
+                concat!(
+                    r#"{"response":{"request_id":"req_1","response":{"behavior":"allow","message":""},"subtype":"success"},"type":"control_response"}"#,
+                    "\n",
+                ),
+                concat!(
+                    r#"{"response":{"request_id":"r","response":{"behavior":"deny","message":"用户选择：先做数据库迁移"},"subtype":"success"},"type":"control_response"}"#,
+                    "\n",
+                ),
+            )
+        };
+        assert_eq!(
+            control_response_line("req_1", &deny, "Bash", &bash_input),
+            deny_line
+        );
+        assert_eq!(
+            control_response_line("req_1", &allow, "Bash", &bash_input),
+            allow_line
+        );
+        // legacy 语义的 `ask:<选项>`（非结构化）仍是 deny + message。
+        let choice = parse_reply("ask:先做数据库迁移");
+        assert_eq!(
+            control_response_line("r", &choice, QUESTION_TOOL, &auq),
+            choice_line
+        );
     }
 }

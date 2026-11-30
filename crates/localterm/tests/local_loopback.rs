@@ -235,6 +235,7 @@ async fn approval_full_loop() {
                 message: None,
                 raw_text: None,
                 cancelled: false,
+                answers: None,
             },
         )
         .await

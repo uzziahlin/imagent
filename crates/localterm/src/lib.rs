@@ -660,6 +660,7 @@ mod tests {
             message: None,
             raw_text: None,
             cancelled: false,
+            answers: None,
         };
         assert_eq!(resolved_decision(&reply(true, false)), "allow");
         assert_eq!(resolved_decision(&reply(true, true)), "always");

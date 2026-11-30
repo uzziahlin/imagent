@@ -137,6 +137,10 @@ struct MockPlatform {
     /// 带回执关联 id 的消息在三个明确丢弃点被丢弃时才有条目。同步钩子，用
     /// std Mutex。
     rejected: RejectsHandle,
+    /// v1.45：resolve_permission_ask 收到的 (conv, request_id, reply) 全记录——问题卡
+    /// 的结构化答案是否原样到达平台（web 据此发 approval_resolved: answered）的
+    /// 接线断言用。闸门变体的行为不变（先记录再走闸门）。
+    resolved: Arc<TokioMutex<Vec<(String, String, crate::permission::PermissionReply)>>>,
 }
 
 impl MockPlatform {
@@ -158,6 +162,7 @@ impl MockPlatform {
             window_events: Arc::new(TokioMutex::new(Vec::new())),
             windows_changed: Arc::new(std::sync::Mutex::new(Vec::new())),
             rejected: Arc::new(std::sync::Mutex::new(Vec::new())),
+            resolved: Arc::new(TokioMutex::new(Vec::new())),
         };
         (p, inbox, send_count)
     }
@@ -336,10 +341,14 @@ impl Platform for MockPlatform {
     /// P2（v13）：闸门变体——记录「已进入」后挂起等 notify（30s 兜底防悬挂）。
     async fn resolve_permission_ask(
         &self,
-        _conv: &ConvId,
-        _request_id: &str,
-        _reply: &crate::permission::PermissionReply,
+        conv: &ConvId,
+        request_id: &str,
+        reply: &crate::permission::PermissionReply,
     ) -> Result<()> {
+        self.resolved
+            .lock()
+            .await
+            .push((conv.0.clone(), request_id.to_string(), reply.clone()));
         if let Some(g) = &self.resolve_gate {
             self.inbox.lock().await.push("[resolve-enter]".to_string());
             let _ = tokio::time::timeout(Duration::from_secs(30), g.notified()).await;
@@ -6293,6 +6302,7 @@ async fn wait_reply_buzz_once_then_timeout() {
                     message: None,
                     raw_text: Some("y".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -10848,4 +10858,265 @@ async fn rm_peer_conv_deletes_without_agent() {
         .await
         .unwrap();
     assert!(rows.rows.is_empty(), "peer: conv outbound 应全删");
+}
+
+// ---------- v1.45 驾驶舱问题卡：结构化答案经 recv 循环 / 权限 socket 的接线 ----------
+
+/// v1.45：浏览器合成的回复（`ask_req` = request_id、文本 `ask:{"a":[…]}`）经 run()
+/// 的 recv 循环被消费——router 收到带 `answers` 的 reply（allow=false）、平台
+/// `resolve_permission_ask` 收到同一份 reply（web 据此回 `approval_resolved:
+/// answered`）、审计落 `decision=answered`；文本不会被当作 prompt 送给 agent。
+#[tokio::test]
+async fn question_card_answer_routes_with_structured_answers() {
+    let _serial = SERIAL.lock().await;
+    let (plat, inbox, _count, recv_queue, resolved) = {
+        let (p, i, c) = MockPlatform::new();
+        let q = p.recv_queue.clone();
+        let r = p.resolved.clone();
+        (p, i, c, q, r)
+    };
+    let (back, _calls, prompts, _order) = MockBackend::new();
+    let mut ctx = build_with_parts_full(
+        Auth::new(vec!["alice".into()]),
+        plat,
+        back,
+        test_budgets(),
+        PermissionMode::Allow,
+    )
+    .await;
+    ctx.inbox = inbox.clone();
+    ctx.prompts = prompts.clone();
+    let rx = ctx
+        .disp
+        .router()
+        .register(
+            "c-q",
+            "r-q",
+            None,
+            crate::permission::PendingKind::Permission,
+            Some("AskUserQuestion"),
+            Some("alice"),
+        )
+        .await;
+
+    let text = crate::question::encode_answer_text(&[
+        crate::question::AnswerEntry {
+            question: "要查哪个环境的日志？".into(),
+            header: "环境".into(),
+            answers: vec!["国服生产（cn）".into()],
+        },
+        crate::question::AnswerEntry {
+            question: "检查项".into(),
+            header: String::new(),
+            answers: vec!["单测".into(), "性能回归".into()],
+        },
+    ]);
+    let mut m = msg("c-q", "alice", &text);
+    m.ask_req = Some("r-q".into());
+    *recv_queue.lock().await = Some(vec![m]);
+    let run_handle = {
+        let disp = ctx.disp.clone();
+        tokio::spawn(async move {
+            let _ = disp.run().await;
+        })
+    };
+
+    let reply = tokio::time::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("结构化答案应被当作审批回复消费")
+        .expect("sender 未 drop");
+    assert!(!reply.allow && !reply.always && !reply.cancelled);
+    assert_eq!(reply.answers.as_ref().map(Vec::len), Some(2));
+    assert_eq!(
+        reply.message.as_deref(),
+        Some("用户选择：环境=国服生产（cn）；检查项=单测、性能回归")
+    );
+    assert_eq!(reply.raw_text.as_deref(), Some(text.as_str()));
+
+    // wait_until 的谓词是可重复调用的 Fn 闭包：句柄克隆一份移进去。
+    let resolved_probe = resolved.clone();
+    assert!(
+        wait_until(&ctx, |_c| {
+            let resolved_probe = resolved_probe.clone();
+            Box::pin(async move {
+                resolved_probe
+                    .lock()
+                    .await
+                    .iter()
+                    .any(|(cv, rq, r)| cv == "c-q" && rq == "r-q" && r.answers.is_some())
+            })
+        })
+        .await,
+        "平台 resolve_permission_ask 应收到带 answers 的同一份 reply: {:?}",
+        resolved.lock().await
+    );
+    assert!(
+        wait_until(&ctx, |c| {
+            Box::pin(async move {
+                c.check()
+                    .await
+                    .list_audit_since("permission_decision", 0)
+                    .await
+                    .map(|rows| {
+                        rows.iter().any(|r| {
+                            r.detail.as_deref().is_some_and(|d| {
+                                d.contains("tool=AskUserQuestion decision=answered")
+                            })
+                        })
+                    })
+                    .unwrap_or(false)
+            })
+        })
+        .await,
+        "审计应落 permission_decision decision=answered"
+    );
+    assert!(
+        !ctx.disp.router().has_pending("c-q").await,
+        "pending 已消费"
+    );
+    assert!(
+        ctx.prompts
+            .lock()
+            .await
+            .iter()
+            .all(|p| !p.starts_with("ask:")),
+        "回复文本不得作为 prompt 送给 agent: {:?}",
+        ctx.prompts.lock().await
+    );
+
+    ctx.disp.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(5), run_handle).await;
+    drop_db(ctx.db).await;
+}
+
+/// v1.45：权限 socket 的 permission 分支（真 socket 往返）——AskUserQuestion 的询问
+/// 发出后用户回结构化答案，socket 回复行带 `answers`（键序 allow, message,
+/// answers，逐字节）；普通审批的回复行与 v1.44 逐字节一致（不带 answers 键）。
+#[cfg(unix)]
+#[tokio::test]
+async fn permission_socket_reply_carries_structured_answers() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    let _serial = SERIAL.lock().await;
+    let ctx = build_with_mode(Auth::new(vec!["alice".into()]), PermissionMode::Ask).await;
+    let dir = std::env::temp_dir().join(format!("imagent-sock-answer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("permission.sock");
+    ctx.disp
+        .spawn_socket_accept(sock.to_string_lossy().into_owned());
+    let token_path = dir.join("permission.token");
+    for _ in 0..2000 {
+        if sock.exists() && token_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+
+    /// 发一行请求、等该请求登记为 pending（core 先 register 占位再发询问，故
+    /// pending 出现即询问已送达）、投递回复、读回一行。
+    async fn roundtrip(
+        ctx: &Ctx,
+        sock: &std::path::Path,
+        token: &str,
+        request_id: &str,
+        tool_name: &str,
+        reply: crate::permission::PermissionReply,
+    ) -> String {
+        let mut s = tokio::net::UnixStream::connect(sock).await.unwrap();
+        s.write_all(format!("{token}\n").as_bytes()).await.unwrap();
+        let req = serde_json::json!({
+            "conv_id": "c-ans", "request_id": request_id, "tool_name": tool_name,
+            "input": {"questions": [{"question": "要查哪个环境的日志？"}]},
+        });
+        s.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        assert!(
+            wait_until(ctx, |c| {
+                Box::pin(async move { c.disp.router().has_pending("c-ans").await })
+            })
+            .await,
+            "请求应登记为 pending（询问已送达 IM）: {:?}",
+            ctx.inbox.lock().await
+        );
+        assert!(
+            ctx.inbox.lock().await.iter().any(|t| t.contains(tool_name)),
+            "询问文本应含工具名 {tool_name}: {:?}",
+            ctx.inbox.lock().await
+        );
+        ctx.disp
+            .router()
+            .route("c-ans", Some(request_id), None, reply)
+            .await
+            .expect("pending 应仍在等待");
+        let mut buf = String::new();
+        let mut r = tokio::io::BufReader::new(s);
+        let _ = tokio::time::timeout(Duration::from_secs(2), r.read_line(&mut buf)).await;
+        buf
+    }
+
+    // 问题卡：结构化答案 → 回复行带 answers（逐字节）。
+    let text = crate::question::encode_answer_text(&[
+        crate::question::AnswerEntry {
+            question: "要查哪个环境的日志？".into(),
+            header: "环境".into(),
+            answers: vec!["国服生产（cn）".into()],
+        },
+        crate::question::AnswerEntry {
+            question: "检查项".into(),
+            header: String::new(),
+            answers: vec!["单测".into(), "性能回归".into()],
+        },
+    ]);
+    let line = roundtrip(
+        &ctx,
+        &sock,
+        &token,
+        "q-1",
+        "AskUserQuestion",
+        crate::permission::parse_reply(&text),
+    )
+    .await;
+    assert_eq!(
+        line,
+        concat!(
+            r#"{"allow":false,"message":"用户选择：环境=国服生产（cn）；检查项=单测、性能回归","#,
+            r#""answers":[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]},"#,
+            r#"{"question":"检查项","answers":["单测","性能回归"]}]}"#,
+            "\n",
+        )
+    );
+
+    // 普通审批：allow → 回复行与 v1.44 逐字节一致（无 answers 键）。
+    let line = roundtrip(
+        &ctx,
+        &sock,
+        &token,
+        "p-1",
+        "Bash",
+        crate::permission::parse_reply("y"),
+    )
+    .await;
+    assert_eq!(line, "{\"allow\":true,\"message\":null}\n");
+    // 普通审批的 legacy `ask:<选项>`：deny + message，无 answers 键。
+    let line = roundtrip(
+        &ctx,
+        &sock,
+        &token,
+        "p-2",
+        "Bash",
+        crate::permission::parse_reply("ask:先做数据库迁移"),
+    )
+    .await;
+    assert_eq!(
+        line,
+        "{\"allow\":false,\"message\":\"用户选择：先做数据库迁移\"}\n"
+    );
+
+    ctx.disp.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+    drop_db(ctx.db).await;
 }

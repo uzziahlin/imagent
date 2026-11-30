@@ -12,6 +12,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+use crate::question::USER_CHOICE_PREFIX;
 use std::time::Instant;
 use tokio::sync::{oneshot, Mutex};
 
@@ -57,13 +59,33 @@ pub enum Decision {
     Deny,
     /// 「always / 始终允许」：本次会话内该工具后续调用跳过审批。
     AllowAlways,
+    /// v1.45：`AskUserQuestion` 问题卡的结构化答案（`ask:` + JSON，见
+    /// [`crate::question`]）。权限语义仍是 deny（不执行内建工具、fail-closed），
+    /// 只是审计上与「用户拒绝」区分开；指标标签不动（仍记 deny）。
+    Answered,
 }
 
-/// 文本 → 三态决定（allow/deny/always）。与 [`parse_reply`] 同词表，供需要
-/// 区分「始终允许」的调用方使用（parse_reply 以 `always` 标志承载同一信息）。
+impl Decision {
+    /// 审计明细里的 decision 字面量（`permission_decision` / `ask_answer` 审计行
+    /// `decision=` 的值）。
+    pub fn audit_word(self) -> &'static str {
+        match self {
+            Decision::AllowAlways => "allow_always",
+            Decision::Allow => "allow",
+            Decision::Deny => "deny",
+            Decision::Answered => "answered",
+        }
+    }
+}
+
+/// 文本 → 决定（allow/deny/always + v1.45 的 answered）。与 [`parse_reply`] 同
+/// 词表，供需要区分「始终允许」「问题卡已回答」的调用方使用（parse_reply 以
+/// `always` / `answers` 字段承载同一信息）。
 pub fn parse_decision(text: &str) -> Decision {
     let r = parse_reply(text);
-    if r.always {
+    if r.answers.is_some() {
+        Decision::Answered
+    } else if r.always {
         Decision::AllowAlways
     } else if r.allow {
         Decision::Allow
@@ -89,6 +111,10 @@ pub struct PermissionReply {
     /// 放弃）而非把 cancel 文案当用户回答回写；permission 路径语义不变
     /// （allow=false 即 deny）。用户真实答复恒 false。
     pub cancelled: bool,
+    /// v1.45：AskUserQuestion 的结构化答案。只有 parse_reply 的结构化分支（ask: + JSON）
+    /// 置位；其余路径恒 None。allow 恒 false（不执行内建工具的语义不变——是否改写成
+    /// allow + updatedInput 由后端适配层决定，见 backend_common::control_response_line）。
+    pub answers: Option<Vec<crate::question::AnswerEntry>>,
 }
 
 /// 精确 allow 词表（trim + 小写后全字匹配）。P2-G/P2-12：不用「首字符 y/Y」
@@ -179,11 +205,30 @@ pub fn parse_reply(text: &str) -> PermissionReply {
             message: Some("empty reply".into()),
             raw_text: None,
             cancelled: false,
+            answers: None,
         };
     }
     // P6（AskUserQuestion 答案路由）：问题卡的选项按钮回调转成 "ask:<选项>"。
     // 语义 = 不执行内建工具（headless 下它没有交互面），选择经 message 回给
     // agent —— deny + message 是权限协议里 agent 能读到用户输入的唯一通道。
+    // v1.45（驾驶舱问题卡）：结构化答案 `ask:{"a":[…]}`（见 crate::question）——
+    // 多题 / 多选 / 自由输入经同一 ask: 通道回传，answers 供后端适配层回填
+    // updatedInput.answers（Claude Code 据此让 AskUserQuestion 成功）；message 仍是
+    // 模型可见的摘要，其它后端（ACP / legacy MCP / codex-app）继续走 deny + message。
+    // 形态不符（既有的 `ask:<选项>` 回调）返回 None，落到下方既有分支。
+    if let Some(entries) = crate::question::parse_answer_text(t) {
+        return PermissionReply {
+            allow: false,
+            always: false,
+            message: Some(format!(
+                "{USER_CHOICE_PREFIX}{}",
+                crate::question::answer_summary(&entries)
+            )),
+            raw_text: Some(t.to_string()),
+            cancelled: false,
+            answers: Some(entries),
+        };
+    }
     if let Some(choice) = t.strip_prefix("ask:") {
         let choice = choice.trim();
         if !choice.is_empty() {
@@ -193,6 +238,7 @@ pub fn parse_reply(text: &str) -> PermissionReply {
                 message: Some(format!("用户选择：{choice}")),
                 raw_text: Some(format!("用户选择：{choice}")),
                 cancelled: false,
+                answers: None,
             };
         }
     }
@@ -214,6 +260,7 @@ pub fn parse_reply(text: &str) -> PermissionReply {
         },
         raw_text: Some(t.to_string()),
         cancelled: false,
+        answers: None,
     }
 }
 
@@ -501,6 +548,7 @@ impl PermissionRouter {
                 message: Some("superseded（同一请求被重新发起）".into()),
                 raw_text: None,
                 cancelled: true,
+                answers: None,
             });
         }
         list.push(entry);
@@ -516,6 +564,7 @@ impl PermissionRouter {
                 message: Some("cancelled（pending 超上限，最旧询问被收敛）".into()),
                 raw_text: Some(EVICTED_SENTINEL.to_string()),
                 cancelled: true,
+                answers: None,
             });
         }
         rx
@@ -615,6 +664,7 @@ impl PermissionRouter {
                 message: Some("cancelled（任务被 /stop 中断或审批超时）".into()),
                 raw_text: None,
                 cancelled: true,
+                answers: None,
             });
         }
     }
@@ -639,6 +689,7 @@ impl PermissionRouter {
                     message: Some("cancelled（任务被 /stop 中断或审批超时）".into()),
                     raw_text: None,
                     cancelled: true,
+                    answers: None,
                 });
                 p.request_id
             })
@@ -764,6 +815,7 @@ mod tests {
                     message: None,
                     raw_text: Some("OK".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -805,7 +857,8 @@ mod tests {
                     always: false,
                     message: None,
                     raw_text: None,
-                    cancelled: false
+                    cancelled: false,
+                    answers: None,
                 }
             )
             .await
@@ -836,6 +889,7 @@ mod tests {
                     message: None,
                     raw_text: Some("用户选择：B".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -858,6 +912,7 @@ mod tests {
                     message: None,
                     raw_text: Some("y".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -901,6 +956,7 @@ mod tests {
                     message: None,
                     raw_text: Some("y".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1058,6 +1114,7 @@ mod tests {
                     message: None,
                     raw_text: Some("always".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await
@@ -1090,6 +1147,7 @@ mod tests {
                     message: None,
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1108,6 +1166,7 @@ mod tests {
                     message: None,
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1165,6 +1224,7 @@ mod tests {
                     message: None,
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1188,6 +1248,7 @@ mod tests {
                     message: None,
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1237,6 +1298,7 @@ mod tests {
                     message: None,
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1293,6 +1355,7 @@ mod tests {
                     message: None,
                     raw_text: Some("y".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await
@@ -1319,6 +1382,7 @@ mod tests {
                     message: None,
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await
@@ -1365,6 +1429,7 @@ mod tests {
                     message: None,
                     raw_text: None,
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1462,6 +1527,7 @@ mod tests {
                     message: None,
                     raw_text: Some("y".into()),
                     cancelled: false,
+                    answers: None,
                 },
             )
             .await;
@@ -1550,5 +1616,176 @@ mod approval_set_tests {
         // 集外 = 放行。
         assert!(!needs_approval(&set, "Write"));
         assert!(!needs_approval(&set, "WebFetch"));
+    }
+}
+
+/// v1.45 驾驶舱问题卡：`parse_reply` 的结构化分支（`ask:` + JSON）与 Decision。
+#[cfg(test)]
+mod question_reply_tests {
+    use super::*;
+    use crate::question::{encode_answer_text, AnswerEntry};
+
+    fn entry(question: &str, header: &str, answers: &[&str]) -> AnswerEntry {
+        AnswerEntry {
+            question: question.into(),
+            header: header.into(),
+            answers: answers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 结构化答案：allow / always / cancelled 恒 false，answers 置位，message 是
+    /// `用户选择：` + 摘要，raw_text 是原文（ask: + JSON）；parse_decision → Answered。
+    #[test]
+    fn parse_reply_structured_answer_sets_answers() {
+        let entries = vec![
+            entry("要查哪个环境的日志？", "环境", &["国服生产（cn）"]),
+            entry("检查项", "", &["单测", "性能回归"]),
+        ];
+        let text = encode_answer_text(&entries);
+        assert!(
+            text.starts_with("ask:{"),
+            "装进既有的 ask: 文本通道: {text}"
+        );
+        let r = parse_reply(&text);
+        assert!(!r.allow, "结构化答案不执行内建工具（allow 恒 false）");
+        assert!(!r.always);
+        assert!(!r.cancelled, "用户真实答复不带 cancelled");
+        assert_eq!(
+            r.message.as_deref(),
+            Some("用户选择：环境=国服生产（cn）；检查项=单测、性能回归")
+        );
+        assert_eq!(
+            r.raw_text.as_deref(),
+            Some(text.as_str()),
+            "raw_text = 原文"
+        );
+        assert_eq!(r.answers, Some(entries));
+        assert_eq!(parse_decision(&text), Decision::Answered);
+        assert_eq!(Decision::Answered.audit_word(), "answered");
+
+        // 单条目：摘要只出答案（与飞书问题卡单选的模型可见文案同形）。
+        let one = encode_answer_text(&[entry("Q", "环境", &["国服生产（cn）"])]);
+        let r = parse_reply(&one);
+        assert_eq!(r.message.as_deref(), Some("用户选择：国服生产（cn）"));
+        assert_eq!(r.answers.as_deref().map(<[AnswerEntry]>::len), Some(1));
+        assert_eq!(parse_decision(&one), Decision::Answered);
+    }
+
+    /// 输入先 trim：前后空白不影响识别，raw_text / message 取 trim 后的文本。
+    #[test]
+    fn parse_reply_structured_answer_trims_input() {
+        let body = encode_answer_text(&[entry("Q", "", &["a"])]);
+        let r = parse_reply(&format!("  \n{body} \t"));
+        assert!(r.answers.is_some());
+        assert_eq!(r.raw_text.as_deref(), Some(body.as_str()));
+    }
+
+    /// 既有的 `ask:<选项>` 回调与词表分支不受影响：answers 恒 None、仍按 deny
+    /// / allow 解析；`ask:` 后以 `{` 开头但不是结构化形态的文本回落既有分支。
+    #[test]
+    fn parse_reply_legacy_ask_and_words_carry_no_answers() {
+        // 飞书问题卡选项按钮。
+        let r = parse_reply("ask:先做数据库迁移");
+        assert!(r.answers.is_none());
+        assert_eq!(r.message.as_deref(), Some("用户选择：先做数据库迁移"));
+        assert_eq!(r.raw_text.as_deref(), Some("用户选择：先做数据库迁移"));
+        assert_eq!(parse_decision("ask:先做数据库迁移"), Decision::Deny);
+
+        // `{` 开头但非结构化形态（选项文本恰以花括号起头 / 数组 / 缺 a / 不合规）。
+        for text in [
+            "ask:{not json}",
+            "ask:[1]",
+            "ask:{}",
+            r#"ask:{"b":[]}"#,
+            r#"ask:{"a":[]}"#,
+            r#"ask:{"a":[{"question":"Q"}]}"#,
+            // 形态合规但 JSON 里 a 的条目不合规（题面重复）。
+            r#"ask:{"a":[{"question":"Q","answers":["a"]},{"question":"Q","answers":["b"]}]}"#,
+        ] {
+            let r = parse_reply(text);
+            assert!(r.answers.is_none(), "不应识别为结构化答案: {text}");
+            let choice = text.strip_prefix("ask:").unwrap().trim();
+            let expected = format!("用户选择：{choice}");
+            assert_eq!(r.message.as_deref(), Some(expected.as_str()), "{text}");
+        }
+
+        // 词表分支（allow / always / deny / 空串 / 自由文本）answers 恒 None。
+        for text in ["y", "always", "n", "", "   ", "随便"] {
+            assert!(parse_reply(text).answers.is_none(), "{text:?}");
+        }
+        assert_eq!(parse_decision("y"), Decision::Allow);
+        assert_eq!(parse_decision("always"), Decision::AllowAlways);
+        assert_eq!(parse_decision("n"), Decision::Deny);
+    }
+
+    /// 审计词映射全集（dispatch 的 permission_decision 审计行 `decision=` 值）。
+    #[test]
+    fn audit_words_cover_all_decisions() {
+        assert_eq!(Decision::Allow.audit_word(), "allow");
+        assert_eq!(Decision::AllowAlways.audit_word(), "allow_always");
+        assert_eq!(Decision::Deny.audit_word(), "deny");
+        assert_eq!(Decision::Answered.audit_word(), "answered");
+        // 经文本入口逐一到位。
+        assert_eq!(parse_decision("y").audit_word(), "allow");
+        assert_eq!(parse_decision("always").audit_word(), "allow_always");
+        assert_eq!(parse_decision("n").audit_word(), "deny");
+        assert_eq!(
+            parse_decision(&encode_answer_text(&[entry("Q", "", &["a"])])).audit_word(),
+            "answered"
+        );
+    }
+
+    /// 系统收敛路径（cancel / cancel_all / superseded / 超上限淘汰）的 reply 永远
+    /// 不带 answers——只有用户真实答复才有。
+    #[tokio::test]
+    async fn system_cancels_never_carry_answers() {
+        let r = PermissionRouter::new();
+        let rx1 = r
+            .register(
+                "c",
+                "a",
+                None,
+                PendingKind::Permission,
+                Some("AskUserQuestion"),
+                None,
+            )
+            .await;
+        r.cancel("c", "a").await;
+        assert!(rx1.await.unwrap().answers.is_none(), "cancel");
+
+        let rx2 = r
+            .register(
+                "c",
+                "b",
+                None,
+                PendingKind::Permission,
+                Some("AskUserQuestion"),
+                None,
+            )
+            .await;
+        let _ = r.cancel_all("c").await;
+        assert!(rx2.await.unwrap().answers.is_none(), "cancel_all");
+
+        let rx3 = r
+            .register(
+                "c",
+                "d",
+                None,
+                PendingKind::Permission,
+                Some("AskUserQuestion"),
+                None,
+            )
+            .await;
+        let _rx_new = r
+            .register(
+                "c",
+                "d",
+                None,
+                PendingKind::Permission,
+                Some("AskUserQuestion"),
+                None,
+            )
+            .await;
+        assert!(rx3.await.unwrap().answers.is_none(), "superseded");
     }
 }

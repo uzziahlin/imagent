@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useReducer, useRef, useState, type FormEvent } from "react";
 import {
   ACK_TIMEOUT_TICK_MS,
+  ANSWER_MAX_CHARS,
   DEFAULT_CONV,
   DEFAULT_MACHINE,
+  answerTextOk,
   applyApprovalsSnapshot,
+  buildAnswerEntries,
   convDisplayName,
   convTitle,
   deviceSummary,
@@ -12,9 +15,11 @@ import {
   newClientId,
   peerConvOf,
   reducer,
+  soleQuestionCard,
   spaceOf,
   timedOutAcks,
   type Action,
+  type AnswerEntry,
   type ApprovalDecision,
   type ApprovalSnapshotItem,
   type AppState,
@@ -27,6 +32,7 @@ import {
   type PairingRequest,
   type PasskeyInfo,
   type PendingApproval,
+  type PendingQuestion,
   type StreamEntry,
 } from "./lib/protocol";
 import {
@@ -87,6 +93,7 @@ import { WorkspacePicker, chipCls, loadLastDir, saveLastDir } from "./components
 import { useExitMounted } from "./components/useExitMounted";
 import { MessageList } from "./components/MessageList";
 import { ApprovalPanel } from "./components/ApprovalPanel";
+import { QuestionPanel } from "./components/QuestionPanel";
 import { Composer } from "./components/Composer";
 
 /** WS 地址同源推导：https 页面 → wss，BASE_URL（/imagent/）+ ws。 */
@@ -1043,6 +1050,17 @@ export default function App() {
         lastSeqRef.current.get(historyKey(s.currentMachine, s.currentConv)) ?? 0,
         s.currentMachine,
       );
+      // v1.45 一并补查待审批与窗口快照：中继向浏览器转发业务帧是 try_send、
+      // 每连接出站队列打满即丢（crates/relay/src/lib.rs 的 CHANNEL_CAPACITY 注释
+      // 与 try_send）——手机 PWA 退到后台不读 socket 时，一次性的
+      // approval_request 可能就这样被丢掉。回到前台时 ws 层探活只保连接活性，
+      // 连接活着就不会重连；只补卡片与历史的话，错过的提问 / 审批再也回不来。
+      // 待审批集合跨机器：对全部在线机器各查一次（与 ready 触发点同一口径）；
+      // 窗口快照只看当前机器，补它一台。
+      for (const machine of s.machines) {
+        queryApprovals(machine);
+      }
+      wsRef.current?.sendWindowsQuery(s.currentMachine);
     };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
@@ -1211,13 +1229,20 @@ export default function App() {
   const outMachine = (): string | undefined =>
     state.machinesKnown ? state.currentMachine : undefined;
 
+  /** 审批 / 问题卡回传带其来源机器（可能是非当前选中机器的条目）。 */
+  const outMachineFor = (p: PendingApproval): string | undefined =>
+    state.machinesKnown ? p.machine : undefined;
+
   /** v1.7：可选 media（压缩图片）随 message 帧发送；纯图消息（text 空串）
    *  本地回显用「[图片]」占位（网关侧 text 非空则 Some、空则 None）。
    *  v1.8：/model <名> 命令发出后延时重拉一次 workspace_list——网关处理命令
    *  热设 backend.model() 后回快照，刷新命令面板「当前模型」高亮（/model
    *  本身不产生消息流回显之外的可观测反馈）。仅 `/model ` 前缀且非仅
-   *  `/model`（无参形态是查看而非切换）。 */
-  const sendMessage = (text: string, media?: MediaPayload): boolean => {
+   *  `/model`（无参形态是查看而非切换）。
+   *  v1.45：这是 **message 帧路径**。输入框直答（见 sendMessage）不适用或被
+   *  显式绕过时落到这里——重发（resend）与空态示例（onSample）刻意直连本函数：
+   *  它们发的不是「用户此刻在输入框里打的字」，不该被当成对问题卡的表达。 */
+  const sendMessageFrame = (text: string, media?: MediaPayload): boolean => {
     // v1.44：每次发送生成新的 clientId——message 帧带上它，网关据此回送达回执；
     // 本地回显的键与关联字段取同一个值（一帧对应一条回显）。
     const clientId = newClientId();
@@ -1242,16 +1267,63 @@ export default function App() {
     return ok;
   };
 
+  /** v1.45 输入框直答：当前机器**当前会话**的待答里恰好一个问题卡、且该卡恰好
+   *  一题时，输入框里打的字就是这道题的答案——发 approval_response{decision:
+   *  "answer"}（与点选项同一条回传路径），本地回显一条用户气泡并乐观移除该卡。
+   *  此前用户对着问题卡直接打字，文本作为普通 message 进网关，不被当作回复
+   *  消费（只有命中 y / n / always 词才算回复），还会被注入运行中的 agent。
+   *  不直答的情形一律走 message 路径：带图片、以 `/` 开头（命令优先）、多题
+   *  问题卡或多个待答（无从判断这句在回答哪一题）。 */
+  const sendMessage = (text: string, media?: MediaPayload): boolean => {
+    const typed = text.trim();
+    const card =
+      !media && typed !== "" && !typed.startsWith("/")
+        ? soleQuestionCard(spaceOf(state, state.currentMachine).convs[currentConv]?.pending ?? [])
+        : null;
+    if (card === null) {
+      return sendMessageFrame(text, media);
+    }
+    // 答案有长度上限（契约 ANSWER_MAX_CHARS）：超长的帧网关整帧丢弃、用户却
+    // 以为已答。输入框没有字数限制，拦在这里并说明原因，文字留在输入框。
+    if (!answerTextOk(typed)) {
+      setLocalToast({
+        text: `回答过长（上限 ${ANSWER_MAX_CHARS} 字），请精简后重发`,
+        tone: "error",
+      });
+      return false;
+    }
+    if (
+      wsRef.current?.sendApprovalResponse(
+        card.convId,
+        card.requestId,
+        "answer",
+        outMachineFor(card),
+        buildAnswerEntries(card.questions, [{ selected: [], text: typed }]),
+      )
+    ) {
+      dispatch({ type: "send_echo", convId: currentConv, text: typed, answer: true, machine: state.currentMachine });
+      dispatch({
+        type: "approval_sent",
+        convId: card.convId,
+        requestId: card.requestId,
+        machine: card.machine,
+      });
+      return true;
+    }
+    return false;
+  };
+
   /** v1.44 重发：把一条没送达 / 未确认送达的消息的文字当**新消息**再发一次
-   *  （走同一条 sendMessage 路径：新的 clientId、新的回显；原条目保持原样——
-   *  它的结局确实是那样，重发是另发一条）。没发出去（连接未就绪 / 握手
+   *  （走 message 帧路径 sendMessageFrame：新的 clientId、新的回显；原条目保持
+   *  原样——它的结局确实是那样，重发是另发一条）。没发出去（连接未就绪 / 握手
    *  fail-closed 拒发）时文字放回**当前**会话的输入框并提示：「重发」按钮只在
-   *  当前会话的消息列表里，上抛的就是当前会话的条目。以 sendMessage 的返回值
-   *  而不是连接态判断——status 为 ready 但握手待确认时帧同样发不出去，只看
-   *  连接态会让点击没有任何反应。追加而不是覆盖：用户可能正在输入别的；
-   *  连接恢复后发不发由用户决定。 */
+   *  当前会话的消息列表里，上抛的就是当前会话的条目。以返回值而不是连接态
+   *  判断——status 为 ready 但握手待确认时帧同样发不出去，只看连接态会让点击
+   *  没有任何反应。追加而不是覆盖：用户可能正在输入别的；连接恢复后发不发由
+   *  用户决定。v1.45：刻意绕开输入框直答——重发的是过去的一条消息，哪怕此刻
+   *  恰好有一张单题问题卡待答，也不该被改写成对它的回答。 */
   const resend = (text: string): void => {
-    if (sendMessage(text)) {
+    if (sendMessageFrame(text)) {
       return;
     }
     drafts.appendText(draftKey(state.currentMachine, currentConv), (prev) =>
@@ -1349,10 +1421,6 @@ export default function App() {
     wsRef.current?.saveWorkspace(name, path, outMachine());
   };
 
-  /** 审批回传带审批来源机器（可能是非当前选中机器的审批）。 */
-  const outMachineFor = (p: PendingApproval): string | undefined =>
-    state.machinesKnown ? p.machine : undefined;
-
   const respondApproval = (p: PendingApproval, decision: ApprovalDecision) => {
     // convId / requestId 原样回传 approval_request 帧里的值
     if (wsRef.current?.sendApprovalResponse(p.convId, p.requestId, decision, outMachineFor(p))) {
@@ -1363,6 +1431,34 @@ export default function App() {
         machine: p.machine,
       });
     }
+  };
+
+  /** v1.45 问题卡提交（QuestionPanel 点选项 / 点「提交回答」）：与审批回传同一条
+   *  路径，只是决定值为 "answer" 并带 answers 载荷。发出成功才乐观移除——发不
+   *  出去（未 ready / 握手 fail-closed / answers 不合规被连接层拒发）时卡片留在
+   *  原地，用户可再点。
+   *  approval_sent 带 answer:true：条目移走后 reducer 记下「本机已答、等网关
+   *  确认」，网关的 approval_resolved{answered} 到达时据此在本机留「已回答」记录
+   *  ——否则作答的这台设备上 pending 已空，那条帧会被当作噪声忽略（别的设备
+   *  pending 还在，照常有）。输入框直答不带该标记：用户气泡就是记录。 */
+  const submitAnswer = (p: PendingQuestion, entries: AnswerEntry[]) => {
+    if (wsRef.current?.sendApprovalResponse(p.convId, p.requestId, "answer", outMachineFor(p), entries)) {
+      dispatch({
+        type: "approval_sent",
+        convId: p.convId,
+        requestId: p.requestId,
+        machine: p.machine,
+        answer: true,
+      });
+    }
+  };
+
+  /** v1.37 「前往会话」（审批条 / v1.45 问题卡共用）：先切机器再切会话（同深链的
+   *  顺序依赖——select_conv 落在当前机器会话空间才有效；同机器 no-op）。弹层不
+   *  关闭：仅视口切换，回来待处理的条目仍在。 */
+  const jumpToPending = (p: PendingApproval) => {
+    dispatch({ type: "select_machine", machine: p.machine });
+    dispatch({ type: "select_conv", convId: p.convId });
   };
 
   /** 侧栏机器切换：会话池 per-machine，reducer 把当前 conv 回到该机器默认
@@ -1861,24 +1957,37 @@ export default function App() {
           </div>
         )}
         <main className="relative min-h-0 flex-1">
-          <ApprovalPanel
-            pending={allPending}
-            showMachine={state.machinesKnown}
-            convTitleOf={(convId, machine) =>
-              convTitle(spaceOf(state, machine).convs[convId], convId)
-            }
-            onRespond={respondApproval}
-            onJump={(p) => {
-              // v1.37 「前往会话」：先切机器再切会话（同深链的顺序依赖——
-              // select_conv 落在当前机器会话空间才有效；同机器 no-op）。
-              // 审批弹层不关闭：仅视口切换，回来审批条仍在。
-              dispatch({ type: "select_machine", machine: p.machine });
-              dispatch({ type: "select_conv", convId: p.convId });
-            }}
-          />
+          {/* v1.45 置顶弹层的定位容器（原在 ApprovalPanel 内）：问题卡与审批条
+              渲染在同一个容器里上下排列不重叠（space-y-2 跨两个面板生效）。
+              inset-0 + overflow-y-auto：容器高度确定，问题卡的 max-h-full 才有
+              可解析的基准（单张卡超高时在卡内滚动，提交按钮恒可达）；多张卡
+              叠起来超过消息区时整列可滚，不再溢出压到输入区。pointer-events-none
+              照旧：容器空白处把事件透给下面的消息流，只有卡片本身可点。 */}
+          <div className="pointer-events-none absolute inset-0 z-40 space-y-2 overflow-y-auto p-3">
+            <ApprovalPanel
+              pending={allPending}
+              showMachine={state.machinesKnown}
+              convTitleOf={(convId, machine) =>
+                convTitle(spaceOf(state, machine).convs[convId], convId)
+              }
+              onRespond={respondApproval}
+              onJump={jumpToPending}
+            />
+            <QuestionPanel
+              pending={allPending}
+              showMachine={state.machinesKnown}
+              convTitleOf={(convId, machine) =>
+                convTitle(spaceOf(state, machine).convs[convId], convId)
+              }
+              onSubmit={submitAnswer}
+              onJump={jumpToPending}
+            />
+          </div>
+          {/* v1.45：空态示例刻意走 message 帧路径（不参与输入框直答）——示例是
+              通用任务，不该被当成对问题卡的回答 */}
           <MessageList
             entries={conv.entries}
-            onSample={status === "ready" ? (t) => sendMessage(t) : undefined}
+            onSample={status === "ready" ? (t) => sendMessageFrame(t) : undefined}
             emptyHint={peerEmptyHint}
             onResend={resend}
           />

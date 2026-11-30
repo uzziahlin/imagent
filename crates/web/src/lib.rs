@@ -162,6 +162,23 @@
 //!   version, caps}`：`caps` 含 `"acks"` 即支持回执；旧网关按未知 type 忽略，
 //!   SPA 据此判定不支持、不显示任何状态。
 //!
+//! v1.45 扩展（驾驶舱问题卡，契约同款字节级纪律；
+//! **不新增帧类型，只扩展字段**，两端 E2E 白名单不变）：
+//! - 出站 `approval_request` 可带可选 `questions`（位置在 `inputSummary` 之后、
+//!   `timeoutSecs` 之前）：仅当工具是 `AskUserQuestion` 且其入参可解析
+//!   （[`imagent_core::parse_questions`]）时携带，条目 `{header, question,
+//!   multiSelect, options[{label, description}]}`，SPA 据此渲染问题卡；缺席 =
+//!   通用审批面板，帧字节与 v1.44 一致。`approvals` 快照条目同款可选
+//!   `questions`（位置同上）。
+//! - 入站 `approval_response` 的 `decision` 新增 `"answer"`（带 `answers
+//!   [{question, header?, answers[]}]`，形状与校验见
+//!   [`imagent_core::parse_answer_entries`]）：网关编码成 `ask:` + JSON 文本
+//!   （[`imagent_core::encode_answer_text`]）经既有审批回复路由消费，不合规 Warn
+//!   丢弃；allow / deny / always 的既有映射不变。
+//! - 出站 `approval_resolved` 的 `decision` 新增 `"answered"`（message = 去掉
+//!   `用户选择：` 前缀的答案摘要）；问题卡被取消仍是 `cancelled`，文案为
+//!   「提问已取消…」。push 标题：带 `questions` 时取第一题题面。
+//!
 //! **帧内 convId 协议约定：恒为完整 conv 形态（`web:<session>`）**。出站帧
 //! （text / card / approval_request …）写入的即完整 conv，浏览器回执帧
 //! （message / approval_response）**原样回传收到的 convId** 即可，不得剥前
@@ -189,6 +206,7 @@ pub use platform::{AsrContext, WebPlatform};
 
 use crate::platform::ApprovalSnapshotItem;
 use imagent_core::peer::{WindowInfo, WindowStatus};
+use imagent_core::question::{encode_answer_text, parse_answer_entries, Question};
 use imagent_core::{
     CardPhase, CardTerminal, ConvId, CoreError, InboundMessage, MediaRef, OutboundCard, ReplyHint,
     Result, TodoStatus, UserId,
@@ -343,7 +361,7 @@ pub(crate) struct CardFrame {
 
 /// 审批请求帧（send_permission_ask 覆写）。
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct ApprovalRequestFrame {
+pub(crate) struct ApprovalRequestFrame<'a> {
     v: u8,
     #[serde(rename = "type")]
     kind: &'static str,
@@ -355,6 +373,11 @@ pub(crate) struct ApprovalRequestFrame {
     tool: String,
     #[serde(rename = "inputSummary")]
     input_summary: String,
+    /// v1.45：AskUserQuestion 的问题卡数据——仅当工具是 AskUserQuestion 且其
+    /// 入参可解析时携带（见 [`crate::platform::WebPlatform::send_permission_ask`]）。
+    /// 缺席 = 通用审批面板，帧字节与 v1.44 一致。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    questions: Option<&'a [Question]>,
     /// v1.37：本次审批的超时预算（= config `permission_ask_timeout_secs`，秒；
     /// 非剩余时间——SPA 以本地收到时刻起倒数）。缺席 = 网关未配置/旧网关，
     /// SPA 不渲染倒计时。
@@ -363,7 +386,8 @@ pub(crate) struct ApprovalRequestFrame {
 }
 
 /// 审批收敛帧（resolve / cancel / cancel_all 覆写）。decision ∈
-/// allow|deny|always（用户真实决定）| cancelled（系统取消——超时/顶替//stop）。
+/// allow|deny|always（用户真实决定）| answered（v1.45：问题卡已回答——message 为
+/// 去掉 `用户选择：` 前缀的答案摘要）| cancelled（系统取消——超时/顶替//stop）。
 /// 协议另留 `timeout` 值供 M3 细分（M2 的超时路径复用 cancelled）。
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ApprovalResolvedFrame {
@@ -635,6 +659,7 @@ pub(crate) fn encode_card_frame(
 
 /// approval_request 帧药化（send_permission_ask）。inputSummary 经
 /// [`imagent_core::render::tool_summary`] 压缩（≤80 char），无超限面。
+/// `questions`（v1.45）为问题卡数据：`None` 时键不出现，帧与 v1.44 字节一致。
 /// `timeout_secs` 为本次审批的超时预算（秒；None = 网关未配置/旧网关，
 /// 帧不带该字段）。
 pub(crate) fn encode_approval_request_frame(
@@ -643,6 +668,7 @@ pub(crate) fn encode_approval_request_frame(
     request_id: &str,
     tool: &str,
     input_summary: &str,
+    questions: Option<&[Question]>,
     timeout_secs: Option<u64>,
 ) -> Result<String> {
     let frame = ApprovalRequestFrame {
@@ -653,6 +679,7 @@ pub(crate) fn encode_approval_request_frame(
         request_id: request_id.to_string(),
         tool: tool.to_string(),
         input_summary: input_summary.to_string(),
+        questions,
         timeout_secs,
     };
     serde_json::to_string(&frame)
@@ -695,6 +722,10 @@ struct ApprovalItemFrame<'a> {
     tool: &'a str,
     #[serde(rename = "inputSummary")]
     input_summary: &'a str,
+    /// v1.45：问题卡数据（与 approval_request 帧同款，位置同上）；普通审批
+    /// 省略键。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    questions: Option<&'a [Question]>,
     /// 剩余秒数（整数 ≥1）。与 approval_request 帧的 timeoutSecs 同名不同义：
     /// 那边是超时预算，这边是剩余时限——SPA 以「收到时刻 + timeoutSecs」恢复
     /// 倒计时。
@@ -715,8 +746,9 @@ struct ApprovalsFrame<'a> {
 }
 
 /// approvals 快照帧药化（platform 的 sync 泵处理 approvals_query 后调用）。
-/// 共享契约字节级：`{"v":1,"type":"approvals","machine":…,"items":[…]}`
-/// （条目字段 convId / requestId / tool / inputSummary / timeoutSecs）。
+/// 共享契约字节级：`{"v":1,"type":"approvals","machine":"…","items":[…]}`
+/// （条目字段 convId / requestId / tool / inputSummary / [questions] /
+/// timeoutSecs；`questions` 仅问题卡条目携带，v1.45）。
 pub(crate) fn encode_approvals_frame(
     machine: &str,
     items: &[ApprovalSnapshotItem],
@@ -732,6 +764,7 @@ pub(crate) fn encode_approvals_frame(
                 request_id: &i.request_id,
                 tool: &i.tool_name,
                 input_summary: &i.summary,
+                questions: i.questions.as_deref(),
                 timeout_secs: i.timeout_secs,
             })
             .collect(),
@@ -1694,6 +1727,25 @@ pub(crate) fn map_inbound_frame(v: &serde_json::Value, default_session: &str) ->
             let Some(decision) = v.get("decision").and_then(|d| d.as_str()) else {
                 return InboundAction::Warn("approval_response 帧缺 decision，丢弃");
             };
+            // v1.45 问题卡：`decision:"answer"` 携带结构化答案（形状与校验见
+            // imagent_core::parse_answer_entries）。网关不查待审批表——答案与题面
+            // 对不上时由 core 的回填判「未命中」退回 deny + message（fail-closed）。
+            // 合成的入站消息带 ask_req，走既有审批回复路由；文本是 `ask:` + JSON
+            // （core 的 parse_reply 识别为结构化答案），client_id 恒 None（不是
+            // message 帧，没有回执）。
+            if decision == "answer" {
+                let Some(entries) = v.get("answers").and_then(parse_answer_entries) else {
+                    return InboundAction::Warn(
+                        "approval_response(answer) 帧 answers 不合规，丢弃",
+                    );
+                };
+                return InboundAction::Message(Box::new(synth_message(
+                    normalize_conv(Some(conv), default_session),
+                    encode_answer_text(&entries),
+                    Some(request_id.to_string()),
+                    None,
+                )));
+            }
             match decision_word(decision) {
                 Some(word) => InboundAction::Message(Box::new(synth_message(
                     normalize_conv(Some(conv), default_session),
@@ -2324,6 +2376,7 @@ mod tests {
                 tool_name: tool.into(),
                 summary: summary.into(),
                 timeout_secs: secs,
+                questions: None,
             };
         let items = vec![
             item("web:s-192d", "req-1", "Bash", "npm test", 731),
@@ -3836,6 +3889,7 @@ mod tests {
             "req-9",
             "Bash",
             "rm -rf /tmp/x",
+            None,
             Some(300),
         )
         .unwrap();
@@ -3860,6 +3914,7 @@ mod tests {
             "req-9",
             "Bash",
             "rm -rf /tmp/x",
+            None,
             None,
         )
         .unwrap();
@@ -4037,5 +4092,233 @@ mod tests {
             Some(got.as_str()),
             "缺省链产出必须已是规范形态：{got}"
         );
+    }
+
+    // ---- v1.45 驾驶舱问题卡：questions 字段 / decision=answer 入站 ----
+
+    fn sample_questions() -> Vec<Question> {
+        imagent_core::parse_questions(
+            r#"{"questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"timeoutSecs":900}"#,
+        )
+        .unwrap()
+    }
+
+    fn warn_of(act: InboundAction) -> &'static str {
+        let InboundAction::Warn(w) = act else {
+            panic!("期待 Warn，得到 {act:?}")
+        };
+        w
+    }
+
+    /// v1.45：approval_request 帧带 `questions` 的字节级形态——位置在
+    /// inputSummary 之后、timeoutSecs 之前；条目键序 header / question /
+    /// multiSelect / options，option 键序 label / description。缺席时与 v1.44
+    /// 逐字节一致（键不出现、位置不留空洞）。
+    #[test]
+    fn approval_request_frame_with_questions_byte_level() {
+        let qs = sample_questions();
+        let json = encode_approval_request_frame(
+            "home-mac",
+            "web:s-1",
+            "req-9",
+            "AskUserQuestion",
+            r#"{"questions":[{"question":"要查哪个…"#,
+            Some(&qs),
+            Some(900),
+        )
+        .unwrap();
+        assert_eq!(
+            json,
+            concat!(
+                r#"{"v":1,"type":"approval_request","machine":"home-mac","convId":"web:s-1","requestId":"req-9","#,
+                r#""tool":"AskUserQuestion","inputSummary":"{\"questions\":[{\"question\":\"要查哪个…","#,
+                r#""questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"#,
+                r#""options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"#,
+                r#""timeoutSecs":900}"#,
+            )
+        );
+        // 不带 timeoutSecs：questions 仍是最后一个键。
+        let json = encode_approval_request_frame(
+            "home-mac",
+            "web:s-1",
+            "req-9",
+            "AskUserQuestion",
+            "s",
+            Some(&qs),
+            None,
+        )
+        .unwrap();
+        assert!(json.ends_with(r#""description":"国际环境"}]}]}"#), "{json}");
+        assert!(!json.contains("timeoutSecs"), "{json}");
+
+        // 缺席：v1.44 字节不变。
+        let legacy = encode_approval_request_frame(
+            "home-mac",
+            "web:s-1",
+            "req-9",
+            "AskUserQuestion",
+            r#"{"questions":[{"question":"要查哪个…"#,
+            None,
+            Some(900),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy,
+            concat!(
+                r#"{"v":1,"type":"approval_request","machine":"home-mac","convId":"web:s-1","requestId":"req-9","#,
+                r#""tool":"AskUserQuestion","inputSummary":"{\"questions\":[{\"question\":\"要查哪个…","#,
+                r#""timeoutSecs":900}"#,
+            )
+        );
+    }
+
+    /// v1.45：approvals 快照条目带 `questions` 的字节级形态（位置同
+    /// approval_request）；普通审批条目与 v1.44 逐字节一致。
+    #[test]
+    fn approvals_frame_with_questions_byte_level() {
+        let qs = sample_questions();
+        let items = vec![
+            ApprovalSnapshotItem {
+                conv_id: "web:s-1".into(),
+                request_id: "req-9".into(),
+                tool_name: "AskUserQuestion".into(),
+                summary: "{\"questions\":[{\"question\":\"要查哪个…".into(),
+                timeout_secs: 731,
+                questions: Some(qs),
+            },
+            ApprovalSnapshotItem {
+                conv_id: "web:t".into(),
+                request_id: "req-1".into(),
+                tool_name: "Bash".into(),
+                summary: "npm test".into(),
+                timeout_secs: 12,
+                questions: None,
+            },
+        ];
+        assert_eq!(
+            encode_approvals_frame("home-mac", &items).unwrap(),
+            concat!(
+                r#"{"v":1,"type":"approvals","machine":"home-mac","items":["#,
+                r#"{"convId":"web:s-1","requestId":"req-9","tool":"AskUserQuestion","inputSummary":"{\"questions\":[{\"question\":\"要查哪个…","#,
+                r#""questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"#,
+                r#""options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"#,
+                r#""timeoutSecs":731},"#,
+                r#"{"convId":"web:t","requestId":"req-1","tool":"Bash","inputSummary":"npm test","timeoutSecs":12}]}"#,
+            )
+        );
+        // 全是普通审批：与 v1.44 逐字节一致（无 questions 键）。
+        let plain = encode_approvals_frame("home-mac", &items[1..]).unwrap();
+        assert_eq!(
+            plain,
+            r#"{"v":1,"type":"approvals","machine":"home-mac","items":[{"convId":"web:t","requestId":"req-1","tool":"Bash","inputSummary":"npm test","timeoutSecs":12}]}"#
+        );
+    }
+
+    /// v1.45：`approval_response` 的 `decision:"answer"` → 合成带 `ask_req` 的入站
+    /// 消息，文本 = `ask:` + JSON（core 的 parse_reply 还原出同一份 answers）；
+    /// convId 归一规则与其它 decision 一致；不带 clientId。
+    #[test]
+    fn map_approval_response_answer_synthesizes_ask_text() {
+        let act = map_raw_frame(
+            r#"{"v":1,"type":"approval_response","convId":"web:s-1","requestId":"req-9","decision":"answer","answers":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}],"machine":"home-mac"}"#,
+            SESSION,
+        );
+        let m = match act {
+            InboundAction::Message(m) => m,
+            other => panic!("answer 应映射为 Message：{other:?}"),
+        };
+        assert_eq!(m.conv_id, ConvId("web:s-1".into()));
+        assert_eq!(m.ask_req.as_deref(), Some("req-9"));
+        assert_eq!(
+            m.text.as_deref(),
+            Some(r#"ask:{"a":[{"question":"要查哪个环境的日志？","answers":["国服生产（cn）"]}]}"#)
+        );
+        assert!(m.client_id.is_none(), "不是 message 帧：不带 clientId");
+        assert_eq!(m.sender.0, "web:user");
+        // core 侧还原。
+        let reply = parse_reply(m.text.as_deref().unwrap());
+        assert!(!reply.allow && reply.answers.is_some());
+        assert_eq!(reply.message.as_deref(), Some("用户选择：国服生产（cn）"));
+
+        // 多题 + 多选 + header：条目键序 question / header / answers。
+        let act = map_raw_frame(
+            r#"{"v":1,"type":"approval_response","convId":"work","requestId":"r","decision":"answer","answers":[{"question":"Q1","header":"环境","answers":["国服生产（cn）"]},{"question":"Q2","answers":["单测","性能回归"]}]}"#,
+            SESSION,
+        );
+        let m = match act {
+            InboundAction::Message(m) => m,
+            other => panic!("answer 应映射为 Message：{other:?}"),
+        };
+        assert_eq!(m.conv_id, ConvId("web:work".into()), "裸 session 名补 web:");
+        assert_eq!(m.ask_req.as_deref(), Some("r"));
+        assert_eq!(
+            m.text.as_deref(),
+            Some(
+                r#"ask:{"a":[{"question":"Q1","header":"环境","answers":["国服生产（cn）"]},{"question":"Q2","answers":["单测","性能回归"]}]}"#
+            )
+        );
+    }
+
+    /// v1.45：`decision:"answer"` 的 answers 不合规一律 Warn 丢弃（不进 recv）；
+    /// 缺 convId / requestId 仍是既有的 Warn 文案；其它 decision 的映射不受
+    /// `"answer"` 分支影响。
+    #[test]
+    fn map_approval_response_answer_rejects_bad_answers() {
+        const WARN: &str = "approval_response(answer) 帧 answers 不合规，丢弃";
+        for bad in [
+            // 缺 answers / null / 非数组 / 空数组。
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer"}"#,
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":null}"#,
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":"x"}"#,
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":[]}"#,
+            // 条目畸形：缺 question / 缺 answers / 空白答案 / 题面重复。
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":[{"answers":["a"]}]}"#,
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":[{"question":"Q"}]}"#,
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":[{"question":"Q","answers":["  "]}]}"#,
+            r#"{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":[{"question":"Q","answers":["a"]},{"question":"Q","answers":["b"]}]}"#,
+        ] {
+            assert_eq!(warn_of(map_raw_frame(bad, SESSION)), WARN, "{bad}");
+        }
+        // 答案 / 题面超长（入站口径：判负，不截断）。
+        let long_answer = format!(
+            r#"{{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":[{{"question":"Q","answers":["{}"]}}]}}"#,
+            "长".repeat(501)
+        );
+        assert_eq!(warn_of(map_raw_frame(&long_answer, SESSION)), WARN);
+        let long_question = format!(
+            r#"{{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"answer","answers":[{{"question":"{}","answers":["a"]}}]}}"#,
+            "长".repeat(4001)
+        );
+        assert_eq!(warn_of(map_raw_frame(&long_question, SESSION)), WARN);
+
+        // 缺 convId / requestId：既有文案（answer 分支在必填校验之后）。
+        assert_eq!(
+            warn_of(map_raw_frame(
+                r#"{"v":1,"type":"approval_response","requestId":"r","decision":"answer","answers":[{"question":"Q","answers":["a"]}]}"#,
+                SESSION,
+            )),
+            "approval_response 帧缺 convId（审批按 conv 路由），丢弃"
+        );
+        assert_eq!(
+            warn_of(map_raw_frame(
+                r#"{"v":1,"type":"approval_response","convId":"web:c","decision":"answer","answers":[{"question":"Q","answers":["a"]}]}"#,
+                SESSION,
+            )),
+            "approval_response 帧缺 requestId，丢弃"
+        );
+        // 既有三词映射不变（带不带无关的 answers 键都按 decision 走）。
+        for (decision, word) in [("allow", "y"), ("deny", "n"), ("always", "always")] {
+            let act = map_raw_frame(
+                &format!(
+                    r#"{{"v":1,"type":"approval_response","convId":"web:c","requestId":"r","decision":"{decision}"}}"#
+                ),
+                SESSION,
+            );
+            let m = match act {
+                InboundAction::Message(m) => m,
+                other => panic!("{decision} 应映射为 Message：{other:?}"),
+            };
+            assert_eq!(m.text.as_deref(), Some(word));
+        }
     }
 }

@@ -96,6 +96,17 @@ v1.44 追加（帧契约见 `crates/web/src/lib.rs` 的帧清单注释）：`mes
 密钥」（同一浏览器的每个标签页一把），同会话上限 8 把、10 分钟不活跃回收——此前每个会话只留
 最后一次握手的密钥，后开的标签页会把先开的顶成静默失效。
 
+v1.45 追加（不新增帧类型，只扩展既有帧的可选字段）：Claude Code 的 `AskUserQuestion` 经权限
+请求到达网关时，`approval_request` 与 `approvals` 快照条目带可选
+`questions[{header, question, multiSelect, options[{label, description}]}]`——仅当工具是
+`AskUserQuestion` 且入参可解析，缺席即通用审批；SPA 渲染成问题卡，以
+`approval_response{decision: "answer", answers[{question, header?, answers}]}` 回答，网关回
+`approval_resolved{decision: "answered"}`。答案经权限 socket 透传到 claude-cli 控制通道，改写为
+`allow + updatedInput.answers`——对 Claude Code 的协议实验表明这是它识别「用户已回答」的形态
+（只回 `allow` 得到「用户未回答」）。飞书问题卡在用的 `ask:` 文本通道多出一种 `ask:` + JSON 的
+结构化形态；其它引擎通道继续走 `deny + message` 兜底。规则与编解码集中在
+`crates/core/src/question.rs`（纯函数），帧编码在 `crates/web/src/lib.rs`。
+
 协议演进位：`v` 字段 + `type` 枚举留扩展；phase2 若做 E2E，仅把 `body` 字段换成密文信封（NaCl box，浏览器与网关互持密钥），中继与帧路由完全不用改。
 
 ### D5 认证（双 token，无 cookie → 无 CSRF 面）

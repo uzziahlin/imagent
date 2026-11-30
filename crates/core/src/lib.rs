@@ -35,6 +35,7 @@ pub mod paths;
 pub mod peer;
 mod permission;
 mod platform;
+pub mod question;
 pub mod render;
 pub mod sandbox;
 pub mod session_scan;
@@ -64,6 +65,10 @@ pub use permission::{
     PermissionRouter,
 };
 pub use platform::{command_card_fallback_text, Platform, PlatformCaps};
+pub use question::{
+    answer_summary, encode_answer_text, parse_answer_entries, parse_answer_text, parse_questions,
+    updated_input_answers, AnswerEntry, Question, QuestionOption,
+};
 pub use sandbox::{resolve as resolve_sandbox, SandboxPlan, SandboxSpec, SandboxTier};
 pub use types::{
     AgentChunk, CardButton, CardButtonStyle, CardPhase, CardTerminal, ConfigFormField, ConvId,

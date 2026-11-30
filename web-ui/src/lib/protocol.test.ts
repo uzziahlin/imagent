@@ -2,17 +2,33 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   ACK_OFFLINE_TIMEOUT_MS,
   ACK_TIMEOUT_MS,
+  ANSWER_MAX_CHARS,
   CONV_TITLE_MAX_CHARS,
   DEFAULT_CONV,
   DEFAULT_MACHINE,
+  DESCRIPTION_MAX_CHARS,
+  HEADER_MAX_CHARS,
+  LABEL_MAX_CHARS,
+  MAX_ANSWERS_PER_QUESTION,
+  MAX_OPTIONS,
+  MAX_QUESTIONS,
   MAX_STREAM_ENTRIES,
+  QUESTION_MAX_CHARS,
+  allAnswered,
+  answerEntriesOk,
+  answerKey,
+  answerOf,
+  answerTextOk,
   applyApprovalsSnapshot,
+  approvalRemainSecs,
+  buildAnswerEntries,
   convDisplayName,
   convTitle,
   deviceSummary,
   encodeFrame,
   initialState,
   isAutoConv,
+  isQuestion,
   machineNameValid,
   machinePubkeyValid,
   machineSupportsAcks,
@@ -21,8 +37,11 @@ import {
   normalizeExpiryMs,
   parseFrame,
   peerConvOf,
+  questionLabel,
+  questionsOk,
   relativeTime,
   reducer,
+  soleQuestionCard,
   spaceOf,
   timedOutAcks,
   waitingForText,
@@ -36,6 +55,7 @@ import {
   type InboundFrame,
   type MachineWindows,
   type PendingApproval,
+  type Question,
   type StreamEntry,
   type WindowInfo,
   type WindowStatus,
@@ -4018,5 +4038,805 @@ describe("timedOutAcks（v1.44 送达回执超时判定，纯函数）", () => {
       { machine: M, convId: "web:work", clientId: "c2" },
       { machine: OTHER, convId: "web:work", clientId: "c3" },
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.45 驾驶舱问题卡（Claude Code 的 AskUserQuestion）：questions / answers 的形状
+// 校验、入站 approval_request / approvals 透传、approval_resolved{answered} 终态
+// 记录、输入框直答的定位与作答纯函数、直答回显形态。契约见 protocol.ts 头注。
+// ---------------------------------------------------------------------------
+
+/** 题目 / 选项夹具（契约 §2.2 示例形状；extra 覆盖任一字段）。 */
+const opt = (extra: Record<string, unknown> = {}) => ({
+  label: "国服生产（cn）",
+  description: "国服生产环境",
+  ...extra,
+});
+const ask = (extra: Record<string, unknown> = {}) => ({
+  header: "环境",
+  question: "要查哪个环境的日志？",
+  multiSelect: false,
+  options: [opt()],
+  ...extra,
+});
+/** 答案条目夹具（契约 §2.1 形状）。 */
+const entry = (extra: Record<string, unknown> = {}) => ({
+  question: "要查哪个环境的日志？",
+  answers: ["国服生产（cn）"],
+  ...extra,
+});
+
+describe("v1.45 questionsOk（入站 questions 段：与网关同规则但不截断）", () => {
+  it("正例：契约示例形状逐字段放行；header / description / options 可空", () => {
+    expect(questionsOk([ask()])).toBe(true);
+    // 契约 §2.2 原文形状（两选项）
+    expect(
+      questionsOk([
+        {
+          header: "环境",
+          question: "要查哪个环境的日志？",
+          multiSelect: false,
+          options: [
+            { label: "国服生产（cn）", description: "国服生产环境" },
+            { label: "国际（global）", description: "国际环境" },
+          ],
+        },
+      ]),
+    ).toBe(true);
+    // 可空：空小标题、空描述、纯自由输入题（无选项）；多选题
+    expect(questionsOk([ask({ header: "" })])).toBe(true);
+    expect(questionsOk([ask({ header: "  " })])).toBe(true);
+    expect(questionsOk([ask({ options: [] })])).toBe(true);
+    expect(questionsOk([ask({ options: [opt({ description: "" })] })])).toBe(true);
+    expect(questionsOk([ask({ multiSelect: true })])).toBe(true);
+  });
+
+  it("段本身：非数组 / 空数组 / 超过 MAX_QUESTIONS 题 → 畸形；恰 MAX_QUESTIONS 题通过", () => {
+    for (const bad of [undefined, null, "x", 7, {}, true, []]) {
+      expect(questionsOk(bad), String(bad)).toBe(false);
+    }
+    const many = (n: number): Question[] => Array.from({ length: n }, (_, i) => ask({ question: `第 ${i + 1} 题` }));
+    expect(questionsOk(many(MAX_QUESTIONS))).toBe(true);
+    expect(questionsOk(many(MAX_QUESTIONS + 1))).toBe(false);
+  });
+
+  it("题目元素不是对象（字符串 / null / 数组 / 数字）→ 畸形，好题救不了坏题", () => {
+    for (const bad of ["x", null, [], 7]) {
+      expect(questionsOk([ask(), bad]), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("question：键缺失 / 非字符串 / trim 后为空 → 畸形；超过 QUESTION_MAX_CHARS 码点 → 畸形（不截断），恰达上限通过", () => {
+    const { question: _dropped, ...withoutQuestion } = ask();
+    const bad: unknown[] = [withoutQuestion, ask({ question: 7 }), ask({ question: null }), ask({ question: "" }), ask({ question: "  \n\t " })];
+    for (const q of bad) {
+      expect(questionsOk([q]), JSON.stringify(q)).toBe(false);
+    }
+    expect(questionsOk([ask({ question: "长".repeat(QUESTION_MAX_CHARS) })])).toBe(true);
+    expect(questionsOk([ask({ question: "长".repeat(QUESTION_MAX_CHARS + 1) })])).toBe(false);
+  });
+
+  it("header：键缺失 / 非字符串 → 畸形（不回落空串）；空串与恰 HEADER_MAX_CHARS 码点通过，多 1 个 → 畸形", () => {
+    const { header: _dropped, ...withoutHeader } = ask();
+    expect(questionsOk([withoutHeader])).toBe(false);
+    for (const bad of [null, 7, [], {}, true]) {
+      expect(questionsOk([ask({ header: bad })]), JSON.stringify(bad)).toBe(false);
+    }
+    expect(questionsOk([ask({ header: "标".repeat(HEADER_MAX_CHARS) })])).toBe(true);
+    expect(questionsOk([ask({ header: "标".repeat(HEADER_MAX_CHARS + 1) })])).toBe(false);
+    // trim 后计长：首尾空白不计入
+    expect(questionsOk([ask({ header: `  ${"标".repeat(HEADER_MAX_CHARS)}  ` })])).toBe(true);
+  });
+
+  it("multiSelect：键缺失 / 非布尔（不回落 false）→ 畸形", () => {
+    const { multiSelect: _dropped, ...withoutFlag } = ask();
+    expect(questionsOk([withoutFlag])).toBe(false);
+    for (const bad of [null, 0, 1, "true", "false", []]) {
+      expect(questionsOk([ask({ multiSelect: bad })]), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("options：键缺失 / 非数组 / 超过 MAX_OPTIONS 项 → 畸形（不回落空）；空数组合法；恰 MAX_OPTIONS 项通过", () => {
+    const { options: _dropped, ...withoutOptions } = ask();
+    const bad: unknown[] = [withoutOptions, ask({ options: null }), ask({ options: "x" }), ask({ options: {} })];
+    for (const q of bad) {
+      expect(questionsOk([q]), JSON.stringify(q)).toBe(false);
+    }
+    const opts = (n: number) => Array.from({ length: n }, (_, i) => opt({ label: `选项 ${i + 1}` }));
+    expect(questionsOk([ask({ options: opts(MAX_OPTIONS) })])).toBe(true);
+    expect(questionsOk([ask({ options: opts(MAX_OPTIONS + 1) })])).toBe(false);
+  });
+
+  it("选项：不是对象、label 键缺失 / 非字符串 / trim 后为空 / 超过 LABEL_MAX_CHARS 码点 → 畸形；恰达上限通过", () => {
+    const { label: _dropped, ...withoutLabel } = opt();
+    const bad: unknown[] = ["x", null, [], 7, withoutLabel, opt({ label: 7 }), opt({ label: null }), opt({ label: "" }), opt({ label: " " })];
+    for (const o of bad) {
+      expect(questionsOk([ask({ options: [opt(), o] })]), JSON.stringify(o)).toBe(false);
+    }
+    expect(questionsOk([ask({ options: [opt({ label: "长".repeat(LABEL_MAX_CHARS) })] })])).toBe(true);
+    expect(questionsOk([ask({ options: [opt({ label: "长".repeat(LABEL_MAX_CHARS + 1) })] })])).toBe(false);
+  });
+
+  it("选项 description：键缺失 / 非字符串 → 畸形；空串与恰 DESCRIPTION_MAX_CHARS 码点通过，多 1 个 → 畸形", () => {
+    const { description: _dropped, ...withoutDesc } = opt();
+    expect(questionsOk([ask({ options: [withoutDesc] })])).toBe(false);
+    for (const bad of [null, 7, [], {}]) {
+      expect(questionsOk([ask({ options: [opt({ description: bad })] })]), JSON.stringify(bad)).toBe(false);
+    }
+    expect(questionsOk([ask({ options: [opt({ description: "述".repeat(DESCRIPTION_MAX_CHARS) })] })])).toBe(true);
+    expect(questionsOk([ask({ options: [opt({ description: "述".repeat(DESCRIPTION_MAX_CHARS + 1) })] })])).toBe(false);
+  });
+
+  it("长度按 Unicode 码点计（对齐网关 chars().count()）：emoji 算 1 个，不是 UTF-16 的 2 个", () => {
+    expect(questionsOk([ask({ header: "😀".repeat(HEADER_MAX_CHARS) })])).toBe(true);
+    expect(questionsOk([ask({ header: "😀".repeat(HEADER_MAX_CHARS + 1) })])).toBe(false);
+  });
+});
+
+describe("v1.45 answerEntriesOk（出站 answers 载荷的形状闸）", () => {
+  it("正例：契约 §2.1 形状；header 可选（缺席 / 空串）；多选多项；重复值不去重也放行", () => {
+    expect(answerEntriesOk([entry()])).toBe(true);
+    expect(
+      answerEntriesOk([entry({ header: "环境" }), { question: "跑哪些检查？", header: "检查项", answers: ["单测", "性能回归"] }]),
+    ).toBe(true);
+    expect(answerEntriesOk([entry({ header: "" })])).toBe(true);
+    expect(answerEntriesOk([entry({ answers: ["单测", "单测"] })])).toBe(true); // 去重是网关的事，这里不判负
+  });
+
+  it("段本身：非数组 / 空数组 / 超过 MAX_QUESTIONS 条 → 畸形；恰 MAX_QUESTIONS 条通过", () => {
+    for (const bad of [undefined, null, "x", {}, []]) {
+      expect(answerEntriesOk(bad), String(bad)).toBe(false);
+    }
+    const many = (n: number) => Array.from({ length: n }, (_, i) => entry({ question: `第 ${i + 1} 题` }));
+    expect(answerEntriesOk(many(MAX_QUESTIONS))).toBe(true);
+    expect(answerEntriesOk(many(MAX_QUESTIONS + 1))).toBe(false);
+  });
+
+  it("条目不是对象 → 畸形，好条目救不了坏条目", () => {
+    for (const bad of ["x", null, [], 7]) {
+      expect(answerEntriesOk([entry(), bad]), JSON.stringify(bad)).toBe(false);
+    }
+  });
+
+  it("question：键缺失 / 非字符串 / trim 后为空 → 畸形；超过 QUESTION_MAX_CHARS 码点 → 畸形，恰达上限通过", () => {
+    const { question: _dropped, ...withoutQuestion } = entry();
+    const bad: unknown[] = [withoutQuestion, entry({ question: 7 }), entry({ question: null }), entry({ question: "" }), entry({ question: " " })];
+    for (const e of bad) {
+      expect(answerEntriesOk([e]), JSON.stringify(e)).toBe(false);
+    }
+    expect(answerEntriesOk([entry({ question: "长".repeat(QUESTION_MAX_CHARS) })])).toBe(true);
+    expect(answerEntriesOk([entry({ question: "长".repeat(QUESTION_MAX_CHARS + 1) })])).toBe(false);
+  });
+
+  it("各条目 question 互不相同：重复题面（即便答案不同）→ 畸形", () => {
+    expect(answerEntriesOk([entry(), entry({ answers: ["国际（global）"] })])).toBe(false);
+    expect(answerEntriesOk([entry(), entry({ question: "跑哪些检查？" })])).toBe(true);
+  });
+
+  it("header：缺席放行；存在但非字符串 / 超过 HEADER_MAX_CHARS 码点 → 畸形；恰达上限通过", () => {
+    for (const bad of [null, 7, [], {}, true]) {
+      expect(answerEntriesOk([entry({ header: bad })]), JSON.stringify(bad)).toBe(false);
+    }
+    expect(answerEntriesOk([entry({ header: "标".repeat(HEADER_MAX_CHARS) })])).toBe(true);
+    expect(answerEntriesOk([entry({ header: "标".repeat(HEADER_MAX_CHARS + 1) })])).toBe(false);
+  });
+
+  it("answers：键缺失 / 非数组 / 空数组 / 超过 MAX_ANSWERS_PER_QUESTION 项 → 畸形；恰达上限通过", () => {
+    const { answers: _dropped, ...withoutAnswers } = entry();
+    const bad: unknown[] = [withoutAnswers, entry({ answers: null }), entry({ answers: "x" }), entry({ answers: {} }), entry({ answers: [] })];
+    for (const e of bad) {
+      expect(answerEntriesOk([e]), JSON.stringify(e)).toBe(false);
+    }
+    const many = (n: number) => Array.from({ length: n }, (_, i) => `答案 ${i + 1}`);
+    expect(answerEntriesOk([entry({ answers: many(MAX_ANSWERS_PER_QUESTION) })])).toBe(true);
+    expect(answerEntriesOk([entry({ answers: many(MAX_ANSWERS_PER_QUESTION + 1) })])).toBe(false);
+  });
+
+  it("答案项：非字符串 / trim 后为空 / 超过 ANSWER_MAX_CHARS 码点 → 畸形；恰达上限通过", () => {
+    const bad: unknown[] = [[7], [null], [{}], [""], [" "], ["国服生产（cn）", ""], ["答".repeat(ANSWER_MAX_CHARS + 1)]];
+    for (const answers of bad) {
+      expect(answerEntriesOk([entry({ answers })]), JSON.stringify(answers)).toBe(false);
+    }
+    expect(answerEntriesOk([entry({ answers: ["答".repeat(ANSWER_MAX_CHARS)] })])).toBe(true);
+    // 码点计长：500 个 emoji（UTF-16 码元 1000 个）恰达上限
+    expect(answerEntriesOk([entry({ answers: ["😀".repeat(ANSWER_MAX_CHARS)] })])).toBe(true);
+    expect(answerEntriesOk([entry({ answers: ["😀".repeat(ANSWER_MAX_CHARS + 1)] })])).toBe(false);
+  });
+});
+
+describe("v1.45 问题卡：入站 approval_request / approvals 快照与终态记录", () => {
+  const M = "mac-demo";
+  const CONV = "web:s-1";
+  const SUMMARY = '{"questions":[{"header":"环境","question":"要查哪个环境的日志？"}]}';
+  /** 两题卡：单选 + 多选（无小标题、无描述的选项形态也覆盖到）。 */
+  const QS: Question[] = [
+    ask(),
+    ask({
+      header: "检查项",
+      question: "跑哪些检查？",
+      multiSelect: true,
+      options: [opt({ label: "单测", description: "" }), opt({ label: "性能回归", description: "" })],
+    }),
+  ];
+  const req = (extra: Record<string, unknown> = {}): Record<string, unknown> => ({
+    v: 1,
+    type: "approval_request",
+    convId: CONV,
+    requestId: "req-9",
+    tool: "AskUserQuestion",
+    inputSummary: SUMMARY,
+    machine: M,
+    ...extra,
+  });
+  const pendingOf = (s: AppState, convId = CONV, machine = M): PendingApproval[] =>
+    spaceOf(s, machine).convs[convId]?.pending ?? [];
+
+  it("契约 §2.2 示例帧原文：parseFrame 通过，questions 逐字段保留在帧上", () => {
+    const f = parseFrame(
+      '{"v":1,"type":"approval_request","machine":"mac-demo","convId":"web:s-1","requestId":"req-9","tool":"AskUserQuestion","inputSummary":"{}","questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"timeoutSecs":900}',
+    );
+    expect(f).toEqual({
+      v: 1,
+      type: "approval_request",
+      machine: M,
+      convId: CONV,
+      requestId: "req-9",
+      tool: "AskUserQuestion",
+      inputSummary: "{}",
+      questions: [
+        {
+          header: "环境",
+          question: "要查哪个环境的日志？",
+          multiSelect: false,
+          options: [
+            { label: "国服生产（cn）", description: "国服生产环境" },
+            { label: "国际（global）", description: "国际环境" },
+          ],
+        },
+      ],
+      timeoutSecs: 900,
+    });
+  });
+
+  it("approval_request 带 questions：落 pending 且带 questions（逐题逐选项与帧一致）；machine / convId / tool / inputSummary / timeoutSecs 照旧", () => {
+    const s = run(initialState(), { type: "frame", frame: frame(JSON.stringify(req({ questions: QS, timeoutSecs: 900 }))) });
+    const p = pendingOf(s);
+    expect(p).toHaveLength(1);
+    expect(p[0]).toMatchObject({
+      machine: M,
+      convId: CONV,
+      requestId: "req-9",
+      tool: "AskUserQuestion",
+      inputSummary: SUMMARY,
+      timeoutSecs: 900,
+      questions: QS,
+    });
+    expect(typeof p[0].at).toBe("number"); // 倒计时锚点照旧落
+    expect(isQuestion(p[0])).toBe(true);
+    // 会话被物化（审批面板按 convOrder 遍历才列得出来）
+    expect(spaceOf(s, M).convOrder).toContain(CONV);
+  });
+
+  it("approval_request 的 questions 畸形：整帧拒收（parseFrame → null），pending 不出现——不是降级成通用审批", () => {
+    const malformed: unknown[] = [[], "x", {}, [ask({ question: "" })], [ask({ multiSelect: "yes" })], [ask({ options: [opt({ label: "" })] })], [ask(), ask(), ask(), ask(), ask(), ask(), ask(), ask(), ask()]];
+    for (const questions of malformed) {
+      const raw = JSON.stringify(req({ questions }));
+      expect(parseFrame(raw), raw).toBeNull();
+    }
+    // 绕过 parseFrame 的手造帧（reducer 直收）：空数组不是问题卡，也不落 questions 键
+    const s = run(initialState(), { type: "frame", frame: req({ questions: [] }) as InboundFrame });
+    expect(pendingOf(s)).toHaveLength(1);
+    expect(pendingOf(s)[0]).not.toHaveProperty("questions");
+    expect(isQuestion(pendingOf(s)[0])).toBe(false);
+  });
+
+  it("approval_request 不带 questions（旧网关 / 解析失败退回通用审批）：pending 条目没有 questions 键，isQuestion 为 false", () => {
+    const s = run(initialState(), { type: "frame", frame: frame(JSON.stringify(req())) });
+    expect(pendingOf(s)[0]).not.toHaveProperty("questions");
+    expect(isQuestion(pendingOf(s)[0])).toBe(false);
+  });
+
+  it("同 requestId 幂等：重复的 approval_request（含 questions）不重复落条目", () => {
+    const f = frame(JSON.stringify(req({ questions: QS })));
+    const s = run(initialState(), { type: "frame", frame: f }, { type: "frame", frame: f });
+    expect(pendingOf(s)).toHaveLength(1);
+  });
+
+  it("approvals 条目带 questions：approvalItemOk 放行并原样保留；任一条目的 questions 畸形则整帧拒收", () => {
+    const item = (extra: Record<string, unknown> = {}) => ({
+      convId: CONV,
+      requestId: "req-9",
+      tool: "AskUserQuestion",
+      inputSummary: SUMMARY,
+      timeoutSecs: 731,
+      ...extra,
+    });
+    const approvals = (items: unknown) => JSON.stringify({ v: 1, type: "approvals", machine: M, items });
+    const f = parseFrame(approvals([item({ questions: QS })]));
+    expect(f).toMatchObject({ type: "approvals", machine: M, items: [{ questions: QS }] });
+    for (const questions of [[], [ask({ header: 7 })], [ask({ options: [opt({ description: null })] })]]) {
+      const raw = approvals([item(), item({ questions })]);
+      expect(parseFrame(raw), raw).toBeNull(); // 好条目救不了坏条目
+    }
+  });
+
+  it("applyApprovalsSnapshot 透传 questions；与实时条目内容相同（含 questions，引用不同）时返回原 state", () => {
+    const realtime = run(initialState(), { type: "frame", frame: frame(JSON.stringify(req({ questions: QS, timeoutSecs: 900 }))) });
+    const snapshotItem = (questions: Question[]): ApprovalSnapshotItem => ({
+      convId: CONV,
+      requestId: "req-9",
+      tool: "AskUserQuestion",
+      inputSummary: SUMMARY,
+      timeoutSecs: 900,
+      questions,
+    });
+    // 深拷贝（新引用）→ samePending 深比较相等 → 免无谓渲染
+    const clone = JSON.parse(JSON.stringify(QS)) as Question[];
+    expect(clone).not.toBe(QS);
+    expect(applyApprovalsSnapshot(realtime, M, [snapshotItem(clone)], undefined)).toBe(realtime);
+    // 内容确有变化 → 新 state，且落的是快照里的 questions
+    const changed = applyApprovalsSnapshot(realtime, M, [snapshotItem([ask({ options: [opt({ description: "改了" })] }), QS[1]])], undefined);
+    expect(changed).not.toBe(realtime);
+    expect(pendingOf(changed)[0].questions?.[0].options[0].description).toBe("改了");
+  });
+
+  it("samePending 对 questions 深比较：题数 / header / question / multiSelect / 选项数 / label / description 任一不同都判为不同", () => {
+    const realtime = run(initialState(), { type: "frame", frame: frame(JSON.stringify(req({ questions: QS, timeoutSecs: 900 }))) });
+    const snapWith = (questions: Question[]) => applyApprovalsSnapshot(realtime, M, [{ convId: CONV, requestId: "req-9", tool: "AskUserQuestion", inputSummary: SUMMARY, timeoutSecs: 900, questions }], undefined);
+    const variants: Question[][] = [
+      [QS[0]], // 题数少一题
+      [ask({ header: "别的标题" }), QS[1]], // header
+      [ask({ question: "别的题面？" }), QS[1]], // question
+      [ask({ multiSelect: true }), QS[1]], // multiSelect
+      [ask({ options: [opt(), opt({ label: "国际（global）" })] }), QS[1]], // 选项数
+      [ask({ options: [opt({ label: "国际（global）" })] }), QS[1]], // label
+      [ask({ options: [opt({ description: "改了" })] }), QS[1]], // description
+    ];
+    for (const questions of variants) {
+      expect(snapWith(questions), JSON.stringify(questions)).not.toBe(realtime);
+    }
+    // 快照条目不带 questions 而实时条目带 → 同样是差异
+    expect(
+      applyApprovalsSnapshot(realtime, M, [{ convId: CONV, requestId: "req-9", tool: "AskUserQuestion", inputSummary: SUMMARY, timeoutSecs: 900 }], undefined),
+    ).not.toBe(realtime);
+  });
+
+  it("approval_resolved{decision:\"answered\"}：移出 pending，并在流里留「已回答」记录（message 为答案摘要）", () => {
+    const s = run(
+      initialState(),
+      { type: "frame", frame: frame(JSON.stringify(req({ questions: QS }))) },
+      {
+        type: "frame",
+        frame: frame(
+          '{"v":1,"type":"approval_resolved","machine":"mac-demo","convId":"web:s-1","requestId":"req-9","decision":"answered","message":"环境=国服生产（cn）；检查项=单测、性能回归"}',
+        ),
+      },
+    );
+    expect(pendingOf(s)).toEqual([]);
+    const entries = spaceOf(s, M).convs[CONV].entries;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({
+      kind: "approval_note",
+      text: "已回答",
+      message: "环境=国服生产（cn）；检查项=单测、性能回归",
+    });
+  });
+
+  it("parseFrame：approval_resolved 认 answered；不认 answer（那是出站决定的词形）与其它未知词", () => {
+    const resolved = (decision: string) =>
+      `{"v":1,"type":"approval_resolved","convId":"web:s-1","requestId":"req-9","decision":"${decision}"}`;
+    expect(parseFrame(resolved("answered"))).toMatchObject({ type: "approval_resolved", decision: "answered" });
+    for (const bad of ["answer", "Answered", "responded", "maybe"]) {
+      expect(parseFrame(resolved(bad)), bad).toBeNull();
+    }
+  });
+
+  it("approval_sent 对问题卡照常乐观移除（点选项 / 输入框直答后的本地先行）", () => {
+    const s = run(
+      initialState(),
+      { type: "frame", frame: frame(JSON.stringify(req({ questions: QS }))) },
+      { type: "approval_sent", convId: CONV, requestId: "req-9", machine: M },
+    );
+    expect(pendingOf(s)).toEqual([]);
+  });
+
+  it("isQuestion：questions 为非空数组才是问题卡；缺席 / 空数组 / 非数组都不是", () => {
+    const base = pendingOf(run(initialState(), { type: "frame", frame: frame(JSON.stringify(req())) }))[0];
+    expect(isQuestion(base)).toBe(false);
+    expect(isQuestion({ ...base, questions: QS })).toBe(true);
+    expect(isQuestion({ ...base, questions: [] })).toBe(false);
+    expect(isQuestion({ ...base, questions: "x" as unknown as Question[] })).toBe(false);
+    expect(isQuestion({ ...base, questions: null as unknown as Question[] })).toBe(false);
+  });
+
+  it("soleQuestionCard：恰好一个问题卡且恰好一题 → 该卡；多题 / 多卡 / 只有普通审批 / 空 → null；与普通审批并存不影响", () => {
+    const card = (requestId: string, questions: Question[]): PendingApproval => ({
+      machine: M,
+      convId: CONV,
+      requestId,
+      tool: "AskUserQuestion",
+      inputSummary: SUMMARY,
+      at: 0,
+      questions,
+    });
+    const plain: PendingApproval = { ...card("r-plain", [ask()]), tool: "Bash", questions: undefined };
+    const one = card("r-1", [ask()]);
+    expect(soleQuestionCard([])).toBeNull();
+    expect(soleQuestionCard([plain])).toBeNull();
+    expect(soleQuestionCard([one])).toBe(one);
+    expect(soleQuestionCard([plain, one])).toBe(one); // 普通审批不参与计数
+    expect(soleQuestionCard([card("r-2", [ask(), ask()])])).toBeNull(); // 多题
+    expect(soleQuestionCard([one, card("r-3", [ask()])])).toBeNull(); // 多个待答
+    expect(soleQuestionCard([one, card("r-4", [ask(), ask()])])).toBeNull();
+    expect(isQuestion(one)).toBe(true);
+  });
+});
+
+describe("v1.45 作答纯函数（QuestionPanel 与输入框直答共用）", () => {
+  const three = ask({ options: [opt({ label: "A", description: "" }), opt({ label: "B", description: "" }), opt({ label: "C", description: "" })] });
+  const multi = ask({ multiSelect: true, options: [opt({ label: "单测", description: "" }), opt({ label: "性能回归", description: "" }), opt({ label: "Lint", description: "" })] });
+  const free = ask({ options: [] });
+
+  it("answerOf：未作答 → []；单选取选中项；多选取全部选中项且恒按选项原序（与点选顺序无关）", () => {
+    expect(answerOf(three, { selected: [], text: "" })).toEqual([]);
+    expect(answerOf(three, { selected: [1], text: "" })).toEqual(["B"]);
+    expect(answerOf(multi, { selected: [2, 0], text: "" })).toEqual(["单测", "Lint"]); // 先点 Lint 再点 单测
+    expect(answerOf(multi, { selected: [0, 1, 2], text: "" })).toEqual(["单测", "性能回归", "Lint"]);
+  });
+
+  it("answerOf：自由输入 trim 后非空 → 恰为该文本并覆盖选项；只有空白视同未填", () => {
+    expect(answerOf(three, { selected: [0], text: "  预发环境  " })).toEqual(["预发环境"]);
+    expect(answerOf(multi, { selected: [0, 2], text: "全都跑" })).toEqual(["全都跑"]);
+    expect(answerOf(three, { selected: [0], text: "  \n " })).toEqual(["A"]);
+    expect(answerOf(free, { selected: [], text: "" })).toEqual([]);
+    expect(answerOf(free, { selected: [], text: "自定义回答" })).toEqual(["自定义回答"]);
+  });
+
+  it("buildAnswerEntries：未答的题不出现、题序照原问；header 非空才带，键序 question, header, answers（契约 §2.1 字节）", () => {
+    const noHeader = ask({ header: "", question: "没有小标题的题？" });
+    const picks = [
+      { selected: [0], text: "" }, // 题 1：选了选项
+      { selected: [], text: "" }, // 题 2：未答 → 不出现
+      { selected: [], text: "手写的答案" }, // 题 3：自由输入
+      { selected: [0], text: "" }, // 题 4（无 header，仅 1 个选项）
+    ];
+    const out = buildAnswerEntries([ask(), ask({ question: "第二题？" }), ask({ question: "第三题？" }), noHeader], picks);
+    expect(JSON.stringify(out)).toBe(
+      '[{"question":"要查哪个环境的日志？","header":"环境","answers":["国服生产（cn）"]},{"question":"第三题？","header":"环境","answers":["手写的答案"]},{"question":"没有小标题的题？","answers":["国服生产（cn）"]}]',
+    );
+    expect(Object.keys(out[0])).toEqual(["question", "header", "answers"]);
+    expect(Object.keys(out[2])).toEqual(["question", "answers"]);
+    // 全部未答 → 空数组（调用方不该发出：answerEntriesOk 对空数组判负）
+    expect(buildAnswerEntries([ask(), multi], [{ selected: [], text: "" }, { selected: [], text: "" }])).toEqual([]);
+    // 产出的条目恒通过出站形状闸
+    expect(answerEntriesOk(out)).toBe(true);
+  });
+
+  it("buildAnswerEntries：同题面的两道题合并成一条（答案去重保序、header 取首题）——出站要求各条目 question 互不相同", () => {
+    const first = ask({ question: "继续吗？", header: "第一处" });
+    const second = ask({ question: "继续吗？", header: "第二处" });
+    const out = buildAnswerEntries([first, second], [{ selected: [0], text: "继续" }, { selected: [0], text: "" }]);
+    expect(JSON.stringify(out)).toBe('[{"question":"继续吗？","header":"第一处","answers":["继续","国服生产（cn）"]}]');
+    expect(answerEntriesOk(out)).toBe(true);
+    // 不合并的话：两题都答即重复题面 → 出站形状闸判负（提交会被静默拒发）
+    expect(
+      answerEntriesOk([{ question: "继续吗？", answers: ["继续"] }, { question: "继续吗？", answers: ["国服生产（cn）"] }]),
+    ).toBe(false);
+    // 两题答案相同只留一份
+    expect(buildAnswerEntries([first, second], [{ selected: [0], text: "" }, { selected: [0], text: "" }])[0].answers).toEqual([
+      "国服生产（cn）",
+    ]);
+    // 只答了其中一题：单条目，照常
+    expect(buildAnswerEntries([first, second], [{ selected: [], text: "" }, { selected: [0], text: "" }])).toEqual([
+      { question: "继续吗？", header: "第二处", answers: ["国服生产（cn）"] },
+    ]);
+  });
+
+  it("allAnswered：每题都有答案（选了选项或填了文字）才为 true", () => {
+    expect(allAnswered([ask()], [{ selected: [], text: "" }])).toBe(false);
+    expect(allAnswered([ask()], [{ selected: [0], text: "" }])).toBe(true);
+    expect(allAnswered([free], [{ selected: [], text: "回答" }])).toBe(true);
+    expect(allAnswered([ask(), multi], [{ selected: [0], text: "" }, { selected: [], text: "" }])).toBe(false);
+    expect(allAnswered([ask(), multi], [{ selected: [0], text: "" }, { selected: [], text: "回答" }])).toBe(true);
+  });
+
+  it("answerTextOk：trim 后非空且 ≤ ANSWER_MAX_CHARS 码点；超长 / 空白 → false", () => {
+    expect(answerTextOk("国服生产（cn）")).toBe(true);
+    expect(answerTextOk("")).toBe(false);
+    expect(answerTextOk("  \n")).toBe(false);
+    expect(answerTextOk("答".repeat(ANSWER_MAX_CHARS))).toBe(true);
+    expect(answerTextOk("答".repeat(ANSWER_MAX_CHARS + 1))).toBe(false);
+    expect(answerTextOk("😀".repeat(ANSWER_MAX_CHARS))).toBe(true);
+    expect(answerTextOk("😀".repeat(ANSWER_MAX_CHARS + 1))).toBe(false);
+  });
+
+  it("questionLabel：取首行、按码点截 40 字加省略号；不超长原样", () => {
+    expect(questionLabel("要查哪个环境的日志？")).toBe("要查哪个环境的日志？");
+    expect(questionLabel("第一行题面\n换行后的补充说明")).toBe("第一行题面");
+    expect(questionLabel("长".repeat(40))).toBe("长".repeat(40));
+    expect(questionLabel("长".repeat(41))).toBe(`${"长".repeat(40)}…`);
+    expect(questionLabel("😀".repeat(41))).toBe(`${"😀".repeat(40)}…`); // emoji 不劈半
+  });
+
+  it("approvalRemainSecs：向上取整、到 0 封底不为负；timeoutSecs 缺席 → null（不渲染倒计时）", () => {
+    const base: PendingApproval = { machine: "m", convId: "c", requestId: "r", tool: "t", inputSummary: "", at: 1000 };
+    expect(approvalRemainSecs(base, 999999)).toBeNull();
+    expect(approvalRemainSecs({ ...base, timeoutSecs: 10 }, 1000)).toBe(10);
+    expect(approvalRemainSecs({ ...base, timeoutSecs: 10 }, 1500)).toBe(10); // 9.5s 向上取整
+    expect(approvalRemainSecs({ ...base, timeoutSecs: 10 }, 11000)).toBe(0);
+    expect(approvalRemainSecs({ ...base, timeoutSecs: 10 }, 60000)).toBe(0);
+  });
+});
+
+describe("v1.45 直答回显：send_echo{answer:true}", () => {
+  const M = "mac-demo";
+  const CONV = "web:s-1";
+  const echo = (text: string, convId = CONV, machine = M): Action => ({
+    type: "send_echo",
+    convId,
+    text,
+    answer: true,
+    machine,
+  });
+
+  it("落用户气泡：不带 clientId、不带 ack（机器支持回执也不带——它不是 message 帧）；键 user:ans-<seq>", () => {
+    let s = run(initialState(), { type: "frame", frame: frame('{"v":1,"type":"gateway_info","machine":"mac-demo","version":"1.45.0","caps":["acks"]}') });
+    s = run(s, echo("国服生产（cn）"));
+    const entries = spaceOf(s, M).convs[CONV].entries;
+    expect(entries).toHaveLength(1);
+    expect(entries[0]).toMatchObject({ kind: "user", key: "user:ans-1", text: "国服生产（cn）" });
+    // 运行时形态只有 kind / key / text / at——没有 clientId、ack、image、self
+    expect(Object.keys(entries[0]).sort()).toEqual(["at", "key", "kind", "text"]);
+    expect(machineSupportsAcks(s, M)).toBe(true); // 前提成立：该机器确实支持回执
+  });
+
+  it("连续两条直答回显键互不相同；与 message 回显的 user:<clientId> 不撞键，可在同一会话并存", () => {
+    const s = run(
+      initialState(),
+      echo("第一条"),
+      { type: "send_echo", convId: CONV, text: "普通消息", clientId: "m_abc", machine: M },
+      echo("第二条"),
+    );
+    const keys = spaceOf(s, M).convs[CONV].entries.map((e) => e.key);
+    expect(keys).toEqual(["user:ans-1", "user:m_abc", "user:ans-3"]);
+    // 同一条序列里 message 回显照旧带 clientId + ack 状态，直答回显两者皆无
+    const [a, msg, b] = spaceOf(s, M).convs[CONV].entries as Extract<StreamEntry, { kind: "user" }>[];
+    expect(a.clientId).toBeUndefined();
+    expect(a.ack).toBeUndefined();
+    expect(msg.clientId).toBe("m_abc");
+    expect(b.clientId).toBeUndefined();
+  });
+
+  it("不进送达回执链路：timedOutAcks 不会把它列为待确认，ack 帧也改不到它（没有 clientId 可关联）", () => {
+    let s = run(
+      initialState(),
+      { type: "frame", frame: frame('{"v":1,"type":"gateway_info","machine":"mac-demo","version":"1.45.0","caps":["acks"]}') },
+      echo("国服生产（cn）"),
+      { type: "send_echo", convId: CONV, text: "普通消息", clientId: "m_abc", machine: M },
+    );
+    const now = Date.now() + ACK_OFFLINE_TIMEOUT_MS + ACK_TIMEOUT_MS;
+    expect(timedOutAcks(s, now, true)).toEqual([{ machine: M, convId: CONV, clientId: "m_abc" }]);
+    const ackFrame: AckFrame = { v: 1, type: "ack", machine: M, clientId: "m_abc", convId: CONV, status: "received" };
+    s = run(s, { type: "frame", frame: ackFrame }, { type: "ack_timeout", machine: M, convId: CONV, clientId: "m_abc" });
+    const [a, msg] = spaceOf(s, M).convs[CONV].entries as Extract<StreamEntry, { kind: "user" }>[];
+    expect(a.ack).toBeUndefined(); // 直答回显始终不带送达状态
+    expect(msg.ack).toBe("sent"); // 同会话的 message 回执照常收敛（received 先到，timeout 不翻回）
+  });
+
+  it("落指定机器 / 会话；缺 machine 落 default 空间（与 message 回显同规）", () => {
+    const s = run(
+      initialState(),
+      echo("回答", "web:other", M),
+      { type: "send_echo", convId: DEFAULT_CONV, text: "默认空间的回答", answer: true },
+    );
+    expect(spaceOf(s, M).convs["web:other"].entries[0]).toMatchObject({ kind: "user", text: "回答" });
+    expect(spaceOf(s, DEFAULT_MACHINE).convs[DEFAULT_CONV].entries[0]).toMatchObject({ kind: "user", text: "默认空间的回答" });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.45 E2E 补充：作答的那台设备在网关确认后也要留「已回答」。点选项提交后条目
+// 被 approval_sent 乐观移除，网关的 approval_resolved{answered} 到达时 pending 里
+// 已没有它——reducer 用 localAnswers 记住「本机已答、等确认」，据此补记录。
+// ---------------------------------------------------------------------------
+
+describe("v1.45 本机作答的问题卡：网关确认后留「已回答」（localAnswers）", () => {
+  const M = "mac-demo";
+  const OTHER = "mac-alt";
+  const CONV = "web:s-1";
+  const SUMMARY = "环境=国服生产（cn）";
+  const req = (requestId: string, machine = M, convId = CONV) =>
+    frame(
+      JSON.stringify({
+        v: 1,
+        type: "approval_request",
+        convId,
+        requestId,
+        tool: "AskUserQuestion",
+        inputSummary: "{}",
+        machine,
+        questions: [ask()],
+      }),
+    );
+  const resolved = (
+    requestId: string,
+    decision: "answered" | "cancelled" | "allow" | "deny" | "always" = "answered",
+    message?: string,
+    machine = M,
+    convId = CONV,
+  ) =>
+    frame(
+      JSON.stringify({
+        v: 1,
+        type: "approval_resolved",
+        convId,
+        requestId,
+        decision,
+        ...(message !== undefined ? { message } : {}),
+        machine,
+      }),
+    );
+  const notes = (s: AppState, machine = M, convId = CONV) =>
+    (spaceOf(s, machine).convs[convId]?.entries ?? []).filter((e) => e.kind === "approval_note");
+  const pendingOf = (s: AppState, machine = M, convId = CONV) => spaceOf(s, machine).convs[convId]?.pending ?? [];
+  const KEY = answerKey(M, CONV, "req-9");
+  /** 挂载问题卡并从本机点选项作答（approval_sent 带 answer）。 */
+  const answeredHere = (): AppState =>
+    run(
+      run(initialState(), { type: "frame", frame: req("req-9") }),
+      { type: "approval_sent", convId: CONV, requestId: "req-9", machine: M, answer: true },
+    );
+
+  it("answerKey：machine / convId / requestId 三者都进键；传空 requestId 得该机器该会话的前缀", () => {
+    expect(KEY).toBe("mac-demo||web:s-1||req-9");
+    expect(answerKey(M, CONV, "")).toBe("mac-demo||web:s-1||");
+    expect(answerKey(OTHER, CONV, "req-9")).not.toBe(KEY);
+    expect(answerKey(M, "web:s-2", "req-9")).not.toBe(KEY);
+    expect(answerKey(M, CONV, "a||b")).toBe("mac-demo||web:s-1||a||b"); // requestId 含分隔符也不歧义（它总在末尾）
+  });
+
+  it("点选项作答：approval_sent{answer} 乐观移除并记入 localAnswers；网关 answered 到达后留「已回答 · 网关摘要」并清键", () => {
+    const s = answeredHere();
+    expect(pendingOf(s)).toEqual([]); // 乐观移除
+    expect(s.localAnswers).toEqual([KEY]);
+    expect(notes(s)).toEqual([]); // 确认到达前不留记录
+    const done = run(s, { type: "frame", frame: resolved("req-9", "answered", SUMMARY) });
+    expect(done.localAnswers).toEqual([]);
+    expect(pendingOf(done)).toEqual([]);
+    expect(notes(done)).toHaveLength(1);
+    expect(notes(done)[0]).toMatchObject({ kind: "approval_note", text: "已回答", message: SUMMARY }); // 摘要取网关的 message
+  });
+
+  it("确认只消费一次：之后重放的 answered 既无 pending 也无本机作答键 → 整个 state 原样，不重复留记录", () => {
+    const done = run(answeredHere(), { type: "frame", frame: resolved("req-9", "answered", SUMMARY) });
+    expect(run(done, { type: "frame", frame: resolved("req-9", "answered", SUMMARY) })).toBe(done);
+    expect(notes(done)).toHaveLength(1);
+  });
+
+  it("输入框直答（approval_sent 不带 answer）：网关 answered 到达时不留记录——用户气泡就是记录", () => {
+    let s = run(initialState(), { type: "frame", frame: req("req-9") });
+    s = run(s, { type: "send_echo", convId: CONV, text: "国服生产（cn）", answer: true, machine: M });
+    s = run(s, { type: "approval_sent", convId: CONV, requestId: "req-9", machine: M });
+    expect(s.localAnswers).toEqual([]);
+    const done = run(s, { type: "frame", frame: resolved("req-9", "answered", SUMMARY) });
+    expect(done).toBe(s);
+    expect(spaceOf(done, M).convs[CONV].entries.map((e) => e.kind)).toEqual(["user"]); // 只有气泡
+  });
+
+  it("另一台设备的路径（pending 仍在）：answered 照旧移出 pending 并留记录；localAnswers 全程为空", () => {
+    const s = run(initialState(), { type: "frame", frame: req("req-9") });
+    const done = run(s, { type: "frame", frame: resolved("req-9", "answered", SUMMARY) });
+    expect(pendingOf(done)).toEqual([]);
+    expect(notes(done)[0]).toMatchObject({ text: "已回答", message: SUMMARY });
+    expect(done.localAnswers).toEqual([]);
+  });
+
+  it("既无 pending 也无本机作答键的 answered 帧仍被忽略（没有该会话 / 有会话但没有该 pending）", () => {
+    const fresh = initialState();
+    expect(run(fresh, { type: "frame", frame: resolved("req-x") })).toBe(fresh);
+    // 该机器该会话存在（有过一条文本），但 pending 里没有 req-x
+    const withConv = run(
+      fresh,
+      { type: "frame", frame: frame('{"v":1,"type":"text","convId":"web:s-1","text":"hi","machine":"mac-demo"}') },
+    );
+    expect(spaceOf(withConv, M).convs[CONV].entries).toHaveLength(1);
+    expect(run(withConv, { type: "frame", frame: resolved("req-x", "answered", SUMMARY) })).toBe(withConv);
+  });
+
+  it("键含 machine / convId / requestId：别的机器或别的会话里的同号 answered 帧不会被当成本机作答", () => {
+    const s = answeredHere();
+    expect(run(s, { type: "frame", frame: resolved("req-9", "answered", SUMMARY, OTHER) })).toBe(s);
+    expect(run(s, { type: "frame", frame: resolved("req-9", "answered", SUMMARY, M, "web:s-2") })).toBe(s);
+    expect(s.localAnswers).toEqual([KEY]);
+  });
+
+  it("快照不动 localAnswers：作答后一份迟到的旧快照让条目短暂回栏，随后的 answered 只留一条记录并清键", () => {
+    const s = answeredHere();
+    const late = applyApprovalsSnapshot(
+      s,
+      M,
+      [{ convId: CONV, requestId: "req-9", tool: "AskUserQuestion", inputSummary: "{}", timeoutSecs: 900 }],
+      undefined,
+    );
+    expect(pendingOf(late)).toHaveLength(1); // 回栏（快照是它生成时刻的权威）
+    expect(late.localAnswers).toEqual([KEY]); // 快照不碰它
+    const done = run(late, { type: "frame", frame: resolved("req-9", "answered", SUMMARY) });
+    expect(pendingOf(done)).toEqual([]);
+    expect(notes(done)).toHaveLength(1);
+    expect(done.localAnswers).toEqual([]);
+  });
+
+  it("已作答但网关回了别的决定（如超时 cancelled）：不编造记录，但键清掉", () => {
+    const done = run(answeredHere(), {
+      type: "frame",
+      frame: resolved("req-9", "cancelled", "提问已取消（超时或任务被中断）"),
+    });
+    expect(notes(done)).toEqual([]);
+    expect(spaceOf(done, M).convs[CONV].entries).toEqual([]);
+    expect(done.localAnswers).toEqual([]);
+  });
+
+  it("approval_sent{answer} 幂等；条目已不在 pending 时仍记键（答案确实发出去了，网关仍会回 answered）", () => {
+    let s = answeredHere();
+    s = run(s, { type: "approval_sent", convId: CONV, requestId: "req-9", machine: M, answer: true });
+    expect(s.localAnswers).toEqual([KEY]);
+    // 另一张卡：被快照对齐移走之后才派发 approval_sent（极端时序）
+    const gone = applyApprovalsSnapshot(
+      run(initialState(), { type: "frame", frame: req("req-8") }),
+      M,
+      [],
+      undefined,
+    );
+    expect(pendingOf(gone)).toEqual([]);
+    const marked = run(gone, { type: "approval_sent", convId: CONV, requestId: "req-8", machine: M, answer: true });
+    expect(marked.localAnswers).toEqual([answerKey(M, CONV, "req-8")]);
+    const done = run(marked, { type: "frame", frame: resolved("req-8", "answered", "单测") });
+    expect(notes(done)[0]).toMatchObject({ text: "已回答", message: "单测" });
+    expect(done.localAnswers).toEqual([]);
+  });
+
+  it("删除会话时一并清掉该会话的本机作答键；之后迟到的 answered 不会把已删会话复活成幽灵条目", () => {
+    let s = run(
+      initialState(),
+      { type: "frame", frame: req("req-9", M, "web:s-9") },
+      { type: "frame", frame: req("req-8", M, "web:s-8") },
+    );
+    s = run(
+      s,
+      { type: "approval_sent", convId: "web:s-9", requestId: "req-9", machine: M, answer: true },
+      { type: "approval_sent", convId: "web:s-8", requestId: "req-8", machine: M, answer: true },
+    );
+    expect(s.localAnswers).toHaveLength(2);
+    const del = run(s, { type: "delete_conv", convId: "web:s-9", machine: M });
+    expect(del.localAnswers).toEqual([answerKey(M, "web:s-8", "req-8")]);
+    expect(spaceOf(del, M).convs["web:s-9"]).toBeUndefined();
+    expect(run(del, { type: "frame", frame: resolved("req-9", "answered", SUMMARY, M, "web:s-9") })).toBe(del);
+    // 另一张卡的键不受影响，照常确认
+    const done = run(del, { type: "frame", frame: resolved("req-8", "answered", "单测", M, "web:s-8") });
+    expect(notes(done, M, "web:s-8")[0]).toMatchObject({ text: "已回答", message: "单测" });
+    expect(done.localAnswers).toEqual([]);
+  });
+
+  it("普通审批路径行为不变：approval_sent 不带 answer 不记键；作答设备上迟到的 allow 仍被忽略（既有行为）", () => {
+    const plain = frame(
+      JSON.stringify({
+        v: 1,
+        type: "approval_request",
+        convId: CONV,
+        requestId: "r1",
+        tool: "Bash",
+        inputSummary: "ls",
+        machine: M,
+      }),
+    );
+    const sent = run(run(initialState(), { type: "frame", frame: plain }), {
+      type: "approval_sent",
+      convId: CONV,
+      requestId: "r1",
+      machine: M,
+    });
+    expect(sent.localAnswers).toEqual([]);
+    expect(run(sent, { type: "frame", frame: resolved("r1", "allow") })).toBe(sent);
   });
 });

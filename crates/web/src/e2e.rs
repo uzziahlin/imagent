@@ -6,7 +6,9 @@
 //! 「可信内容方」降级为「盲传输」：业务帧（text/card/card_patch/
 //! approval_request/approval_resolved/pong 与 message/approval_response/
 //! control/sync/ping，以及 v1.6 工作空间帧 workspaces/conv_workdir/error 与
-//! workspace_list/workspace_save/workspace_remove/conv_workdir_set）全部包成
+//! workspace_list/workspace_save/workspace_remove/conv_workdir_set；v1.45 的字段
+//! 扩展——approval_request / approvals 快照的 `questions`、approval_response 的
+//! `decision:"answer"`——都在这些帧之内，自动受同样保护，业务帧白名单不变）全部包成
 //! [`enc`](`enc 帧`) 密文，relay 只见 `type/machine/sid` 信封元数据（路由
 //! 所需）与随机密文。密钥协商在浏览器与网关间端到端完成：
 //!

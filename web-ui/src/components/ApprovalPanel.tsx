@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import type { ApprovalDecision, PendingApproval } from "../lib/protocol";
+import { useEffect, useRef } from "react";
+import { approvalRemainSecs, isQuestion, type ApprovalDecision, type PendingApproval } from "../lib/protocol";
+import { useCountdownNow } from "./useNow";
 
 /**
  * 审批弹层：任一机器任一 conv 的 pending 非空即置顶显示（置顶 overlay，不挡
@@ -18,6 +19,13 @@ import type { ApprovalDecision, PendingApproval } from "../lib/protocol";
  *   态不再负数；缺席（旧网关）不渲染。纯 UI 提示——超时自动拒绝由网关兜底，
  *   前端不替代。
  *
+ * v1.45 驾驶舱问题卡：
+ * - 本组件只渲染**普通审批**（!isQuestion 的条目）；带 questions 的问题卡由
+ *   QuestionPanel 渲染。两者共用 App 里的同一个置顶定位容器，上下排列不重叠
+ *   （外层 absolute 容器已上移到 App，本组件只输出条目本身）。
+ * - 倒计时逻辑（剩余秒数计算 + 有倒计时条目才起定时器）提成纯函数
+ *   approvalRemainSecs 与 hook useCountdownNow，与 QuestionPanel 共用。
+ *
  * 微动效：条目 slide-in（150ms）；0→非空出现时移动端触觉提示
  * navigator.vibrate([80,40,80])（桌面/iOS Safari 无该能力自然跳过；全体动画
  * 在 prefers-reduced-motion 下由 index.css 全局规则禁用）。
@@ -29,6 +37,7 @@ export function ApprovalPanel({
   onRespond,
   onJump,
 }: {
+  /** 全部待审批条目（含问题卡——组件内按 isQuestion 分拣，问题卡不在此渲染）。 */
   pending: PendingApproval[];
   /** 多机模式显示机器徽标；单机模式不显示（行为与升级前一致）。 */
   showMachine: boolean;
@@ -40,10 +49,13 @@ export function ApprovalPanel({
    *  会话——与深链同序，select_conv 落在该机器会话空间才有效）。 */
   onJump: (p: PendingApproval) => void;
 }) {
+  // v1.45 问题卡不在本组件渲染（它们没有「允许 / 拒绝」可点）
+  const plain = pending.filter((p) => !isQuestion(p));
+
   // 0→非空沿（弹层「出现」时机）触发一次触觉提示；非空→非空（追加新审批）不震
   const hadPending = useRef(false);
   useEffect(() => {
-    const has = pending.length > 0;
+    const has = plain.length > 0;
     if (has && !hadPending.current) {
       try {
         navigator.vibrate?.([80, 40, 80]);
@@ -52,39 +64,20 @@ export function ApprovalPanel({
       }
     }
     hadPending.current = has;
-  }, [pending.length]);
+  }, [plain.length]);
 
   // v1.37 倒计时 tick：存在带 timeoutSecs 的条目才起 1s interval（纯 UI 本地
   // 时钟；无倒计时条目的常态不引入定时器）。now 与收到时刻 at 同用本地时钟，
-  // 无跨源偏差；倒计时条目集合变化瞬间对齐一次 now，防首帧用旧 tick 显多 1s。
-  const hasCountdown = pending.some((p) => p.timeoutSecs !== undefined);
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!hasCountdown) {
-      return;
-    }
-    setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 1000);
-    return () => {
-      clearInterval(t);
-    };
-  }, [hasCountdown]);
+  // 无跨源偏差（逻辑在 useCountdownNow，v1.45 与问题卡共用）。
+  const now = useCountdownNow(plain.some((p) => p.timeoutSecs !== undefined));
 
-  /** 剩余秒数（向上取整；到 0 封底不再负数——「即将超时」态由网关超时兜底）。 */
-  const remainSecs = (p: PendingApproval): number | null => {
-    if (p.timeoutSecs === undefined) {
-      return null;
-    }
-    return Math.max(0, Math.ceil((p.at + p.timeoutSecs * 1000 - now) / 1000));
-  };
-
-  if (pending.length === 0) {
+  if (plain.length === 0) {
     return null;
   }
   return (
-    <div className="pointer-events-none absolute inset-x-0 top-0 z-40 space-y-2 p-3">
-      {pending.map((p) => {
-        const remain = remainSecs(p);
+    <>
+      {plain.map((p) => {
+        const remain = approvalRemainSecs(p, now);
         return (
           <div
             key={p.requestId}
@@ -154,6 +147,6 @@ export function ApprovalPanel({
           </div>
         );
       })}
-    </div>
+    </>
   );
 }

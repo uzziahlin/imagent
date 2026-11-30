@@ -17,6 +17,10 @@
 //!   `windows_query`（[`SyncRequest::Windows`]）——按 peer 共享态
 //!   （`PeerState`，main 经 [`WebPlatform::set_peer_state`] 后填）回 `windows`
 //!   本地窗口快照；peer 通道未启用时不回帧。
+//! - 审批闭环自 v1.45 起区分**问题卡**（工具是 AskUserQuestion 且入参可解析）：
+//!   `approval_request` / `approvals` 快照带 `questions`；用户的结构化答案使
+//!   `approval_resolved` 为 `answered`（message = 答案摘要）；取消文案为
+//!   「提问已取消…」。普通审批的帧字节不变。
 //! - workspace 泵（v1.6 工作空间）：消费 client 转来的
 //!   workspace_list/save/remove/conv_workdir_set 动作，直接读写 store KV
 //!   （`workspace:`/`workdir:` 表，与终端 /ws /cd 同源互通）+
@@ -59,6 +63,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use imagent_core::peer::{PeerState, WindowEvent, WindowEventKind, WindowInfo};
+use imagent_core::question::{parse_questions, Question, QUESTION_TOOL, USER_CHOICE_PREFIX};
 use imagent_core::{
     validate_workdir,
     workspace::{workdir_key, workspace_key, WorkspaceRecord, WORKDIR_PREFIX, WORKSPACE_PREFIX},
@@ -242,6 +247,9 @@ pub(crate) struct PendingAsk {
     pub summary: String,
     /// 请求发出时刻（算剩余时限的基准）。
     pub created_at: Instant,
+    /// v1.45：问题卡数据（仅 AskUserQuestion 且入参可解析时为 Some）——approvals
+    /// 快照与重连重发的数据源，也决定取消文案（「提问已取消」）。
+    pub questions: Option<Vec<Question>>,
 }
 
 /// pending 审批记录：`conv -> 该会话的待审批列表`（按请求先后追加）。
@@ -275,6 +283,60 @@ pub(crate) struct ApprovalSnapshotItem {
     pub tool_name: String,
     pub summary: String,
     pub timeout_secs: u64,
+    /// v1.45：问题卡数据（与 approval_request 帧同款）；普通审批为 None。
+    pub questions: Option<Vec<Question>>,
+}
+
+/// v1.45：该审批是否携带问题卡数据——仅当工具是 [`QUESTION_TOOL`] 且其入参可
+/// 解析（[`parse_questions`]）时为 `Some`；其余（普通工具 / 入参被截断 / 形状
+/// 变化）为 `None`，SPA 照旧显示通用审批面板（与飞书问题卡渲染失败即降级同
+/// 口径）。
+fn ask_questions(tool_name: &str, input_summary: &str) -> Option<Vec<Question>> {
+    (tool_name == QUESTION_TOOL)
+        .then(|| parse_questions(input_summary))
+        .flatten()
+}
+
+/// push_notify 标题（纯函数）：带 `questions` 时取第一题题面，否则取工具名
+/// （两者都经 [`push_notify_title`] trim + 截 32 码点）。
+fn ask_push_title(tool_name: &str, questions: Option<&[Question]>) -> String {
+    match questions {
+        Some(qs) if !qs.is_empty() => push_notify_title(&qs[0].question),
+        _ => push_notify_title(tool_name),
+    }
+}
+
+/// approval_resolved 帧的 `(decision, message)`（纯函数）：v1.45 问题卡已回答
+/// （`reply.answers` 为 Some）→ `("answered", 去掉「用户选择：」前缀的答案摘要)`；
+/// 否则沿用既有映射——allow / always / deny + 原 message。
+fn resolved_decision(reply: &PermissionReply) -> (&'static str, Option<String>) {
+    if reply.answers.is_some() {
+        let message = reply
+            .message
+            .as_deref()
+            .map(|m| m.strip_prefix(USER_CHOICE_PREFIX).unwrap_or(m).to_string());
+        return ("answered", message);
+    }
+    let decision = if reply.always {
+        "always"
+    } else if reply.allow {
+        "allow"
+    } else {
+        "deny"
+    };
+    (decision, reply.message.clone())
+}
+
+/// approval_resolved(cancelled) 的文案（纯函数）：问题卡（带 `questions`）说
+/// 「提问已取消」，普通审批文案不变；`by_stop` 区分 `/stop` 中断与超时 / 其它
+/// 中断（既有两套措辞）。
+fn ask_cancel_text(is_question: bool, by_stop: bool) -> &'static str {
+    match (is_question, by_stop) {
+        (false, false) => "审批已取消（超时或任务被中断）",
+        (false, true) => "审批已取消（任务被 /stop 中断）",
+        (true, false) => "提问已取消（超时或任务被中断）",
+        (true, true) => "提问已取消（任务被 /stop 中断）",
+    }
 }
 
 /// 待审批快照（协议 v1.42，纯函数便于单测）：该网关**当前全部待审批**的
@@ -320,6 +382,7 @@ pub(crate) fn approvals_snapshot(
                 tool_name: ask.tool_name.clone(),
                 summary: ask.summary.clone(),
                 timeout_secs: budget_secs - elapsed_secs,
+                questions: ask.questions.clone(),
             });
         }
     }
@@ -1946,15 +2009,18 @@ impl WebPlatform {
             .push(ask);
     }
 
-    /// 移除 pending 记录（已 resolve / 已 cancel）。
-    fn untrack_ask(&self, conv: &str, request_id: &str) {
+    /// 移除 pending 记录（已 resolve / 已 cancel），返回被移除的记录（未登记
+    /// 过 / 已被移除 → None）。v1.45：`cancel_permission_ask` 据返回值是否带
+    /// `questions` 选取消文案。
+    fn untrack_ask(&self, conv: &str, request_id: &str) -> Option<PendingAsk> {
         let mut map = lock_or_recover(&self.pending_asks);
-        if let Some(list) = map.get_mut(conv) {
-            list.retain(|a| a.request_id != request_id);
-            if list.is_empty() {
-                map.remove(conv);
-            }
+        let list = map.get_mut(conv)?;
+        let idx = list.iter().position(|a| a.request_id == request_id)?;
+        let removed = list.remove(idx);
+        if list.is_empty() {
+            map.remove(conv);
         }
+        Some(removed)
     }
 
     // —— v1.8 出站落盘（outbound_log）：send 成功后异步写库，不阻塞热路径 ——
@@ -2295,12 +2361,16 @@ impl Platform for WebPlatform {
         // inputSummary 压成人可读单行（P8-1，与 feishu 审批卡同源）。
         // v1.37：timeoutSecs 下发本次审批的超时预算（SPA 倒计时数据源）。
         let summary = imagent_core::render::tool_summary(tool_name, input_summary);
+        // v1.45：问题卡数据取自**入参原文**（不是压过的 summary）——仅
+        // AskUserQuestion 且入参可解析时携带，帧字节位置见 encode 函数注释。
+        let questions = ask_questions(tool_name, input_summary);
         let json = encode_approval_request_frame(
             &self.machine_id,
             &conv.0,
             request_id,
             tool_name,
             &summary,
+            questions.as_deref(),
             Some(self.approval_timeout_secs),
         )?;
         // v1.42：**先出站成功、后登记**。待审批表是 approvals 快照的权威数据
@@ -2311,6 +2381,10 @@ impl Platform for WebPlatform {
         // 「帧已发出、登记未落」的窗口（与 core 侧「先 register 占位再发卡」
         // 不矛盾：那边防的是网络往返级的极速回调）。
         self.enqueue(json)?;
+        // v1.10 push_notify：审批请求出站即埋点（title=工具名，≤32 码点；v1.45
+        // 问题卡取第一题题面）。网关无脑发——SPA 在线免打扰判定在中继（订阅
+        // session 有活跃 WS 则跳过投递）。
+        let title = ask_push_title(tool_name, questions.as_deref());
         self.track_ask(
             &conv.0,
             PendingAsk {
@@ -2318,16 +2392,10 @@ impl Platform for WebPlatform {
                 tool_name: tool_name.to_string(),
                 summary,
                 created_at: Instant::now(),
+                questions,
             },
         );
-        // v1.10 push_notify：审批请求出站即埋点（title=工具名，≤32 码点）。
-        // 网关无脑发——SPA 在线免打扰判定在中继（订阅 session 有活跃 WS 则
-        // 跳过投递）。
-        self.spawn_push_notify(
-            PushNotifyKind::Approval,
-            &conv.0,
-            push_notify_title(tool_name),
-        );
+        self.spawn_push_notify(PushNotifyKind::Approval, &conv.0, title);
         // 返回 request_id 作 card_msg_id 锚点：浏览器审批回复带 requestId
         // （ask_req）精确路由，SPA 无「引用回复」形态，锚点即请求 id 本身。
         Ok(Some(request_id.to_string()))
@@ -2339,33 +2407,32 @@ impl Platform for WebPlatform {
         request_id: &str,
         reply: &PermissionReply,
     ) -> Result<()> {
-        let decision = if reply.always {
-            "always"
-        } else if reply.allow {
-            "allow"
-        } else {
-            "deny"
-        };
+        // v1.45：问题卡已回答（reply.answers 为 Some）→ decision "answered" +
+        // 去前缀的答案摘要；映射见 [`resolved_decision`]。
+        let (decision, message) = resolved_decision(reply);
         let json = encode_approval_resolved_frame(
             &self.machine_id,
             &conv.0,
             request_id,
             decision,
-            reply.message.as_deref(),
+            message.as_deref(),
         )?;
         self.untrack_ask(&conv.0, request_id);
         self.enqueue(json)
     }
 
     async fn cancel_permission_ask(&self, conv: &ConvId, request_id: &str) -> Result<()> {
+        // v1.45：先移除记录（core 侧 pending 已收敛，平台表无论如何都要清），
+        // 据它是否为问题卡选取消文案；未登记过（幂等重入）按普通审批。
+        let removed = self.untrack_ask(&conv.0, request_id);
+        let text = ask_cancel_text(removed.is_some_and(|a| a.questions.is_some()), false);
         let json = encode_approval_resolved_frame(
             &self.machine_id,
             &conv.0,
             request_id,
             "cancelled",
-            Some("审批已取消（超时或任务被中断）"),
+            Some(text),
         )?;
-        self.untrack_ask(&conv.0, request_id);
         self.enqueue(json)
     }
 
@@ -2376,12 +2443,14 @@ impl Platform for WebPlatform {
             .remove(&conv.0)
             .unwrap_or_default();
         for ask in drained {
+            // v1.45：问题卡说「提问已取消」，普通审批文案不变。
+            let text = ask_cancel_text(ask.questions.is_some(), true);
             let json = encode_approval_resolved_frame(
                 &self.machine_id,
                 &conv.0,
                 &ask.request_id,
                 "cancelled",
-                Some("审批已取消（任务被 /stop 中断）"),
+                Some(text),
             )?;
             self.enqueue(json)?;
         }
@@ -4737,6 +4806,7 @@ mod tests {
             tool_name: tool.to_string(),
             summary: format!("{tool} 摘要"),
             created_at,
+            questions: None,
         }
     }
 
@@ -4772,6 +4842,7 @@ mod tests {
                 tool_name: "Bash".into(),
                 summary: "Bash 摘要".into(),
                 timeout_secs: 295,
+                questions: None,
             }]
         );
 
@@ -4971,6 +5042,7 @@ mod tests {
                 message: None,
                 raw_text: None,
                 cancelled: false,
+                answers: None,
             },
         )
         .await
@@ -5353,5 +5425,451 @@ mod tests {
         assert_eq!(v["entries"].as_array().map(Vec::len), Some(0));
         assert_eq!(v["lastSeq"], 0);
         assert_eq!(v["trimmed"], false);
+    }
+
+    // ---- v1.45 驾驶舱问题卡（questions / answered / 取消文案 / push 标题）。
+    // 帧字节级在 lib.rs；真实 WS 回环在 tests/web_loopback.rs；此处钉问题卡判定、
+    // 平台登记表生命周期与平台覆写行为。----
+
+    /// AskUserQuestion 的合法入参（一题两选项）。
+    const AUQ_INPUT: &str = r#"{"questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"timeoutSecs":900}"#;
+
+    fn auq_questions() -> Vec<Question> {
+        parse_questions(AUQ_INPUT).expect("测试入参应可解析")
+    }
+
+    fn answer_entry(question: &str, header: &str, answers: &[&str]) -> imagent_core::AnswerEntry {
+        imagent_core::AnswerEntry {
+            question: question.into(),
+            header: header.into(),
+            answers: answers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// 问题卡的结构化答案（core 的 parse_reply 产物，即 dispatch 传给平台的 reply）。
+    fn answered_reply(entries: Vec<imagent_core::AnswerEntry>) -> PermissionReply {
+        imagent_core::parse_reply(&imagent_core::encode_answer_text(&entries))
+    }
+
+    /// 读走出站通道里的全部帧（非阻塞）。
+    fn drain_frames(rx: &mut mpsc::Receiver<String>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(j) = rx.try_recv() {
+            out.push(j);
+        }
+        out
+    }
+
+    async fn recv_push(rx: &mut mpsc::Receiver<PushEvent>) -> PushEvent {
+        tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("应触发 push 事件")
+            .expect("通道开着")
+    }
+
+    /// 问题卡判定：仅 AskUserQuestion + 入参可解析才带 questions。
+    #[test]
+    fn ask_questions_only_for_askuserquestion_with_valid_input() {
+        let qs = ask_questions("AskUserQuestion", AUQ_INPUT).expect("合法入参应带问题卡");
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].question, "要查哪个环境的日志？");
+        assert_eq!(qs[0].options.len(), 2);
+        // 其它工具即使入参同形也不带。
+        assert!(ask_questions("Bash", AUQ_INPUT).is_none());
+        assert!(
+            ask_questions("askuserquestion", AUQ_INPUT).is_none(),
+            "工具名大小写敏感"
+        );
+        // AskUserQuestion 但入参不可解析（被截断 / 形状变化）→ 降级通用审批。
+        for bad in [
+            "not json",
+            "{}",
+            r#"{"questions":[]}"#,
+            "{\"questions\":[{\"question\":\"Q\"}",
+        ] {
+            assert!(ask_questions("AskUserQuestion", bad).is_none(), "{bad}");
+        }
+    }
+
+    /// send_permission_ask：问题卡 → 帧带 questions（位置 inputSummary 之后、
+    /// timeoutSecs 之前）且登记表带 questions；普通审批 / 降级 → 帧与 v1.44
+    /// 逐字节一致、登记表 questions 为 None。
+    #[tokio::test]
+    async fn send_permission_ask_question_card_frame_and_pending() {
+        let (p, mut rx) = offline_platform_with_outbound_capture(test_store().await).await;
+        let conv = ConvId("web:s-1".into());
+        p.send_permission_ask(
+            &conv,
+            "req-9",
+            "AskUserQuestion",
+            AUQ_INPUT,
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        let frames = drain_frames(&mut rx);
+        assert_eq!(frames.len(), 1, "恰一帧 approval_request");
+        assert!(
+            frames[0].starts_with(&format!(
+                r#"{{"v":1,"type":"approval_request","machine":"{TEST_MACHINE}","convId":"web:s-1","requestId":"req-9","tool":"AskUserQuestion","inputSummary":"{{\"questions\":[{{\"header\":\"环境\""#
+            )),
+            "inputSummary = tool_summary 产物（入参 JSON 压平截断）: {}",
+            frames[0]
+        );
+        let tail = format!(
+            concat!(r#"{}{}"#, r#""timeoutSecs":{}}}"#,),
+            r#""questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"#,
+            r#""options":[{"label":"国服生产（cn）","description":"国服生产环境"},{"label":"国际（global）","description":"国际环境"}]}],"#,
+            p.approval_timeout_secs,
+        );
+        assert!(
+            frames[0].ends_with(&tail),
+            "questions 在 inputSummary 之后、timeoutSecs 之前: {}",
+            frames[0]
+        );
+        {
+            let pending = lock_or_recover(&p.pending_asks);
+            let ask = &pending["web:s-1"][0];
+            assert_eq!(ask.request_id, "req-9");
+            assert_eq!(ask.tool_name, "AskUserQuestion");
+            assert_eq!(ask.questions, Some(auq_questions()));
+        }
+
+        // 普通审批：帧与 v1.44 逐字节一致（无 questions 键）。
+        p.send_permission_ask(
+            &conv,
+            "req-10",
+            "Bash",
+            r#"{"command":"ls"}"#,
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        let frames = drain_frames(&mut rx);
+        assert_eq!(
+            frames,
+            vec![format!(
+                r#"{{"v":1,"type":"approval_request","machine":"{TEST_MACHINE}","convId":"web:s-1","requestId":"req-10","tool":"Bash","inputSummary":"ls","timeoutSecs":300}}"#
+            )]
+        );
+        // AskUserQuestion 但入参不可解析：降级，同样不带 questions。
+        p.send_permission_ask(
+            &conv,
+            "req-11",
+            "AskUserQuestion",
+            "not json",
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        let frames = drain_frames(&mut rx);
+        assert_eq!(frames.len(), 1);
+        assert!(!frames[0].contains(r#""questions""#), "{}", frames[0]);
+        assert!(lock_or_recover(&p.pending_asks)["web:s-1"][1]
+            .questions
+            .is_none());
+        drop(p);
+    }
+
+    /// push 标题：问题卡取第一题题面（≤32 码点）；降级 / 普通审批取工具名。
+    #[tokio::test]
+    async fn question_card_push_title_is_first_question() {
+        let (p, mut rx) = offline_platform_with_push_capture().await;
+        let conv = ConvId("web:q".into());
+        p.send_permission_ask(
+            &conv,
+            "req-q",
+            "AskUserQuestion",
+            AUQ_INPUT,
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        let ev = recv_push(&mut rx).await;
+        assert_eq!(ev.kind, PushNotifyKind::Approval);
+        assert_eq!(ev.conv_id, "web:q");
+        assert_eq!(
+            ev.title, "要查哪个环境的日志？",
+            "带 questions 取第一题题面"
+        );
+
+        // 多题：仍取第一题；超长截到 32 码点。
+        let long_q = "长".repeat(40);
+        let two = format!(r#"{{"questions":[{{"question":"{long_q}"}},{{"question":"第二题"}}]}}"#);
+        p.send_permission_ask(&conv, "req-q2", "AskUserQuestion", &two, &ReplyHint::None)
+            .await
+            .unwrap();
+        let ev = recv_push(&mut rx).await;
+        assert_eq!(ev.title, "长".repeat(32), "第一题题面截 32 码点");
+
+        // 降级（入参不可解析）：工具名。
+        p.send_permission_ask(
+            &conv,
+            "req-x",
+            "AskUserQuestion",
+            "not json",
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recv_push(&mut rx).await.title, "AskUserQuestion");
+        // 纯函数全集。
+        assert_eq!(
+            ask_push_title("Bash", Some(&auq_questions())),
+            "要查哪个环境的日志？"
+        );
+        assert_eq!(ask_push_title("  Bash  ", None), "Bash");
+        assert_eq!(
+            ask_push_title("Bash", Some(&[])),
+            "Bash",
+            "空题目列表回退工具名"
+        );
+        drop(p);
+    }
+
+    /// approvals 快照：条目的 questions 原样取自登记表（问题卡 Some、普通 None）。
+    #[test]
+    fn approvals_snapshot_carries_questions() {
+        let t0 = Instant::now();
+        let mut pending = PendingAsks::default();
+        {
+            let list = pending.entry("web:t".to_string()).or_default();
+            list.push(PendingAsk {
+                request_id: "q".into(),
+                tool_name: "AskUserQuestion".into(),
+                summary: "s".into(),
+                created_at: t0,
+                questions: Some(auq_questions()),
+            });
+            list.push(pending_at("p", "Bash", t0));
+        }
+        // 同刻登记：按 request_id 升序兜底（p < q）。
+        let items = approvals_snapshot(&pending, 300, t0);
+        assert_eq!(snapshot_ids(&items), ["p", "q"]);
+        assert!(items[0].questions.is_none(), "普通审批不带 questions");
+        assert_eq!(items[1].questions, Some(auq_questions()), "问题卡原样带出");
+    }
+
+    /// resolve：问题卡已回答 → `approval_resolved{decision:"answered", message:摘要}`；
+    /// 普通审批的 decision / message 与 v1.44 逐字节一致。
+    #[tokio::test]
+    async fn resolve_question_card_answers_with_answered_decision() {
+        let (p, mut rx) = offline_platform_with_outbound_capture(test_store().await).await;
+        let conv = ConvId("web:s-1".into());
+        p.send_permission_ask(
+            &conv,
+            "req-9",
+            "AskUserQuestion",
+            AUQ_INPUT,
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        let _ = drain_frames(&mut rx);
+
+        let reply = answered_reply(vec![
+            answer_entry("要查哪个环境的日志？", "环境", &["国服生产（cn）"]),
+            answer_entry("检查项", "", &["单测", "性能回归"]),
+        ]);
+        p.resolve_permission_ask(&conv, "req-9", &reply)
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_frames(&mut rx),
+            vec![format!(
+                r#"{{"v":1,"type":"approval_resolved","machine":"{TEST_MACHINE}","convId":"web:s-1","requestId":"req-9","decision":"answered","message":"环境=国服生产（cn）；检查项=单测、性能回归"}}"#
+            )]
+        );
+        assert!(lock_or_recover(&p.pending_asks).is_empty(), "已回答即出表");
+
+        // 单题：message 只出答案（前缀「用户选择：」已去掉）。
+        p.send_permission_ask(
+            &conv,
+            "req-a",
+            "AskUserQuestion",
+            AUQ_INPUT,
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        let _ = drain_frames(&mut rx);
+        let reply = answered_reply(vec![answer_entry(
+            "要查哪个环境的日志？",
+            "",
+            &["国服生产（cn）"],
+        )]);
+        assert_eq!(reply.message.as_deref(), Some("用户选择：国服生产（cn）"));
+        p.resolve_permission_ask(&conv, "req-a", &reply)
+            .await
+            .unwrap();
+        assert!(drain_frames(&mut rx)[0]
+            .ends_with(r#""decision":"answered","message":"国服生产（cn）"}"#),);
+
+        // 普通审批的既有映射不变。
+        let deny = imagent_core::parse_reply("ask:先做数据库迁移");
+        p.send_permission_ask(&conv, "req-b", "Bash", "ls", &ReplyHint::None)
+            .await
+            .unwrap();
+        let _ = drain_frames(&mut rx);
+        p.resolve_permission_ask(&conv, "req-b", &deny)
+            .await
+            .unwrap();
+        assert_eq!(
+            drain_frames(&mut rx),
+            vec![format!(
+                r#"{{"v":1,"type":"approval_resolved","machine":"{TEST_MACHINE}","convId":"web:s-1","requestId":"req-b","decision":"deny","message":"用户选择：先做数据库迁移"}}"#
+            )]
+        );
+        p.send_permission_ask(&conv, "req-c", "Bash", "ls", &ReplyHint::None)
+            .await
+            .unwrap();
+        let _ = drain_frames(&mut rx);
+        p.resolve_permission_ask(
+            &conv,
+            "req-c",
+            &PermissionReply {
+                allow: true,
+                always: true,
+                message: None,
+                raw_text: None,
+                cancelled: false,
+                answers: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            drain_frames(&mut rx),
+            vec![format!(
+                r#"{{"v":1,"type":"approval_resolved","machine":"{TEST_MACHINE}","convId":"web:s-1","requestId":"req-c","decision":"always"}}"#
+            )],
+            "always 不带 message 键（v1.44 形态不变）"
+        );
+
+        // 纯函数全集。
+        let plain_allow = PermissionReply {
+            allow: true,
+            always: false,
+            message: None,
+            raw_text: None,
+            cancelled: false,
+            answers: None,
+        };
+        let mut plain_deny = plain_allow.clone();
+        plain_deny.allow = false;
+        plain_deny.message = Some("denied".into());
+        assert_eq!(resolved_decision(&plain_allow), ("allow", None));
+        assert_eq!(
+            resolved_decision(&plain_deny),
+            ("deny", Some("denied".into()))
+        );
+        assert_eq!(
+            resolved_decision(&answered_reply(vec![answer_entry("Q", "", &["a"])])),
+            ("answered", Some("a".into()))
+        );
+        drop(p);
+    }
+
+    /// 取消文案：问题卡「提问已取消…」、普通审批「审批已取消…」（v1.44 原文），
+    /// 超时 / 中断与 /stop 两套措辞各自对应。
+    #[test]
+    fn ask_cancel_text_truth_table() {
+        assert_eq!(
+            ask_cancel_text(false, false),
+            "审批已取消（超时或任务被中断）"
+        );
+        assert_eq!(
+            ask_cancel_text(false, true),
+            "审批已取消（任务被 /stop 中断）"
+        );
+        assert_eq!(
+            ask_cancel_text(true, false),
+            "提问已取消（超时或任务被中断）"
+        );
+        assert_eq!(
+            ask_cancel_text(true, true),
+            "提问已取消（任务被 /stop 中断）"
+        );
+    }
+
+    /// cancel / cancel_all：按被移除 pending 是否为问题卡选文案（帧逐字节）；
+    /// 未登记过的 request（幂等重入）按普通审批且照常出帧；表随之清空。
+    #[tokio::test]
+    async fn cancel_texts_distinguish_question_card() {
+        let (p, mut rx) = offline_platform_with_outbound_capture(test_store().await).await;
+        let conv = ConvId("web:s-1".into());
+        let frame = |req: &str, msg: &str| {
+            format!(
+                r#"{{"v":1,"type":"approval_resolved","machine":"{TEST_MACHINE}","convId":"web:s-1","requestId":"{req}","decision":"cancelled","message":"{msg}"}}"#
+            )
+        };
+        p.send_permission_ask(
+            &conv,
+            "req-q",
+            "AskUserQuestion",
+            AUQ_INPUT,
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        p.send_permission_ask(&conv, "req-p", "Bash", "ls", &ReplyHint::None)
+            .await
+            .unwrap();
+        p.send_permission_ask(
+            &conv,
+            "req-x",
+            "AskUserQuestion",
+            "not json",
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        let _ = drain_frames(&mut rx);
+
+        // cancel 单条：问题卡 / 普通 / 降级的问题工具。
+        p.cancel_permission_ask(&conv, "req-q").await.unwrap();
+        p.cancel_permission_ask(&conv, "req-p").await.unwrap();
+        p.cancel_permission_ask(&conv, "req-x").await.unwrap();
+        assert_eq!(
+            drain_frames(&mut rx),
+            vec![
+                frame("req-q", "提问已取消（超时或任务被中断）"),
+                frame("req-p", "审批已取消（超时或任务被中断）"),
+                frame("req-x", "审批已取消（超时或任务被中断）"),
+            ],
+            "req-x 入参不可解析 → 不是问题卡，用普通文案"
+        );
+        assert!(lock_or_recover(&p.pending_asks).is_empty());
+        // 未登记过：按普通审批，照常出帧（幂等重入）。
+        p.cancel_permission_ask(&conv, "req-none").await.unwrap();
+        assert_eq!(
+            drain_frames(&mut rx),
+            vec![frame("req-none", "审批已取消（超时或任务被中断）")]
+        );
+
+        // cancel_all：同 conv 混合，各用各的文案（/stop 措辞）。
+        p.send_permission_ask(
+            &conv,
+            "req-q2",
+            "AskUserQuestion",
+            AUQ_INPUT,
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap();
+        p.send_permission_ask(&conv, "req-p2", "Bash", "ls", &ReplyHint::None)
+            .await
+            .unwrap();
+        let _ = drain_frames(&mut rx);
+        p.cancel_all_permission_asks(&conv).await.unwrap();
+        assert_eq!(
+            drain_frames(&mut rx),
+            vec![
+                frame("req-q2", "提问已取消（任务被 /stop 中断）"),
+                frame("req-p2", "审批已取消（任务被 /stop 中断）"),
+            ]
+        );
+        assert!(lock_or_recover(&p.pending_asks).is_empty());
+        drop(p);
     }
 }
