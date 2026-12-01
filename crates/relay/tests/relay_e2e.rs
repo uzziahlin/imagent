@@ -1479,13 +1479,20 @@ async fn e2e_rate_limit_browser_61st_frame() {
     handle.wait().await;
 }
 
-/// 场景 8b（v1.42：限流按角色分档）：**网关连接** 400 帧 / 10s。
-/// 网关连接上是全部会话的聚合出站流量——旧版与浏览器共用 20 帧 / 10s，
-/// 真实环境两台设备在线 + 任一任务流式输出（≈ 40 帧 / 10s）时网关连接在
-/// 任务开始后 3–8 秒被掐断。25 帧（旧上限下第 21 帧即被关）不被关闭；满
-/// 400 帧仍放行；第 401 帧 → close 1008 "rate limited"。
+/// 场景 8b（v1.42 分档；v1.44 多标签 E2E 模型下重估）：**网关连接**
+/// `GATEWAY_TIER` 帧 / 10s。网关连接上是全部会话的聚合出站流量——旧版与
+/// 浏览器共用 20 帧 / 10s，真实环境两台设备在线 + 任一任务流式输出（≈ 40
+/// 帧 / 10s）时网关连接在任务开始后 3–8 秒被掐断（v1.42）；v1.44 起每标签
+/// 页一把密钥、单流式最坏 320 帧 / 10s，400 档余量收缩到双并发流式必掐，
+/// 重估上调。25 帧（旧上限下第 21 帧即被关）不被关闭；满档仍放行；
+/// 超档第 1 帧 → close 1008 "rate limited"。
 #[tokio::test]
-async fn e2e_rate_limit_gateway_401st_frame() {
+async fn e2e_rate_limit_gateway_over_tier_frame() {
+    // 网关档镜像（lib 的 GATEWAY_RATE_MAX_FRAMES 不 pub，集成测试只能镜像
+    // 数值）：调档时同步此处 + lib 常量推导注释 / const 断言 / 单测
+    // gateway_tier_covers_e2e_key_fanout / docs/WEB_DESIGN.md §3.1。
+    const GATEWAY_TIER: usize = 800;
+
     let handle = spawn_test_relay().await;
     let addr = handle.addr;
 
@@ -1507,22 +1514,27 @@ async fn e2e_rate_limit_gateway_401st_frame() {
     }
     assert_no_frame(&mut gw, "网关 25 帧不得触发限流").await;
 
-    // 发到满 400 帧（档位内）：仍放行。
-    for i in 25..400 {
+    // 发到满档（档位内）：仍放行。
+    for i in 25..GATEWAY_TIER {
         gw.send(frame(i)).await.unwrap();
     }
-    assert_no_frame(&mut gw, "网关 400 帧（档位内）不得触发限流").await;
+    assert_no_frame(
+        &mut gw,
+        &format!("网关 {GATEWAY_TIER} 帧（档位内）不得触发限流"),
+    )
+    .await;
 
-    // 限流是 10s 滑动窗口：前 400 帧必须都还在窗内，下面的边界断言才成立。
-    // loopback 上 401 个小帧毫秒级发完，留一半窗口作保守余量。
+    // 限流是 10s 滑动窗口：前 GATEWAY_TIER 帧必须都还在窗内，下面的边界
+    // 断言才成立。loopback 上档位+1 个小帧毫秒级发完，留一半窗口作保守余量。
     assert!(
         started.elapsed() < Duration::from_secs(5),
-        "测试机过慢：401 帧发送耗时 {:?}，超过限流窗口一半，边界结论不可信",
+        "测试机过慢：{} 帧发送耗时 {:?}，超过限流窗口一半，边界结论不可信",
+        GATEWAY_TIER + 1,
         started.elapsed()
     );
 
-    // 第 401 帧：error + close 1008 "rate limited"。
-    gw.send(frame(400)).await.unwrap();
+    // 超档第 1 帧：error + close 1008 "rate limited"。
+    gw.send(frame(GATEWAY_TIER)).await.unwrap();
     let err = next_text(&mut gw).await;
     assert!(
         err.contains(r#""type":"error""#) && err.contains("rate_limited"),

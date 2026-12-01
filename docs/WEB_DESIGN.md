@@ -137,7 +137,7 @@ v1.45 追加（不新增帧类型，只扩展既有帧的可选字段）：Claud
 - `GET /imagent/gateway`（Upgrade）：gateway WS；首帧 `hello` 校验 `GATEWAY_TOKEN`（失败延迟 1s 后 close 1008，防爆破）
 - `GET /imagent/ws`（Upgrade）：browser WS；同上校验 `USER_TOKEN`
 - `GET /imagent/`（及静态路径）：`rust-embed` 吐 SPA（`Cache-Control: no-store` 对 index，hash 资源长缓存）
-- 中继逻辑：两端各一条 mpsc；按帧类型定向转发；限流（每连接 10s 滑动窗口，**按角色分档**（v1.42）：浏览器 60 帧、网关 400 帧——网关连接上跑的是流式卡片补丁（500ms 一帧 × 在线浏览器会话数），套用浏览器档会在多设备同时在线时掐断网关连接；超限发 `error{rate_limited}` 后 close 1008）、单帧上限 8MB（v1.40 由 256KB 放宽，容纳 ASR 3.4MB E2E 帧与 media 大图，见 relay `MAX_WS_MESSAGE_BYTES` doc 的安全评估）、连接数上限（浏览器 8 条并存；网关 4 个槽位，同机重连顶替旧连接）
+- 中继逻辑：两端各一条 mpsc；按帧类型定向转发；限流（每连接 10s 滑动窗口，**按角色分档**（v1.42 分档；v1.44 多标签 E2E 模型下重估）：浏览器 60 帧、网关 800 帧——网关连接上跑的是流式卡片补丁（500ms 一帧 × E2E 密钥全表 16 把 = 单流式最坏 320 帧/10s，多并发流式线性叠加），档位下限 ≥ 密钥全表 × 流式帧率 × 2（relay 编译期断言钉死联动），套用浏览器档会在多设备/多标签同时在线时掐断网关连接（连锁：网关重连 → 全端 E2E 作废）；超限发 `error{rate_limited}` 后 close 1008）、单帧上限 8MB（v1.40 由 256KB 放宽，容纳 ASR 3.4MB E2E 帧与 media 大图，见 relay `MAX_WS_MESSAGE_BYTES` doc 的安全评估）、连接数上限（浏览器 8 条并存；网关 4 个槽位，同机重连顶替旧连接）
 - 加固：仅绑 127.0.0.1；systemd `ProtectSystem=strict` + `PrivateTmp` + `NoNewPrivileges`；日志只记连接/断开/字节数，**不落帧内容**
 - 部署：`cargo build --release`（Mac 交叉 `--target x86_64-unknown-linux-gnu` 或 ECS 本地构建）→ workbench 上传 → systemd；Caddy 现有 8443 site 增加 `handle_path /imagent/*` 反代 3010（不动 happy 路由）
 

@@ -5,8 +5,9 @@
 //! 客户端模式连到本进程（Mac 网关零入站端口）。本 crate 是中继：
 //! **不理解任何业务语义**，只做认证（fail-closed、网关 token-machine
 //! 绑定 + ed25519 挑战应答、浏览器会话层）、转发（Hub 状态机）、网关离线
-//! 缓冲（200 帧 / 1MB）、每连接限流（按角色分档，v1.42：浏览器 60 帧 / 10s、
-//! 网关 400 帧 / 10s）。部署形态：ECS systemd
+//! 缓冲（200 帧 / 1MB）、每连接限流（按角色分档，v1.42：浏览器 60 帧 / 10s；
+//! 网关 800 帧 / 10s，v1.44 多标签 E2E 模型下重估，推导见
+//! [`GATEWAY_RATE_MAX_FRAMES`]）。部署形态：ECS systemd
 //! 服务绑 127.0.0.1:3010，公网由 Caddy（8443，TLS 终结）
 //! `handle_path /imagent/*` strip 前缀后反代——relay 看到的路径已是 strip
 //! 后的 `/xxx`。
@@ -139,19 +140,33 @@ const RATE_WINDOW: Duration = Duration::from_secs(10);
 /// 帧的都是 passkey / 会话认证主体，限流防的是失控客户端而非对抗者）。
 const RATE_MAX_FRAMES: usize = 60;
 
-/// 网关连接档：任意 [`RATE_WINDOW`] 内 ≤ 400 帧（v1.42 新增——此前与浏览器
-/// 共用 20 帧 / 10s）。
+/// 网关连接档：任意 [`RATE_WINDOW`] 内 ≤ 800 帧（v1.42 新增 400——此前与
+/// 浏览器共用 20 帧 / 10s；v1.44 多标签 E2E 模型落地时档位被漏，后重估上调）。
 ///
-/// 推导：网关连接上跑的是**全部会话的聚合出站流量**，量级由在线浏览器会话
-/// 数决定而非用户操作——①流式卡片补丁：core 的 `CARD_THROTTLE` 500ms 一帧
-/// = 每个在线浏览器会话 20 帧 / 10s，E2E 下网关对每个在线浏览器会话各发
-/// 一份 enc 帧（web client 的 `seal_each`），浏览器会话上限 [`MAX_BROWSERS`]
-/// = 8 → 160 帧 / 10s；②再加文本 / 审批 / history / sync 重发等帧。真实
-/// 环境实测（旧上限 20）：两台设备同时在线 + 任一任务流式输出 ≈ 40 帧 /
-/// 10s，网关连接在任务开始后 3–8 秒被掐断（连续三次复现）；连锁是网关
-/// 重连 → 全部浏览器 E2E 会话作废 → 浏览器重连突发再撞浏览器档。160 的
-/// 基数 + 其它帧 + 2 倍余量 → 400。
-const GATEWAY_RATE_MAX_FRAMES: usize = 400;
+/// 推导：网关连接上跑的是**全部会话的聚合出站流量**，量级由 E2E 密钥表
+/// 决定而非用户操作——①流式卡片补丁：core 的 `CARD_THROTTLE` 500ms 一帧
+/// = 单流式任务 20 帧 / 10s，E2E 下网关对全表**每把密钥**各密封一份 enc
+/// 帧（web client 的 `seal_each`；v1.44 起同会话每标签页独立握手各持一把），
+/// 密钥全表上限 16（web e2e.rs `MAX_KEYS_TOTAL`，relay 不依赖 web crate，
+/// 数值由下方 const 断言与 `tests::gateway_tier_covers_e2e_key_fanout`
+/// 钉死联动）→ 单流式最坏 320 帧 / 10s；②多并发流式线性叠加：双并发
+/// = 640 帧 / 10s；③文本 / 审批 / sync 重发 / gateway_info 等帧同走
+/// `send_business`，同样乘密钥数。历史教训同型两犯（v1.42 掐断网关、
+/// v1.44 漏重估——400 保持了两轮）：真实环境实测（旧上限 20）两台设备
+/// 在线 + 任一任务流式输出 3–8 秒被掐，连锁是网关重连 → 全部浏览器 E2E
+/// 会话作废 → 浏览器重连突发再撞浏览器档。故档位下限不变量「密钥全表
+/// 16 × 流式帧率 20 × 双并发 2 = 640」以编译期断言钉死（流量模型变了
+/// 档位必须跟着重估），800 在其上留单流式 2.5× 与其它帧余量。
+const GATEWAY_RATE_MAX_FRAMES: usize = 800;
+// 档位下限不变量（编译期护栏）：≥ E2E 全表密钥上限（web e2e.rs
+// `MAX_KEYS_TOTAL` = 16，`pub(crate)` 且 relay 不依赖该 crate，数值钉死于
+// 此）× 单流式帧率（core `CARD_THROTTLE` 500ms → 20 帧 / 10s）× 双并发
+// 流式 2。web/core 侧上调任一因子（密钥表扩容、节流加速）须同步重估本
+// 档位；测试侧镜像见 `tests::gateway_tier_covers_e2e_key_fanout`。
+const _: () = assert!(
+    GATEWAY_RATE_MAX_FRAMES >= 16 * 20 * 2,
+    "网关档须 ≥ E2E 全表密钥 16 × 单流式帧率 20 × 双并发 2 = 640（联动 web e2e.rs MAX_KEYS_TOTAL 与 core CARD_THROTTLE，推导见 GATEWAY_RATE_MAX_FRAMES 注释）"
+);
 /// 网关离线缓冲上限（§4.3）：帧数 / 字节数先到为准。
 const BUF_MAX_FRAMES: usize = 200;
 const BUF_MAX_BYTES: usize = 1024 * 1024;
@@ -168,7 +183,7 @@ const BUF_MAX_BYTES: usize = 1024 * 1024;
 ///   机器表，无匿名发送面（单用户系统）；
 /// - 频率限制独立生效（10s 滑窗，按角色分档：浏览器 ≤ [`RATE_MAX_FRAMES`]
 ///   帧、网关 ≤ [`GATEWAY_RATE_MAX_FRAMES`] 帧，推导见两常量）：8MB × 60 =
-///   480MB/10s（浏览器）/ 8MB × 400 = 3.2GB/10s（网关）的最坏入站吞吐
+///   480MB/10s（浏览器）/ 8MB × 800 = 6.4GB/10s（网关）的最坏入站吞吐
 ///   理论存在，但主体可信（网关 = ed25519 机器表；单条网关连接聚合全部
 ///   会话的出站流量，档位必须容纳它），且 tokio ws 逐帧读、读完即转发
 ///   不驻留——排队内存的上界是各出站 channel 容量（[`CHANNEL_CAPACITY`]），
@@ -1424,14 +1439,19 @@ impl Hub {
 
     /// gateway→browser 帧路向（§4.3 行为 5，多 browser 广播版 + v1.4 sid
     /// 定向）：帧带非空 `sid` 且匹配在线浏览器会话 → **只投该会话的连接**
-    ///（逐浏览器独立 E2E 密钥——每会话的 enc box 只有本会话能解，广播给
-    /// 他人也只是打不开的随机字节；同会话多连接（多标签）全部投递——
-    /// 只有最近一次握手的连接能解密，其余连接 AEAD 失败由 SPA 自行处理）；
-    /// sid 空 / 无匹配 → 广播全部在线 browser（现状语义——e2e_ack 等握手
-    /// 前帧、明文兼容期帧、SPA 未上线窗口的 enc 帧都靠广播兜底）。返回
-    /// 空 = 无在线 browser，帧直接丢弃不缓存——会话恢复走网关侧重发机制，
-    /// 不归 relay 管（docs/WEB_DESIGN.md D6）。网关侧出站帧自带 machine
-    /// 字段（v1.1），relay 透传不改。
+    ///（v1.44 多标签模型：同会话每连接（标签页）独立握手各持一把密钥，网关
+    /// 对全表每把密钥各密封一份 enc 帧（web client 的 `seal_each`），本函数
+    /// 把同 sid 的每份 enc 帧投给该会话**全部**连接——各连接只有密封自本
+    /// 连接密钥的那份能解开，其余 N-1 份试解失败由 SPA 自行丢弃；sid 定向
+    /// 避免把 enc 帧投给无匹配密钥的其它会话，广播给他人也只是打不开的
+    /// 随机字节 + 多余带宽）；sid 空 / 无匹配 → 广播全部在线 browser（现状
+    /// 语义——e2e_ack 等握手前帧、明文兼容期帧、SPA 未上线窗口的 enc 帧都
+    /// 靠广播兜底）。已知代价（v1.44 起量化）：同 sid N 份 enc × M 条连接
+    /// = N×M 条出口帧的平方扇出（8 标签 = 每业务帧 64 条出口），单用户
+    /// 带宽/CPU 放大但不触发限流（限流只计各连接入站），根治待会话组密钥
+    /// 方案（per-sid 单份密封）。返回空 = 无在线 browser，帧直接丢弃不缓存
+    /// ——会话恢复走网关侧重发机制，不归 relay 管（docs/WEB_DESIGN.md D6）。
+    /// 网关侧出站帧自带 machine 字段（v1.1），relay 透传不改。
     fn route_gateway_frame(&self, text: &str) -> Vec<mpsc::Sender<Outbound>> {
         let st = self.lock();
         if let Some(sid) = frame_sid(text) {
@@ -2818,7 +2838,40 @@ mod tests {
         assert_eq!(rate_limit_for_role(Role::Gateway), GATEWAY_RATE_MAX_FRAMES);
         assert_eq!(rate_limit_for_role(Role::Browser), RATE_MAX_FRAMES);
         assert_eq!(RATE_MAX_FRAMES, 60, "浏览器档");
-        assert_eq!(GATEWAY_RATE_MAX_FRAMES, 400, "网关档");
+        assert_eq!(GATEWAY_RATE_MAX_FRAMES, 800, "网关档");
+    }
+
+    /// 跨模块档位下限不变量（v1.44 多标签 E2E 模型，编译期 const 断言的测试
+    /// 侧镜像）：网关档须容纳「E2E 密钥全表 × 单流式帧率 × 双并发流式」的
+    /// 最坏聚合。relay 不依赖 web crate 且其常量 `pub(crate)` 不导出，三个
+    /// 因子数值在此钉死并与 web e2e.rs `MAX_KEYS_TOTAL` / core
+    /// card_session.rs `CARD_THROTTLE` 的注释互链——任一因子上调或本档位
+    /// 下调破坏不等式，此测试红；改档位须同步常量推导注释、const 断言与本
+    /// 测试三处 + docs/WEB_DESIGN.md §3.1 + 集成测试
+    /// `e2e_rate_limit_gateway_over_tier_frame` 的镜像常量。
+    #[test]
+    // 断言条件全部是 const（常量折叠后恒真/恒假是本测试的设计意图——数值
+    // 钉死的哨兵，任一因子漂移即红），非失控的恒真断言，故豁免该 lint。
+    #[allow(clippy::assertions_on_constants)]
+    fn gateway_tier_covers_e2e_key_fanout() {
+        // E2E 密钥全表上限 = web e2e.rs MAX_KEYS_TOTAL（16 = 两台设备各开满
+        // 8 个标签页）。
+        const MAX_KEYS_TOTAL: usize = 16;
+        // 单流式任务最坏帧率 = core card_session.rs CARD_THROTTLE 500ms 一帧
+        // → 20 帧 / RATE_WINDOW（同为 10s，分子分母口径一致）。
+        const STREAM_FRAMES_PER_WINDOW: usize = 20;
+        // 并发流式任务数：多会话流式线性叠加，取双并发 2。
+        const CONCURRENT_STREAMS: usize = 2;
+        assert!(
+            GATEWAY_RATE_MAX_FRAMES
+                >= MAX_KEYS_TOTAL * STREAM_FRAMES_PER_WINDOW * CONCURRENT_STREAMS,
+            "网关档 {} < E2E 全表密钥 {} × 流式帧率 {} × 双并发 {} = {}：多标签模型下双并发流式必被掐断（连锁：网关重连 → 全端 E2E 作废）",
+            GATEWAY_RATE_MAX_FRAMES,
+            MAX_KEYS_TOTAL,
+            STREAM_FRAMES_PER_WINDOW,
+            CONCURRENT_STREAMS,
+            MAX_KEYS_TOTAL * STREAM_FRAMES_PER_WINDOW * CONCURRENT_STREAMS
+        );
     }
 
     /// 滑动窗口限流语义在两个档位下一致（v1.42 分档）：窗口内前 N 帧放行、
