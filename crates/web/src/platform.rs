@@ -420,6 +420,17 @@ pub(crate) fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// unix 毫秒（合成卡片 id 时间锚的取值源；outbound_log.ts 契约粒度，语义
+/// 对齐 store 侧 `now_millis`）。时钟异常（早于纪元）时退 0——仅退化为
+/// 修复前的进程内自增语义（跨代唯一性失去保证，与 store 落盘取时的兜底
+/// 同款取舍），不 panic 不阻塞热路径。
+fn unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// sync responder：消费 client 转来的 sync 通道请求——`sync` 重发卡片缓存
 /// （card 帧，state 依 terminal，v1.1 起带本机 machine 字段——与首发帧同
 /// 形）；v1.42 `approvals_query` 回待审批快照（approvals 帧）；v1.43
@@ -1699,8 +1710,16 @@ pub struct WebPlatform {
     store: Store,
     /// v1.8 已落盘终态卡片 messageId 查重集（同 messageId 终态只落一次）。
     logged_cards: Arc<Mutex<LoggedCardIds>>,
-    /// 合成卡片 id 计数器：`web-card-<n>` 单调递增（§4.2）。
+    /// 合成卡片 id 进程序号段：`web-card-<boot_ms>-<n>` 的 `<n>`，进程内
+    /// 单调递增（§4.2 顺序可读性）；时间锚段见 [`Self::card_epoch_ms`]。
     card_seq: Arc<AtomicU64>,
+    /// 合成卡片 id 时间锚（构造期取一次的 unix 毫秒，[`unix_millis`]）：
+    /// 跨重启（重新构造平台实例）必不同。messageId 是 SPA 同 conv 卡片的
+    /// 幂等 key（`web-ui/src/lib/protocol.ts` 按它整卡替换 / 重放去重），
+    /// 纯进程自增 `web-card-<n>` 重启归零必与 outbound_log 存量行撞号，
+    /// 顶掉/吞掉老卡片——时间锚保证跨代不重号，同代顺序可读性由 `<n>` 段
+    /// 维持，热路径零 store IO（锚构造期一次取定）。
+    card_epoch_ms: u64,
     /// pending 审批记录（cancel_all 收敛用；v1.42 起同时是 approvals 快照的
     /// 数据源，与 sync responder 共享同一 Arc）。
     pending_asks: Arc<Mutex<PendingAsks>>,
@@ -1948,6 +1967,7 @@ impl WebPlatform {
             store,
             logged_cards: Arc::new(Mutex::new(LoggedCardIds::default())),
             card_seq: Arc::new(AtomicU64::new(0)),
+            card_epoch_ms: unix_millis(),
             pending_asks,
             approval_timeout_secs,
             round_probe,
@@ -2306,8 +2326,12 @@ impl Platform for WebPlatform {
         card: &OutboundCard,
         _hint: &ReplyHint,
     ) -> Result<Option<String>> {
+        // 时间锚 + 进程序号（见 card_epoch_ms 字段注）：跨重启必不同、
+        // 同代内 `<n>` 单调递增；SPA/relay 均视 messageId 为不透明串，无
+        // 协议变更。update_card / 缓存 / 落盘沿用本 ID，无需感知格式。
         let message_id = format!(
-            "web-card-{}",
+            "web-card-{}-{}",
+            self.card_epoch_ms,
             self.card_seq.fetch_add(1, Ordering::Relaxed) + 1
         );
         let payload = CardPayload::from_card(card);
@@ -4488,6 +4512,62 @@ mod tests {
             2,
             "同 messageId 终态只落一次"
         );
+        drop(p);
+    }
+
+    /// P0 修复回归：合成卡片 id 含构造期时间锚（`web-card-<boot_ms>-<n>`），
+    /// 同代内时间锚段恒定、`<n>` 段单调递增——同代顺序可读性由 `<n>` 维持，
+    /// 跨代唯一性由时间锚保证（跨代 / 同 store 重启形态用例见
+    /// web_loopback `loopback_card_message_id_distinct_across_platform_restarts`）。
+    #[tokio::test]
+    async fn card_message_id_time_anchored_and_monotonic_within_generation() {
+        let p = offline_platform().await;
+        let conv = ConvId("web:id".into());
+
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(
+                p.send_card(
+                    &conv,
+                    &v18_card("流式中", CardTerminal::Running),
+                    &ReplyHint::None,
+                )
+                .await
+                .unwrap()
+                .unwrap(),
+            );
+        }
+
+        // 格式：web-card-<unix_ms>-<n>，两段均为纯数字。
+        let parsed: Vec<(u64, u64)> = ids
+            .iter()
+            .map(|id| {
+                let rest = id
+                    .strip_prefix("web-card-")
+                    .unwrap_or_else(|| panic!("前缀 web-card-：{id}"));
+                let (ms, n) = rest
+                    .split_once('-')
+                    .unwrap_or_else(|| panic!("时间锚-序号两段：{id}"));
+                (
+                    ms.parse().unwrap_or_else(|_| panic!("时间锚为数字：{id}")),
+                    n.parse().unwrap_or_else(|_| panic!("序号为数字：{id}")),
+                )
+            })
+            .collect();
+
+        // 时间锚：构造期一次取定 → 同代恒定，且为近期 unix 毫秒。
+        let now = unix_millis();
+        for (ms, _) in &parsed {
+            assert_eq!(*ms, parsed[0].0, "同代时间锚恒定：{ids:?}");
+            assert!(
+                now >= *ms && now - *ms < 60_000,
+                "时间锚应为近期 unix 毫秒：{ms} vs now {now}"
+            );
+        }
+        // 序号段：同代内单调递增。
+        for w in parsed.windows(2) {
+            assert!(w[0].1 < w[1].1, "同代序号单调递增：{ids:?}");
+        }
         drop(p);
     }
 

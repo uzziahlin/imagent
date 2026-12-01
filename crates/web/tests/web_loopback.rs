@@ -3225,3 +3225,92 @@ async fn loopback_question_card_e2e_encrypted() {
     handle.wait().await;
     drop(p);
 }
+
+/// P0 回归（驾驶舱卡片 ID 重启重置）：messageId 是 SPA 同 conv 卡片的幂等
+/// key（按它整卡替换 / 重放去重），修复前 `web-card-<n>` 纯进程内自增——
+/// 网关重启计数器归零，同 conv 新卡与 outbound_log 存量行撞号（真实库
+/// `web:default` 曾三行同 `web-card-1`，内容互异）。修复后 ID =
+/// `web-card-<boot_ms>-<n>`（时间锚构造期取定）：同一 store 上先后构造两代
+/// 平台（重启形态——落盘保留、进程内计数器归零），两代各自产出的卡片
+/// messageId 必须互不相同，终态落盘行亦然（重放去重不再吞行）。
+#[tokio::test]
+async fn loopback_card_message_id_distinct_across_platform_restarts() {
+    // 第一代：常规 setup（真 relay + 平台 + 浏览器 + store）。
+    let (handle1, p1, br, store) = setup_with_store().await;
+    let mid1 = p1
+        .send_card(
+            &conv(),
+            &sample_card("第一代终态", CardTerminal::Done),
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap()
+        .expect("send_card 返回合成 messageId");
+    assert!(mid1.starts_with("web-card-"), "{mid1}");
+    // 第一代终态卡先确认落盘（spawn 异步写库，库侧轮询观测）。
+    wait_outbound_rows(&store, CONV, 1).await;
+
+    // 重启形态：一代整体退场（平台 Drop 连动停后台任务；relay 一并弃用），
+    // store（同一库）保留。
+    drop(p1);
+    drop(br);
+    drop(handle1);
+
+    // 第二代：新 relay + 新平台，store 指向同一库（进程内计数器归零起算）。
+    let (handle2, sk2) = spawn_test_relay().await;
+    let addr2 = handle2.addr;
+    let platform = WebPlatform::new_with_e2e(
+        format!("ws://{addr2}/gateway"),
+        GatewayCredential::Key(sk2),
+        "default".to_string(),
+        MACHINE.to_string(),
+        &e2e_test_key_path("platform-restart"),
+        store.clone(),
+        valid_ws_dir(),
+        nop_models(),
+        Vec::new(), // 回环测试不驱动引擎选择，空名单整段缺席
+        imagent_web::AsrContext::default(),
+        300,
+    );
+    eventually(Duration::from_secs(10), || platform.is_online()).await;
+    let mid2 = platform
+        .send_card(
+            &conv(),
+            &sample_card("第二代终态", CardTerminal::Done),
+            &ReplyHint::None,
+        )
+        .await
+        .unwrap()
+        .expect("send_card 返回合成 messageId");
+
+    // 核心断言：跨代不重号（修复前两代都从 web-card-1 起算必撞）。
+    assert_ne!(
+        mid1, mid2,
+        "重启前后卡片 messageId 不得重号：{mid1} vs {mid2}"
+    );
+
+    // 落盘侧同断言：同 conv 恰两行 kind=card，messageId 与实时 ID 一致且
+    // 互异（SPA 冷缓存重放按 messageId 首行胜出，重号会吞掉较新结果卡）。
+    let rows = wait_outbound_rows(&store, CONV, 2).await;
+    let ids: Vec<String> = rows
+        .iter()
+        .filter(|r| r.kind == "card")
+        .map(|r| {
+            let payload: serde_json::Value = serde_json::from_str(&r.payload).unwrap();
+            payload["messageId"]
+                .as_str()
+                .expect("card 行带 messageId")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(ids.len(), 2, "恰两行终态卡，实际 {ids:?}");
+    assert!(
+        ids.contains(&mid1) && ids.contains(&mid2),
+        "落盘行 messageId 应与实时 ID 一致：{ids:?} vs {mid1}/{mid2}"
+    );
+    assert_ne!(ids[0], ids[1], "落盘行 messageId 互异：{ids:?}");
+
+    handle2.shutdown();
+    handle2.wait().await;
+    drop(platform);
+}
