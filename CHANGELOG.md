@@ -2,6 +2,19 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.45.3] — 2026-12-02
+
+> 防漂移批：卡片 ID 撞号修复（闲时任务池 P0）上车 + 档位不变量升格为机读强制。
+
+### Fixed
+- **驾驶舱卡片 messageId 加时间锚，防网关重启后重号覆盖老卡片**：生成点改为 `web-card-{boot_ms}-{n}`（构造期取一次 unix 毫秒时间锚 + 既有进程内序号）。messageId 是 SPA 同 conv 卡片的幂等键（整卡替换 / 重放去重），纯进程自增 `web-card-N` 重启归零必与 outbound_log 存量行撞号——热缓存顶掉老卡、冷缓存重放吞掉新结果卡（真实库 `web:default` 曾三行同 `web-card-1`）。前缀保留，SPA/relay 视其为不透明串，零协议变更。含跨代回环回归用例（变异验证：还原旧格式后用例精确复现报障形态）与同代格式/单调单测
+  - **存量脏数据注记**：修复不追溯已损坏的历史行——库里已有的同 ID 多行无法区分归属，冷缓存重放仍会展示 seq 最小的旧行，不可恢复
+
+### Changed
+- **网关档位不变量升格为机读强制**：check_docs.sh 新增规则 4——relay `GATEWAY_RATE_MAX_FRAMES` 及其 const 断言乘数与 web `MAX_KEYS_TOTAL`、core `CARD_THROTTLE` 三处数值联动断言，漂移即红（v1.42 掐断网关 / v1.44 漏重估同型两犯的根因防护，从「字面量巧合一致」升为「机读强制一致」）
+- relay `rate_limit_for_role` / `Role` pub 化：限流集成测试直连真实档位，消灭 `GATEWAY_TIER=800` / 浏览器 60 两处测试镜像，调档时集成测试零改动
+- WEB_DESIGN.md 新增「会话组密钥（方案B）排期评估」草稿节：三批拆解与核心安全权衡显式化——**排期编码前需显式拍板**（组密钥共享扩大单标签泄漏爆炸半径 vs 收紧同 sid 密钥上限的缓解路线）
+
 ## [1.45.2] — 2026-12-02
 
 > 网关限流档重估（v1.44 多标签 E2E 模型补漏）——修复双并发流式必掐网关的回归隐患。
