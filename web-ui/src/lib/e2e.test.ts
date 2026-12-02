@@ -15,6 +15,7 @@ import {
   E2eCoordinator,
   deriveSessionKey,
   fingerprint,
+  keyFingerprint,
   loadPins,
   openBox,
   pinMachine,
@@ -846,5 +847,164 @@ describe("E2eCoordinator sid（定向加密形态）", () => {
     expect(events.filter((e) => e.kind === "downgrade")).toEqual([
       { kind: "downgrade", machine: "home-mac" },
     ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 方案C 密钥指纹定向路由：keyFingerprint + 握手完成即登记（sendFingerprint hook）
+// ---------------------------------------------------------------------------
+
+describe("E2eCoordinator 指纹登记（方案C）", () => {
+  /** 固定向量：SHA-256(密钥字节) 前 8 字节的 hex（独立脚本按 node crypto
+   *  计算，与本实现无共享代码——哈希算法 / 截短位漂移即刻红灯）。 */
+  const V_KEY_FP = "93ce84e1708d41ec";
+  /** 第二锚点：全零 32B 密钥的指纹（防截短错位）。 */
+  const V_ZERO32_FP = "66687aadf862bd77";
+
+  function makeCoord() {
+    const events: E2eEvent[] = [];
+    const hellos: string[] = [];
+    const fingerprints: string[] = [];
+    const coord = new E2eCoordinator({
+      sendHello: (h) => hellos.push(JSON.stringify(h)),
+      sendFingerprint: (f) => fingerprints.push(JSON.stringify(f)),
+      emit: (e) => events.push(e),
+    });
+    return { coord, events, hellos, fingerprints };
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  it("keyFingerprint：固定向量（SHA-256 前 8 字节 → 16 hex 小写，与 Rust 侧同约定）", () => {
+    expect(keyFingerprint(hexToBytes(V_KEY))).toBe(V_KEY_FP);
+    expect(keyFingerprint(new Uint8Array(32))).toBe(V_ZERO32_FP);
+  });
+
+  it("keyFingerprint：线上形态小写 16 hex 不分组；空输入 → 空串；不同密钥 → 不同指纹", () => {
+    const fp = keyFingerprint(randomBytes(32));
+    expect(fp).toMatch(/^[0-9a-f]{16}$/);
+    expect(fp).not.toContain(" ");
+    expect(keyFingerprint(new Uint8Array(0))).toBe("");
+    expect(keyFingerprint(randomBytes(32))).not.toBe(fp);
+  });
+
+  it("onAck active（已 pin）→ sendFingerprint 被调：帧形状 {v:1,type,machine,fp}，fp 与网关侧密钥的指纹一致", () => {
+    const gw = makeGateway();
+    pinMachine("home-mac", gw.ik, gw.gk);
+    const { coord, hellos, fingerprints } = makeCoord();
+    coord.onMachines(["home-mac"]);
+    const hello = JSON.parse(hellos[0]) as { ek: string; n1: string };
+    const ack = gw.ackFor(hello, "home-mac");
+    coord.onAck(ack);
+    expect(coord.statusOf("home-mac")).toBe("active");
+    expect(fingerprints).toEqual([
+      JSON.stringify({
+        v: 1,
+        type: "e2e_fingerprint",
+        machine: "home-mac",
+        fp: keyFingerprint(gw.gatewayKey(hello, ack.n2)),
+      }),
+    ]);
+  });
+
+  it("onAck tofu（未 pin → confirming 持钥）→ 同样登记指纹", () => {
+    const gw = makeGateway();
+    const { coord, hellos, fingerprints } = makeCoord();
+    coord.onMachines(["home-mac"]);
+    const hello = JSON.parse(hellos[0]) as { ek: string; n1: string };
+    const ack = gw.ackFor(hello, "home-mac");
+    coord.onAck(ack);
+    expect(coord.statusOf("home-mac")).toBe("confirming");
+    expect(fingerprints).toHaveLength(1);
+    expect(JSON.parse(fingerprints[0])).toMatchObject({
+      v: 1,
+      type: "e2e_fingerprint",
+      machine: "home-mac",
+      fp: keyFingerprint(gw.gatewayKey(hello, ack.n2)),
+    });
+  });
+
+  it("alert / invalid / ack 超时不登记；decline 不追加（confirming 期那帧已在）", () => {
+    const gw = makeGateway();
+    const mitm = makeGateway();
+    // alert：pin 了 gw 的身份，mitm 换钥应答 → identity_changed（无密钥可登记）
+    // （各子场景用不同机器名——pin 落 localStorage，同测试内互不污染）
+    pinMachine("alert-mac", gw.ik, gw.gk);
+    const a = makeCoord();
+    a.coord.onMachines(["alert-mac"]);
+    a.coord.onAck(mitm.ackFor(JSON.parse(a.hellos[0]), "alert-mac", { ik: gw.ik }));
+    expect(a.coord.statusOf("alert-mac")).toBe("alert");
+    expect(a.fingerprints).toHaveLength(0);
+
+    // invalid：未 pin + 签名自洽性破坏 → 丢弃等超时
+    const b = makeCoord();
+    b.coord.onMachines(["invalid-mac"]);
+    const ack = gw.ackFor(JSON.parse(b.hellos[0]), "invalid-mac");
+    b.coord.onAck({ ...ack, sig: bytesToHex(randomBytes(64)) });
+    expect(b.coord.statusOf("invalid-mac")).toBe("pending");
+    expect(b.fingerprints).toHaveLength(0);
+
+    // ack 超时：10s 无 ack → unsupported
+    const c = makeCoord();
+    c.coord.onMachines(["timeout-mac"]);
+    vi.advanceTimersByTime(ACK_TIMEOUT_MS);
+    expect(c.coord.statusOf("timeout-mac")).toBe("unsupported");
+    expect(c.fingerprints).toHaveLength(0);
+
+    // decline：tofu ack 已登记 1 帧（confirming 持钥，信令纯增量——此后死绑定
+    // 由网关半开清理兜底）→ 拒绝不再追加
+    const d = makeCoord();
+    d.coord.onMachines(["declined-mac"]);
+    d.coord.onAck(gw.ackFor(JSON.parse(d.hellos[0]), "declined-mac"));
+    expect(d.fingerprints).toHaveLength(1);
+    d.coord.resolveTofu("declined-mac", false);
+    expect(d.fingerprints).toHaveLength(1);
+  });
+
+  it("resolveTofu 重握手：第二帧 ack → 第二次登记（新 F 覆盖，与网关侧新密钥一致）", () => {
+    const gw = makeGateway();
+    const { coord, hellos, fingerprints } = makeCoord();
+    coord.onMachines(["home-mac"]);
+    coord.onAck(gw.ackFor(JSON.parse(hellos[0]), "home-mac"));
+    expect(fingerprints).toHaveLength(1);
+    const fp1 = (JSON.parse(fingerprints[0]) as { fp: string }).fp;
+    coord.resolveTofu("home-mac", true);
+    const hello2 = JSON.parse(hellos[1]) as { ek: string; n1: string };
+    const ack2 = gw.ackFor(hello2, "home-mac");
+    coord.onAck(ack2);
+    expect(coord.statusOf("home-mac")).toBe("active");
+    expect(fingerprints).toHaveLength(2);
+    const second = JSON.parse(fingerprints[1]) as { fp: string; type: string; machine: string };
+    expect(second).toMatchObject({ v: 1, type: "e2e_fingerprint", machine: "home-mac" });
+    expect(second.fp).not.toBe(fp1); // 新握手新密钥 → 新 F（relay replace 覆盖）
+    expect(second.fp).toBe(keyFingerprint(gw.gatewayKey(hello2, ack2.n2)));
+  });
+
+  it("hook 未注入（旧接线）→ 握手完成不抛、会话行为不变", () => {
+    const gw = makeGateway();
+    pinMachine("home-mac", gw.ik, gw.gk);
+    const hellos: string[] = [];
+    const coord = new E2eCoordinator({
+      sendHello: (h) => hellos.push(JSON.stringify(h)),
+      emit: () => {},
+    });
+    coord.onMachines(["home-mac"]);
+    coord.onAck(gw.ackFor(JSON.parse(hellos[0]), "home-mac"));
+    expect(coord.statusOf("home-mac")).toBe("active");
+    const frame = { v: 1 as const, type: "message" as const, convId: "web:default", text: "x", machine: "home-mac" };
+    expect(JSON.parse(coord.outbound("home-mac", frame)!).type).toBe("enc");
+  });
+
+  it("回归钉：e2e_fingerprint 不在 BUSINESS_TYPES——active 机器误经 outbound() 仍恒明文（双保险）", () => {
+    const gw = makeGateway();
+    pinMachine("home-mac", gw.ik, gw.gk);
+    const { coord, hellos } = makeCoord();
+    coord.onMachines(["home-mac"]);
+    coord.onAck(gw.ackFor(JSON.parse(hellos[0]), "home-mac"));
+    const fpFrame = { v: 1 as const, type: "e2e_fingerprint" as const, machine: "home-mac", fp: "0123456789abcdef" };
+    // 若误入白名单，此处会被 enc 信封包住 → relay 无法解析
+    expect(coord.outbound("home-mac", fpFrame)).toBe(JSON.stringify(fpFrame));
   });
 });

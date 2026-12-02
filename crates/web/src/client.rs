@@ -510,6 +510,10 @@ impl WebClient {
     /// approvals_query + v1.43 windows_query/window_watch + v1.44
     /// gateway_info_query，均可带 relay 路由用的
     /// machine 字段——网关侧无需消费）经 [`map_inbound_frame`] 映射。
+    /// `e2e_fingerprint`（方案C 指纹登记，relay 自产自消）正常永不到达网关；
+    /// 仅「新 SPA + 旧 relay」混布窗口被当业务帧透传进来，落 `_` 分支经
+    /// [`map_inbound_frame`] default 臂 `InboundAction::Ignore` 静默忽略——
+    /// 无副作用、无错误回帧（信令帧的网关侧兜底形态）。
     /// 畸形 JSON warn 丢弃（不断连——浏览器/中继偶发杂帧不致网关重连）。
     async fn handle_text(
         &self,

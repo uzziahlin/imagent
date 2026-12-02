@@ -14,7 +14,7 @@ import {
   type WsEvent,
   type WebSocketLike,
 } from "./ws";
-import { openBox, sealFrame, signatureMessage, type E2eEvent } from "./e2e";
+import { keyFingerprint, openBox, sealFrame, signatureMessage, type E2eEvent } from "./e2e";
 import type { AnswerEntry, InboundFrame, SessionInfo, WindowInfo } from "./protocol";
 
 /** 可控 fake WebSocket：手动 emit 事件、记录出站帧。 */
@@ -2014,6 +2014,72 @@ describe("WsManager E2E（v1.4）", () => {
       vi.advanceTimersByTime(25_000);
       expect(sock.sentOfType("enc")).toHaveLength(1);
       expect(openEncByMachine(sock, keys)).toEqual({ "home-mac": PING("home-mac") });
+    });
+  });
+
+  // ---- 方案C 密钥指纹定向路由：握手完成即经 sendFingerprint hook 直发一帧
+  //      明文 e2e_fingerprint（relay 本地消费、fire-and-forget 不回执）----
+
+  it("方案C 握手完成：wire 上出现明文 e2e_fingerprint（TOFU 全流程 confirming + active 各一帧，形状 {v:1,type,machine,fp}）；指纹帧不进 onFrame 消息流", () => {
+    const gw = makeGateway();
+    const h = makeE2eManager("home-mac");
+    h.mgr.connect();
+    const sock = readyFlow(h);
+    pushMachines(sock, ["home-mac"]);
+    const { key: key1 } = ackLatest(sock, gw, "home-mac");
+    // confirming 持钥：第一帧指纹已上线（明文直发，非 enc 信封）
+    const fps1 = sock.sentOfType("e2e_fingerprint");
+    expect(fps1).toHaveLength(1);
+    expect(JSON.parse(fps1[0])).toEqual({
+      v: 1,
+      type: "e2e_fingerprint",
+      machine: "home-mac",
+      fp: keyFingerprint(key1),
+    });
+
+    // 确认 → 重新握手 → active：新 F 覆盖登记（relay 侧 replace 语义）
+    const { key: key2 } = acceptTofu(sock, gw, h, "home-mac");
+    const fps2 = sock.sentOfType("e2e_fingerprint");
+    expect(fps2).toHaveLength(2);
+    expect(JSON.parse(fps2[1])).toEqual({
+      v: 1,
+      type: "e2e_fingerprint",
+      machine: "home-mac",
+      fp: keyFingerprint(key2),
+    });
+    expect(JSON.parse(fps2[1]).fp).not.toBe(JSON.parse(fps2[0]).fp); // 新握手新 F
+
+    // 指纹帧是出站信令，从不进 onFrame；对端误发同型帧 → parseFrame 不识别，
+    // 连接层静默忽略（消息流零扰动）
+    const before = h.frames.length;
+    sock.serverSend('{"v":1,"type":"e2e_fingerprint","machine":"home-mac","fp":"0123456789abcdef"}');
+    expect(h.frames).toHaveLength(before);
+  });
+
+  it("方案C 断线重连：新连接重新握手重新登记（pin 已立 → ack 直接 active，新连接恰一帧新 F）", () => {
+    const gw = makeGateway();
+    const h = makeE2eManager("home-mac");
+    h.mgr.connect();
+    const s1 = readyFlow(h);
+    pushMachines(s1, ["home-mac"]);
+    ackLatest(s1, gw, "home-mac");
+    acceptTofu(s1, gw, h, "home-mac"); // TOFU 全流程：confirming + active 各一帧
+    expect(s1.sentOfType("e2e_fingerprint")).toHaveLength(2);
+
+    s1.emit("close", { code: 1006 });
+    vi.advanceTimersByTime(1_000); // 退避重连
+    const s2 = lastSock();
+    s2.emit("open");
+    s2.serverSend(HELLO_ACK);
+    pushMachines(s2, ["home-mac"]);
+    const { key } = ackLatest(s2, gw, "home-mac"); // pin 已落库 → ack 直接 active
+    const fps2 = s2.sentOfType("e2e_fingerprint");
+    expect(fps2).toHaveLength(1); // 新连接重新登记（旧绑定随旧连接清槽，新 F 覆盖）
+    expect(JSON.parse(fps2[0])).toEqual({
+      v: 1,
+      type: "e2e_fingerprint",
+      machine: "home-mac",
+      fp: keyFingerprint(key),
     });
   });
 });

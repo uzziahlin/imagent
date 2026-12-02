@@ -401,6 +401,9 @@ export class WsManager {
     this.e2e = new E2eCoordinator(
       {
         sendHello: (hello) => this.rawSend(encodeFrame(hello)),
+        // 方案C：握手完成后直发密钥指纹登记帧（明文控制帧，relay 本地消费、
+        // 不进业务路由；fire-and-forget——帧丢失仅回退广播，零正确性依赖）
+        sendFingerprint: (f) => this.rawSend(encodeFrame(f)),
         emit: (ev) => this.onE2e?.(ev),
       },
       { getSid: () => this.sessionId },

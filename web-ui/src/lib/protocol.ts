@@ -836,12 +836,31 @@ export type E2eHelloFrame = {
 };
 
 /** 加密业务帧（双向）：box = base64(nonce24 || XChaCha20-Poly1305(原帧 JSON))，
- *  machine = 会话所属机器（解密方据此选会话密钥；无需 sid——浏览器单会话）。 */
+ *  machine = 会话所属机器（解密方据此选会话密钥；无需 sid——浏览器单会话）。
+ *  方案C：fp 可选（新网关信封级新增，与 machine 同层的明文元数据）= 会话密钥
+ *  指纹 16 hex——relay 据此把 enc 帧定向投给登记了该指纹的连接（旧网关缺席，
+ *  缺席即旧格式）；box 内容零改动，SPA 不读该字段（逐把试解不变）。 */
 export type EncFrame = {
   v: typeof PROTOCOL_VERSION;
   type: "enc";
   machine: string;
+  fp?: string;
   box: string;
+};
+
+/** 方案C 会话密钥指纹登记（浏览器 → relay，明文控制帧）：握手完成（active /
+ *  confirming 皆持钥）后由 E2eCoordinator 经 sendFingerprint hook 直发（不经
+ *  outbound() 的 enc 包装路径）。relay 解析后写**本连接**的绑定表并 `continue`
+ *  ——不进业务路由、不回执（fire-and-forget：帧丢失只是回退广播，即现状行
+ *  为）。fp = SHA-256(会话密钥) 前 8 字节的 16 位小写 hex（lib/e2e.ts
+ *  keyFingerprint，与网关 enc 信封 fp 字段同一约定）。不带 sid：relay 从连接
+ *  认证产物取会话（帧内 sid 可伪造），有意设计。**不得加入 BUSINESS_TYPES**
+ *  （e2e.ts）——误入白名单会被 enc 信封包住，relay 无法解析。 */
+export type E2eFingerprintFrame = {
+  v: typeof PROTOCOL_VERSION;
+  type: "e2e_fingerprint";
+  machine: string;
+  fp: string;
 };
 
 export type OutboundFrame =
@@ -857,6 +876,7 @@ export type OutboundFrame =
   | CredRevokeFrame
   | E2eHelloFrame
   | EncFrame
+  | E2eFingerprintFrame
   | MachineListFrame
   | MachineAddFrame
   | MachineRemoveFrame

@@ -977,20 +977,32 @@ fn devices_frame(devices: &[DeviceView]) -> Message {
 }
 
 /// 浏览器侧 transport 管理帧（协议 v1.2 §4 + passkey 扩展 + 管理批管理帧
-/// 族）：设备列表 / 吊销 + 通行钥匙列表 / 删除 + 机器表增删查 / USER_TOKEN
-/// 轮换 / 配对批准拒绝——浏览器与 relay 自产自消，**不进业务路由**（与
-/// sync/ping 的歧义豁免同级，在 machine 路由之前分拣）。`device_revoke`
-/// 缺 deviceId / `cred_revoke` 缺 credId / 非字符串 → 按 no-op 处理（回当前
-/// 列表帧），不让畸形管理帧漏进业务路由。管理帧族（machine_* /
-/// user_token_rotate / pairing_*）**全部须 `adminToken` 且有效**（缺失/
-/// 无效 → `admin_auth_required`，见 [`admin_frame_reply`]）；载荷字段缺失
-/// 按空串进入各自校验路径。
+/// 族 + 方案C 指纹登记）：设备列表 / 吊销 + 通行钥匙列表 / 删除 + 机器表
+/// 增删查 / USER_TOKEN 轮换 / 配对批准拒绝 + E2E 密钥指纹登记——浏览器与
+/// relay 自产自消，**不进业务路由**（与 sync/ping 的歧义豁免同级，在
+/// machine 路由之前分拣）。`device_revoke` 缺 deviceId / `cred_revoke` 缺
+/// credId / 非字符串 → 按 no-op 处理（回当前列表帧），不让畸形管理帧漏进
+/// 业务路由。管理帧族（machine_* / user_token_rotate / pairing_*）**全部须
+/// `adminToken` 且有效**（缺失/无效 → `admin_auth_required`，见
+/// [`admin_frame_reply`]）；载荷字段缺失按空串进入各自校验路径。
+/// 无 adminToken 组（device_list/device_revoke/cred_list/cred_revoke/
+/// `e2e_fingerprint`）：帧只读或只写**本连接自己**的状态，无管理语义；
+/// `e2e_fingerprint` 畸形按静默 no-op（不回帧——投递正确性由路由回退兜底）。
 #[derive(Debug)]
 enum ManageFrame {
     DeviceList,
     DeviceRevoke(String),
     CredList,
     CredRevoke(String),
+    /// `e2e_fingerprint`（方案C）：`{v,type,machine,fp}`——浏览器向 relay
+    /// 登记本连接持有的 E2E 会话密钥指纹（machine → fp，写入**本连接**的
+    /// [`BrowserSlot`]）。relay 消费后不回执、不转发（网关收不到——网关
+    /// 侧对未知 type 本就 Ignore，旧 relay 混布窗口透传亦无副作用）。
+    /// 不带 sid 是有意设计：sid 取认证产物（连接注册时绑定），不取自帧。
+    E2eFingerprint {
+        machine: String,
+        fp: String,
+    },
     /// `machine_list`：`{v,type,adminToken}` → machines_cfg。
     MachineList {
         admin_token: Option<String>,
@@ -1040,6 +1052,12 @@ fn parse_manage_frame(text: &str) -> Option<ManageFrame> {
     match v.get("type")?.as_str()? {
         "device_list" => Some(ManageFrame::DeviceList),
         "device_revoke" => Some(ManageFrame::DeviceRevoke(field("deviceId"))),
+        // 方案C：指纹登记（machine/fp 的值域校验在消费分支统一做——解析层
+        // 只做形状提取，与 device 族同款纪律）。
+        "e2e_fingerprint" => Some(ManageFrame::E2eFingerprint {
+            machine: field("machine"),
+            fp: field("fp"),
+        }),
         "cred_list" => Some(ManageFrame::CredList),
         "cred_revoke" => Some(ManageFrame::CredRevoke(field("credId"))),
         "machine_list" => Some(ManageFrame::MachineList {
@@ -1160,11 +1178,20 @@ struct Endpoint {
 
 /// browser 槽位（v1.4 enc 帧定向路由）：Endpoint + 该连接绑定的**浏览器
 /// 会话 id**（认证产物，每条浏览器连接必有一个）。sid 是 transport 路由键
-/// （与 machine 同级——见 [`frame_sid`]）：网关出站 `enc{sid}` 帧据此只
+///（与 machine 同级——见 [`frame_sid`]）：网关出站 `enc{sid}` 帧据此只
 /// 投给该会话的连接（逐浏览器独立 E2E 密钥的前提），其余帧广播不受影响。
 struct BrowserSlot {
     session_id: String,
     ep: Endpoint,
+    /// 方案C（v1.46）：E2E 会话密钥指纹绑定（machine → fp 16 hex 小写）。
+    /// 本连接逐机器握手后经 `e2e_fingerprint` 管理帧登记
+    ///（[`Hub::bind_fingerprint`]），replace 语义：同 machine 重新握手覆盖
+    /// 旧值（TOFU 重握手 / 网关重启后续握手）。路由见
+    /// [`Hub::route_gateway_frame`] 的定向 F 分支。清理零新增路径：连接
+    /// 退出随整个槽位消亡（[`Hub::release_browser`] 按键移除）。容量上界
+    /// 天然有界：machine ≤ [`MAX_GATEWAYS`]（4）× 连接 ≤ [`MAX_BROWSERS`]
+    ///（8）= 32 条，无需淘汰逻辑。
+    fps: HashMap<String, String>,
 }
 
 struct HubState {
@@ -1252,11 +1279,12 @@ enum BrowserRoute {
 
 /// browser→gateway 业务帧的可选 `machine` 路由键提取（v1.1 §3）。
 ///
-/// relay 对业务帧保持「盲」（零解析零改写零记录），唯一例外是这一个
-/// 字段：`machine` 是 **transport 层路由键**（决定帧投给哪条网关连接），
-/// 不是业务语义——不读它就无法多机路由；除它之外的任何字段仍然不碰。
-/// JSON 畸形 / 字段缺失 / 非字符串 / trim 后为空 → None（按「未指定」
-/// 路由；畸形帧本身照原样透传或入缓冲，盲转语义不变）。
+/// relay 对业务帧保持「盲」（零解析零改写零记录），例外只有少数
+/// **transport 层路由键**字段（不是业务语义）：`machine`（决定帧投给哪条
+/// 网关连接）、网关出站方向的 `sid`（[`frame_sid`]）与 enc 信封的 `fp`
+///（[`frame_fp`]）——不读它们就无法多机 / 逐会话 / 逐密钥投递；除此之外
+/// 的任何字段仍然不碰。JSON 畸形 / 字段缺失 / 非字符串 / trim 后为空 →
+/// None（按「未指定」路由；畸形帧本身照原样透传或入缓冲，盲转语义不变）。
 fn frame_machine(text: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let m = v.get("machine")?.as_str()?.trim();
@@ -1281,6 +1309,32 @@ fn frame_sid(text: &str) -> Option<String> {
         return None;
     }
     Some(s.to_string())
+}
+
+/// E2E 会话密钥指纹的协议形态：恰 16 位**小写** hex（SHA-256(密钥) 前 8
+/// 字节，web e2e.rs `key_fingerprint` 同款截短约定）。`e2e_fingerprint`
+/// 帧登记与 enc 信封 `fp` 提取共用同一判定——两侧形态不一致时绑定永不
+/// 命中，路由回退兜底（fail-closed）。
+fn is_fingerprint(fp: &str) -> bool {
+    fp.len() == 16 && fp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// gateway→browser enc 帧的可选 `fp` 路由键提取（方案C，与 [`frame_sid`]
+/// 同级同纪律）：网关对每把密钥各密封一份 enc 帧，信封级可选字段 `fp`
+///（与 machine/sid 同层）= 那把密钥的指纹；浏览器握手后经
+/// `e2e_fingerprint` 帧把「本连接持有哪把密钥（按指纹）」登记进
+/// [`BrowserSlot::fps`]，relay 据此把 enc{sid,fp} 只投给登记了同一指纹的
+/// 连接。**box 内容 relay 不理解也不触碰**（盲转语义不变，只读信封元
+/// 数据）。JSON 畸形 / 字段缺失 / 非字符串 / 非 16 位小写 hex → None（按
+/// 旧格式处理——`fp` 缺席 = 旧格式，JSON 可选字段天然充当版本判别，无需
+/// magic/长度前缀/版本字节；帧格式改坏时最坏退化为广播）。
+fn frame_fp(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    let fp = v.get("fp")?.as_str()?;
+    if !is_fingerprint(fp) {
+        return None;
+    }
+    Some(fp.to_string())
 }
 
 /// 缺省路由歧义（未指定 machine 且多台网关在线）时**静默忽略**的帧类型：
@@ -1398,6 +1452,7 @@ impl Hub {
             BrowserSlot {
                 session_id: sid.to_string(),
                 ep: Endpoint { conn_id, tx },
+                fps: HashMap::new(),
             },
         );
         BrowserRegistered {
@@ -1405,6 +1460,23 @@ impl Hub {
             machine_online: st.gateways.contains_key(DEFAULT_MACHINE),
             machines: online_machines(&st),
             browsers: st.browsers.len(),
+        }
+    }
+
+    /// 方案C：登记**本连接**的 E2E 会话密钥指纹绑定（machine → fp，写入
+    /// [`BrowserSlot::fps`]）。conn_id 取自连接上下文（指纹帧内无法指认
+    /// 他人连接）；值域校验（machine 非空 ∧ fp 恰 16 位小写 hex）由调用方
+    /// 完成，本函数只管写入。replace 语义：同 machine 重新握手覆盖旧 fp。
+    /// 连接已不在表（注册/消费竞态）→ false（no-op，投递正确性由路由回退
+    /// 兜底）；成功 → true（覆盖旧值也算成功）。
+    fn bind_fingerprint(&self, conn_id: u64, machine: &str, fp: &str) -> bool {
+        let mut st = self.lock();
+        match st.browsers.get_mut(&conn_id) {
+            Some(b) => {
+                b.fps.insert(machine.to_string(), fp.to_string());
+                true
+            }
+            None => false,
         }
     }
 
@@ -1441,23 +1513,45 @@ impl Hub {
     }
 
     /// gateway→browser 帧路向（§4.3 行为 5，多 browser 广播版 + v1.4 sid
-    /// 定向）：帧带非空 `sid` 且匹配在线浏览器会话 → **只投该会话的连接**
-    ///（v1.44 多标签模型：同会话每连接（标签页）独立握手各持一把密钥，网关
-    /// 对全表每把密钥各密封一份 enc 帧（web client 的 `seal_each`），本函数
-    /// 把同 sid 的每份 enc 帧投给该会话**全部**连接——各连接只有密封自本
-    /// 连接密钥的那份能解开，其余 N-1 份试解失败由 SPA 自行丢弃；sid 定向
-    /// 避免把 enc 帧投给无匹配密钥的其它会话，广播给他人也只是打不开的
-    /// 随机字节 + 多余带宽）；sid 空 / 无匹配 → 广播全部在线 browser（现状
-    /// 语义——e2e_ack 等握手前帧、明文兼容期帧、SPA 未上线窗口的 enc 帧都
-    /// 靠广播兜底）。已知代价（v1.44 起量化）：同 sid N 份 enc × M 条连接
-    /// = N×M 条出口帧的平方扇出（8 标签 = 每业务帧 64 条出口），单用户
-    /// 带宽/CPU 放大但不触发限流（限流只计各连接入站），根治待会话组密钥
-    /// 方案（per-sid 单份密封）。返回空 = 无在线 browser，帧直接丢弃不缓存
-    /// ——会话恢复走网关侧重发机制，不归 relay 管（docs/WEB_DESIGN.md D6）。
-    /// 网关侧出站帧自带 machine 字段（v1.1），relay 透传不改。
+    /// 定向 + 方案C 指纹定向）：三级回退链，逐级退化到现状——
+    ///
+    /// ① **定向 F**（方案C）：帧带合法 `fp` 且 `machine` 在场 → 在同 sid 的
+    ///   连接里找「经 `e2e_fingerprint` 帧登记了同一 (machine, fp)」的连接
+    ///   （[`BrowserSlot::fps`]，replace 语义，连接退出随槽位清理），命中
+    ///   → **只投命中连接**。每份密文只有一个解密方：同 sid N 份 enc × M
+    ///   条连接的平方扇出（v1.44 起量化：8 标签 = 每业务帧 64 条出口）收敛
+    ///   到 N×1。绑定只由新 SPA 写、fp 只由新网关发，任何一端旧 → 命中集
+    ///   空 → 落入 ②（关键混布格的回退位：旧 SPA 收到自己密钥密封的全部
+    ///   帧并照常试解，现状语义保留）。
+    /// ② **定向 sid**（v1.4 现状逻辑，原样保留）：同会话**全部**连接全投
+    ///   ——① 跳过（无 fp / 无 machine）或 ① 命中集空时的回退位；各连接
+    ///   只有密封自本连接密钥的那份能解开，其余试解失败由 SPA 自行丢弃。
+    /// ③ **全广播**（现状兜底）：sid 空 / 无匹配 / 非定向帧（e2e_ack 等
+    ///   握手前帧、明文兼容期帧、SPA 未上线窗口的 enc 帧都靠广播兜底）。
+    ///
+    /// 返回空 = 无在线 browser，帧直接丢弃不缓存——会话恢复走网关侧重发
+    /// 机制，不归 relay 管（docs/WEB_DESIGN.md D6）。网关侧出站帧自带
+    /// machine 字段（v1.1），relay 透传不改。
     fn route_gateway_frame(&self, text: &str) -> Vec<mpsc::Sender<Outbound>> {
         let st = self.lock();
         if let Some(sid) = frame_sid(text) {
+            // ① 方案C 定向（fp 合法 ∧ machine 在场才试）：同 sid ∧ 绑定
+            //    命中 → 只投命中连接。命中集空 → 落入 ②（回退位）。
+            if let (Some(m), Some(fp)) = (frame_machine(text), frame_fp(text)) {
+                let targeted: Vec<mpsc::Sender<Outbound>> = st
+                    .browsers
+                    .values()
+                    .filter(|b| {
+                        b.session_id == sid
+                            && b.fps.get(&m).map(String::as_str) == Some(fp.as_str())
+                    })
+                    .map(|b| b.ep.tx.clone())
+                    .collect();
+                if !targeted.is_empty() {
+                    return targeted;
+                }
+            }
+            // ② 既有 sid 定向（现状逻辑，原样保留）。
             let targeted: Vec<mpsc::Sender<Outbound>> = st
                 .browsers
                 .values()
@@ -1468,6 +1562,7 @@ impl Hub {
                 return targeted;
             }
         }
+        // ③ 广播全部（现状兜底）。
         browser_senders(&st)
     }
 
@@ -2454,6 +2549,37 @@ async fn handle_connection(mut socket: WebSocket, st: RelayState, role: Role, he
                                                     )))
                                                     .await;
                                             }
+                                            // ---- 方案C：E2E 密钥指纹登记 ----
+                                            // 值域校验（machine 非空 ∧ fp 恰 16 位
+                                            // 小写 hex）通过 → 绑定写入**本连接自己
+                                            // 的槽位**（conn_id 取自连接上下文，
+                                            // 帧内无法指认他人连接；sid 用认证产物
+                                            // 不取自帧——指纹帧有意不带 sid）。
+                                            // 畸形 / 连接已不在表 → 静默 no-op（不
+                                            // 回 error 帧：投递正确性由路由回退兜底，
+                                            // 回执徒增帧型与测试面）；不回执、不转发
+                                            // （网关收不到——旧 relay 混布窗口透传给
+                                            // 网关亦被 Ignore，无副作用）。
+                                            ManageFrame::E2eFingerprint { machine, fp } => {
+                                                if !machine.is_empty()
+                                                    && is_fingerprint(&fp)
+                                                    && st.hub.bind_fingerprint(
+                                                        conn_id, &machine, &fp,
+                                                    )
+                                                {
+                                                    tracing::debug!(
+                                                        target: TARGET,
+                                                        conn_id,
+                                                        machine = %machine,
+                                                        "E2E 密钥指纹已绑定（replace 语义，定向投递信令）"
+                                                    );
+                                                } else {
+                                                    tracing::debug!(
+                                                        target: TARGET,
+                                                        "e2e_fingerprint 畸形或连接已不在表，忽略（fail-closed，回退广播兜底）"
+                                                    );
+                                                }
+                                            }
                                             // ---- 管理帧族（管理批）：全部须
                                             // adminToken 有效，缺失/无效统一回
                                             // admin_auth_required 并丢弃。----
@@ -3155,6 +3281,28 @@ mod tests {
             parse_manage_frame(r#"{"v":1,"type":"cred_revoke","credId":true}"#),
             Some(ManageFrame::CredRevoke(ref id)) if id.is_empty()
         ));
+        // 方案C：指纹登记（machine/fp 载荷提取；值域校验在消费分支统一做）。
+        match parse_manage_frame(
+            r#"{"v":1,"type":"e2e_fingerprint","machine":"home-mac","fp":"0123456789abcdef"}"#,
+        ) {
+            Some(ManageFrame::E2eFingerprint { machine, fp }) => {
+                assert_eq!(
+                    (machine.as_str(), fp.as_str()),
+                    ("home-mac", "0123456789abcdef")
+                );
+            }
+            other => panic!("e2e_fingerprint 应解析出 machine/fp：{other:?}"),
+        }
+        match parse_manage_frame(r#"{"v":1,"type":"e2e_fingerprint"}"#) {
+            Some(ManageFrame::E2eFingerprint { machine, fp }) => {
+                assert_eq!(
+                    (machine, fp),
+                    (String::new(), String::new()),
+                    "缺字段按空串进入消费侧校验（畸形 → 静默 no-op，不漏进业务路由）"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
         // 业务帧 / 畸形 JSON → None（走正常路由）。
         assert!(parse_manage_frame(r#"{"v":1,"type":"message","text":"hi"}"#).is_none());
         assert!(parse_manage_frame(r#"{"v":1,"type":"sync"}"#).is_none());
@@ -3538,6 +3686,237 @@ mod tests {
             Outbound::Msg(m) => m.clone().into_text().unwrap().as_str().to_string(),
             Outbound::Close(..) => panic!("期待 Msg"),
         }
+    }
+
+    /// enc 帧 fp 路由键提取（方案C）：合法 16 位小写 hex → Some；大写 /
+    /// 长度不符 / 缺失 / 非字符串 / 畸形 JSON → None（按旧格式处理——回退
+    /// 既有 sid 定向/广播）。
+    #[test]
+    fn frame_fp_extraction() {
+        assert_eq!(
+            frame_fp(
+                r#"{"v":1,"type":"enc","machine":"m","sid":"s","fp":"0123456789abcdef","box":"AAE"}"#
+            ),
+            Some("0123456789abcdef".to_string()),
+            "合法 16 位小写 hex"
+        );
+        assert_eq!(
+            frame_fp(
+                r#"{"v":1,"type":"enc","machine":"m","sid":"s","fp":"0123456789ABCDEF","box":"AAE"}"#
+            ),
+            None,
+            "大写拒绝（SHA-256 hex 小写是 SPA/网关两侧的共同产出形态）"
+        );
+        assert_eq!(
+            frame_fp(r#"{"v":1,"type":"enc","machine":"m","fp":"0123456789abcde","box":"AAE"}"#),
+            None,
+            "15 位（长度不符）拒绝"
+        );
+        assert_eq!(
+            frame_fp(r#"{"v":1,"type":"enc","machine":"m","fp":"0123456789abcdef0","box":"AAE"}"#),
+            None,
+            "17 位（长度不符）拒绝"
+        );
+        assert_eq!(
+            frame_fp(r#"{"v":1,"type":"enc","machine":"m","fp":"zzzzzzzzzzzzzzzz","box":"AAE"}"#),
+            None,
+            "非 hex 字符拒绝"
+        );
+        assert_eq!(
+            frame_fp(r#"{"v":1,"type":"enc","machine":"m","sid":"s","box":"AAE"}"#),
+            None,
+            "字段缺失 = 旧格式（版本判别无需 magic 字节）"
+        );
+        assert_eq!(
+            frame_fp(r#"{"v":1,"type":"enc","machine":"m","fp":42,"box":"AAE"}"#),
+            None,
+            "非字符串拒绝"
+        );
+        assert_eq!(
+            frame_fp("not json"),
+            None,
+            "畸形 JSON 按旧格式（帧本身照旧盲转）"
+        );
+        // 值域判定与提取共用同一函数：形态常量两侧（帧登记 / 信封）一致。
+        assert!(is_fingerprint("0123456789abcdef"));
+        assert!(!is_fingerprint("0123456789ABCDEF"));
+        assert!(!is_fingerprint("0123456789abcde"));
+        assert!(!is_fingerprint(""));
+    }
+
+    /// gateway→browser 帧**指纹定向**路由（方案C）：三级回退链——① 同 sid ∧
+    /// (machine, fp) 绑定命中 → 只投命中连接；① 命中集空 / fp 缺失 / fp 畸形
+    /// → ② 同 sid 全连接（混布回退位）；sid 无匹配 → ③ 广播。另覆盖：绑定
+    /// replace 语义、machine 维度、release_browser 随槽位清理、bind 对不存在
+    /// 连接 → false。用真实 channel 断言投递归属。
+    #[test]
+    fn hub_gateway_frame_fingerprint_targeting() {
+        let (_shutdown_tx, shutdown_rx) = watch::channel(false);
+        let hub = Hub::new(shutdown_rx);
+
+        // 三个 browser：A 会话两条连接（多标签）+ B 会话一条。
+        let (a1_tx, mut a1_rx) = mpsc::channel(8);
+        let (a2_tx, mut a2_rx) = mpsc::channel(8);
+        let (b_tx, mut b_rx) = mpsc::channel(8);
+        hub.register_browser(1, "sess-a", a1_tx);
+        hub.register_browser(2, "sess-a", a2_tx);
+        hub.register_browser(3, "sess-b", b_tx);
+        // conn1 登记 (m, F1)。指纹是路由键字面量（16 位小写 hex），不涉密码学。
+        assert!(hub.bind_fingerprint(1, "home-mac", "1111111111111111"));
+
+        // ① 命中：enc{sid=sess-a, machine=home-mac, fp=F1} → 仅 conn1，
+        //    conn2 / B 不收（一份密文恰一个解密方）。
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"home-mac","sid":"sess-a","fp":"1111111111111111","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 1, "绑定命中 → 只投 conn1");
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-f1")));
+        }
+        assert_eq!(
+            a1_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-f1".into())
+        );
+        assert!(a2_rx.try_recv().is_err(), "conn2 未登记 fp，不收定向帧");
+        assert!(b_rx.try_recv().is_err(), "B 会话不收 A 的定向 enc 帧");
+
+        // ① 命中集空（fp 未绑定）→ ② 回退：A 会话全部连接（B 不收）。
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"home-mac","sid":"sess-a","fp":"2222222222222222","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 2, "fp 无绑定命中 → 回退同 sid 全连接");
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-f2")));
+        }
+        assert_eq!(
+            a1_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-f2".into())
+        );
+        assert_eq!(
+            a2_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-f2".into())
+        );
+        assert!(b_rx.try_recv().is_err());
+
+        // ① 跳过（无 fp = 旧格式）→ ② 同 sid 全连接。
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"home-mac","sid":"sess-a","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 2, "无 fp → 既有 sid 定向不变");
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-nofp")));
+        }
+        assert_eq!(
+            a1_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-nofp".into())
+        );
+        assert_eq!(
+            a2_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-nofp".into())
+        );
+        assert!(b_rx.try_recv().is_err());
+
+        // ① 跳过（fp 合法但 machine 缺失 = 非 seal_each 产物）→ ② 保守回退。
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","sid":"sess-a","fp":"1111111111111111","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 2, "machine 缺失 → 同样回退 ②");
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-nomachine")));
+        }
+        assert_eq!(
+            a1_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-nomachine".into())
+        );
+        assert_eq!(
+            a2_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-nomachine".into())
+        );
+
+        // machine 维度：fp=F1 的绑定记在 home-mac 名下，换 machine 不命中 → ②。
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"work-mac","sid":"sess-a","fp":"1111111111111111","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 2, "machine 维度不匹配 → 回退同 sid 全连接");
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-othermachine")));
+        }
+        assert_eq!(
+            a1_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-othermachine".into())
+        );
+        assert_eq!(
+            a2_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-othermachine".into())
+        );
+
+        // ① 跨 sid 不串：fp=F1 只绑定在 A 会话的 conn1 上，enc{sid=sess-b,
+        // fp=F1} 在 B 会话无命中 → ② 只投 B 的连接（A 不受打扰）。
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"home-mac","sid":"sess-b","fp":"1111111111111111","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 1);
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-b")));
+        }
+        assert_eq!(
+            b_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-b".into())
+        );
+        assert!(a1_rx.try_recv().is_err(), "A 会话不收 B 的定向帧");
+
+        // replace 语义：conn1 对 home-mac 重握手换 fp → 旧 F1 不再命中（回退
+        // ②），新 F3 命中（只投 conn1）。
+        assert!(hub.bind_fingerprint(1, "home-mac", "3333333333333333"));
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"home-mac","sid":"sess-a","fp":"1111111111111111","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 2, "旧 fp 被覆盖 → 回退同 sid 全连接");
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-old-fp")));
+        }
+        assert_eq!(
+            a1_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-old-fp".into())
+        );
+        assert_eq!(
+            a2_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-old-fp".into())
+        );
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"home-mac","sid":"sess-a","fp":"3333333333333333","box":"AAE"}"#,
+        );
+        assert_eq!(targets.len(), 1, "新 fp 命中 → 只投 conn1");
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-f3")));
+        }
+        assert_eq!(
+            a1_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-f3".into())
+        );
+        assert!(a2_rx.try_recv().is_err());
+
+        // 绑定随槽位清理：conn1 退出后 enc{fp=F3} 在 A 无命中 → 回退 A 剩余
+        // 连接（conn2）。
+        assert_eq!(hub.release_browser(1), 2);
+        let targets = hub.route_gateway_frame(
+            r#"{"v":1,"type":"enc","machine":"home-mac","sid":"sess-a","fp":"3333333333333333","box":"AAE"}"#,
+        );
+        assert_eq!(
+            targets.len(),
+            1,
+            "绑定随 release_browser 消亡 → 回退剩余连接"
+        );
+        for t in &targets {
+            try_send(t, Outbound::Msg(Message::text("enc-after-release")));
+        }
+        assert_eq!(
+            a2_rx.try_recv().ok().map(|o| text_of(&o)),
+            Some("enc-after-release".into())
+        );
+
+        // 对不存在的连接绑定 → false（注册/消费竞态 no-op）。
+        assert!(!hub.bind_fingerprint(999, "home-mac", "4444444444444444"));
     }
 
     /// 帧 type 提取（歧义静默豁免判定用）：常规 / 缺失 / 非字符串 / 畸形。

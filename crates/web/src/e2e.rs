@@ -40,8 +40,14 @@
 //!
 //! `{"v":1,"type":"enc","machine":"…","sid":"<浏览器 session id，网关→
 //! 浏览器方向必带；浏览器→网关方向无 sid（逐把密钥按内容试解）>",
+//! "fp":"<方案C 可选：这一份密文所用密钥的指纹（SHA-256 前 8 字节 16 hex
+//! 小写，见 [`key_fingerprint`]），relay 据此把密文只投给登记了同一指纹的
+//! 连接；浏览器→网关方向不带>",
 //! "box":"<base64>"}`；box = base64( 24B 随机 nonce || XChaCha20-Poly1305
 //! 密文（明文 || 16B tag)），明文 = 原业务帧完整 JSON（UTF-8），无 AAD。
+//! `fp` 是信封级明文元数据（与 machine/sid 同层的路由键），**box 内容零
+//! 改动**——旧 SPA 对 enc 帧只校验 machine/box 两个必填字段，多余字段放行，
+//! 缺 `fp` = 旧格式（relay 按既有 sid 定向/广播处理）。
 //!
 //! ## 多标签页（v1.44）：每个登录会话保留多把密钥
 //!
@@ -91,7 +97,7 @@ use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signer, SigningKey};
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret as XStaticSecret};
 
@@ -194,6 +200,9 @@ pub(crate) struct E2eSessions {
 
 struct Entry {
     key: [u8; 32],
+    /// 方案C：该密钥的指纹（[`key_fingerprint`]，建入时一次性计算缓存）。
+    /// `seal_each` 逐帧取用——每帧零重复哈希。
+    fp: [u8; 8],
     created: Instant,
     /// 是否已有成功入站解密（浏览器持正确密钥的证明；半开清理豁免条件）。
     confirmed: bool,
@@ -214,6 +223,22 @@ pub(crate) struct Opened {
 /// e2e_close 日志同用它。
 pub(crate) fn short_sid(sid: &str) -> String {
     sid.chars().take(8).collect()
+}
+
+/// 会话密钥指纹（方案C 定向投递信令）：SHA-256(密钥 K) 截短前 8 字节的 16
+/// hex 小写——enc 信封级可选字段 `fp` 的值域。relay 把 enc{sid,fp} 只投给
+/// 经 `e2e_fingerprint` 帧登记了同一指纹的浏览器连接（一份密文恰一个解密
+/// 方）；指纹帧丢失/失步时 relay 回退既有 sid 定向/广播（信令纯增量优化，
+/// 零正确性依赖）。与 [`crate::key::e2e_fingerprint`]（E2E 公钥指纹，TOFU
+/// 展示形态 4 位一组）同款「SHA-256 截短 8 字节」约定、输入不同：这里输入
+/// HKDF 派生的会话密钥，线上形态不带空格分组（SPA 侧 keyFingerprint 与本
+/// 函数互为互操作锚点，两侧截短一致：前 8 字节 = 前 16 hex；64-bit 截断在
+/// ≤ [`MAX_KEYS_TOTAL`] 把密钥的表下碰撞率 ~8e-18 生日界）。
+fn key_fingerprint(key: &[u8; 32]) -> [u8; 8] {
+    let digest = Sha256::digest(key);
+    digest[..8]
+        .try_into()
+        .expect("SHA-256 摘要截短 8 字节恒合法")
 }
 
 /// bucket 内最久未活跃一把的下标（按 `last_seen`，同值按 `created`，再同按
@@ -296,6 +321,7 @@ impl E2eSessions {
             .or_default()
             .push(Entry {
                 key: *key,
+                fp: key_fingerprint(key),
                 created: now,
                 confirmed: false,
                 last_seen: now,
@@ -329,9 +355,13 @@ impl E2eSessions {
 
     /// 出站逐密钥加密：表里**每把密钥**各密封一份（enc{sid} 帧，信封 `sid`
     /// 是所属登录会话 id）——同会话的每个标签页各得一份、只解得开自己那份。
+    /// 方案C：信封额外携带 `fp`（该份密文所用密钥的指纹，建入时缓存的
+    /// [`Entry::fp`]）——relay 据此把这一份只投给登记了同一指纹的连接，
+    /// N×M 平方扇出收敛到 N×1；指纹信令是纯优化，缺失/失步由 relay 回退
+    /// sid 定向/广播兜底。**box 内容零改动**（旧 SPA 兼容，见模块头）。
     /// **空表返回空 vec**——调用方据此走明文兼容路径（无任何握手密钥时
     /// 行为不变）。输出顺序确定：sid 字典序，同会话内按 `created` 升序
-    /// （HashMap 迭代序随机，而帧字节可复现是本 crate 的既有纪律）。
+    ///（HashMap 迭代序随机，而帧字节可复现是本 crate 的既有纪律）。
     pub(crate) fn seal_each(&self, machine: &str, plaintext: &str) -> Vec<String> {
         if !self.is_empty() {
             // ever_encrypted 由 take_plaintext_revert 复位；Cell 让只读出站
@@ -351,6 +381,7 @@ impl E2eSessions {
                         "type": "enc",
                         "machine": machine,
                         "sid": sid,
+                        "fp": hex::encode(e.fp),
                         "box": seal(&e.key, plaintext),
                     })
                     .to_string(),
@@ -750,6 +781,63 @@ mod tests {
         assert!(open(&k2, &opened[1].1).is_none());
         assert!(open(&k1, &opened[2].1).is_none());
         assert!(open(&k1, &opened[0].1).is_none());
+    }
+
+    /// 方案C：`seal_each` 的 enc 信封携带 `fp`（= SHA-256(密钥) 前 8 字节 16
+    /// hex 小写，[`key_fingerprint`] 建入时缓存、逐帧零重复哈希）。固定向量
+    /// 锚定截短约定（SPA 侧 keyFingerprint 的互操作锚点，勿改输入）；同会话
+    /// 两把密钥的 fp 互异且各帧一致；fp 与 box 的解密对应（信封元数据不
+    /// 撒谎——fp 声称的密钥恰是能解开这份 box 的密钥）。
+    #[test]
+    fn seal_each_attaches_key_fingerprint() {
+        let t0 = Instant::now();
+        let mut s = E2eSessions::new();
+        // k1 固定（向量锚定）；k2 随机（互异性质）。
+        let k1 = [0x42u8; 32];
+        let k2 = rand::random::<[u8; 32]>();
+        s.insert("sid-1", &k1, t0);
+        s.insert("sid-1", &k2, t0 + secs(1));
+
+        let fp1 = hex::encode(key_fingerprint(&k1));
+        assert_eq!(
+            fp1, "425ed4e4a36b30ea",
+            "固定向量：SHA-256([0x42;32]) 前 8 字节"
+        );
+        assert_eq!(fp1.len(), 16);
+        assert!(
+            fp1.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "16 位小写 hex（SPA 侧 bytesToHex 同形态）：{fp1}"
+        );
+
+        let frames = s.seal_each("m", "p");
+        assert_eq!(frames.len(), 2);
+        // 顺序纪律不变（created 升序：第 1 份 k1、第 2 份 k2），fp 各帧一致。
+        let fps: Vec<String> = frames
+            .iter()
+            .map(|f| {
+                let v: serde_json::Value = serde_json::from_str(f).unwrap();
+                v["fp"].as_str().expect("enc 信封须带 fp").to_string()
+            })
+            .collect();
+        assert_eq!(fps[0], fp1, "k1 那份的 fp");
+        assert_eq!(
+            fps[1],
+            hex::encode(key_fingerprint(&k2)),
+            "k2 那份的 fp（Entry 缓存与逐帧一致）"
+        );
+        assert_ne!(fps[0], fps[1], "不同密钥指纹互异");
+        // fp 与 box 的解密对应：fp 声称哪把密钥，恰那把能解（其它解不开）。
+        for f in &frames {
+            let v: serde_json::Value = serde_json::from_str(f).unwrap();
+            let boxed = v["box"].as_str().unwrap();
+            if v["fp"] == fps[0] {
+                assert!(open(&k1, boxed).is_some(), "fp=k1 的帧须能被 k1 解开");
+                assert!(open(&k2, boxed).is_none(), "fp=k1 的帧 k2 解不开");
+            } else {
+                assert!(open(&k2, boxed).is_some(), "fp=k2 的帧须能被 k2 解开");
+                assert!(open(&k1, boxed).is_none(), "fp=k2 的帧 k1 解不开");
+            }
+        }
     }
 
     /// v1.44 `open_any` 返回解开这帧的密钥与所属登录会话；成功即置 confirmed、

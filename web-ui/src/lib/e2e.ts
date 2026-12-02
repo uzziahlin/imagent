@@ -51,6 +51,7 @@ import {
   parseFrame,
   type EncFrame,
   type E2eAckFrame,
+  type E2eFingerprintFrame,
   type E2eHelloFrame,
   type InboundFrame,
   type OutboundFrame,
@@ -82,7 +83,10 @@ const NONCE_LEN = 24;
  *  v1.44 网关能力查询（gateway_info_query）同规——应答 gateway_info 载有网关
  *  版本号（机器上跑的是什么软件，同样不该经 relay 明文暴露）；e2e_close 同规
  *  ——契约规定它封在 enc 里发出：由本标签页自己的密钥密封，网关删除的正是
- *  「解开它的那把」密钥，明文发就没有这个绑定。 */
+ *  「解开它的那把」密钥，明文发就没有这个绑定。
+ *  方案C 的 e2e_fingerprint（relay 本地消费的指纹登记帧）**显式不入此表**：
+ *  它经 sendFingerprint hook 明文直发 relay（不进业务路由）；误入白名单会让
+ *  误经 outbound() 的帧被 enc 信封包住，relay 无法解析——白名单判定即双保险。 */
 const BUSINESS_TYPES: ReadonlySet<string> = new Set([
   "message",
   "approval_response",
@@ -163,7 +167,8 @@ function eqBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 /** 公钥指纹：SHA-256(公钥字节) 前 16 hex 分组展示（弹层/设备管理/终端日志
  *  核对用——与 Rust 侧日志展示约定一致：前 16 hex、4 位一组）。畸形输入
- *  （空串/非 hex/奇长）→ 空串，不抛。 */
+ *  （空串/非 hex/奇长）→ 空串，不抛。（会话密钥指纹的信令形态见
+ *  keyFingerprint——同一截短约定、不分组。） */
 export function fingerprint(pubHex: string): string {
   if (pubHex.length === 0 || pubHex.length % 2 !== 0 || !HEX_RE.test(pubHex)) {
     return "";
@@ -176,6 +181,19 @@ export function fingerprint(pubHex: string): string {
   }
   const h = bytesToHex(sha256(bytes)).slice(0, 16);
   return h.replace(/(.{4})(?=.)/g, "$1 ");
+}
+
+/** 会话密钥指纹（方案C）：SHA-256(密钥字节) 前 8 字节的 16 位小写 hex，随
+ *  e2e_fingerprint 登记帧上送 relay，与网关 enc 信封的 fp 字段比对做定向投递
+ *  ——线上形态**不带空格分组**（与 fingerprint() 的展示形态同截短约定、不同
+ *  输出；两函数并存，注释互指）。与 Rust 侧（Sha256::digest(key)[..8] +
+ *  hex::encode）一致：都对原始密钥字节做 SHA-256、按摘要字节序直取前 8 字节，
+ *  两侧 hex 输出同为小写。空输入 → 空串（不抛）。 */
+export function keyFingerprint(key: Uint8Array): string {
+  if (key.length === 0) {
+    return "";
+  }
+  return bytesToHex(sha256(key)).slice(0, 16);
 }
 
 // ---------------------------------------------------------------------------
@@ -471,6 +489,10 @@ interface E2eEntry {
 export interface CoordinatorHooks {
   /** 发出 e2e_hello（ws 层 rawSend；连接未就绪时静默）。 */
   sendHello: (hello: E2eHelloFrame) => void;
+  /** 方案C：发出 e2e_fingerprint 指纹登记帧（ws 层 rawSend 直发 relay，明文
+   *  fire-and-forget，不回执）。可选——未注入（旧接线）即不登记，路由退回
+   *  广播现状，不抛。 */
+  sendFingerprint?: (frame: E2eFingerprintFrame) => void;
   /** 上抛 UI 事件（TOFU 弹层 / 告警横幅 / 状态指示）。 */
   emit: (ev: E2eEvent) => void;
 }
@@ -480,6 +502,10 @@ export interface CoordinatorHooks {
  * - onMachines：relay 机器快照 → 为无条目的在线机器发起握手（用户已显式
  *   选择明文的机器跳过）。
  * - onAck：pending 态收到 ack → active / tofu(confirming) / alert。
+ * - 指纹登记（方案C）：握手完成（active / confirming 皆持钥、网关均已把密钥
+ *   建入会话表）即经 sendFingerprint hook 直发一帧明文 e2e_fingerprint——把
+ *   「哪条连接持哪把钥」告知 relay，此后该机器 enc 帧定向投递（N×M → N×1）。
+ *   重握手新 F 覆盖；帧丢失只是回退广播（现状行为），零正确性依赖。
  * - resolveTofu：accept → 落 pin + 丢弃弹层期间密钥 + 以 pin 身份 fail-closed
  *   重新握手（v1.41.9；active 由新握手的 ack 经 onAck 触发，不在此处 emit）；
  *   decline → unsupported。
@@ -626,6 +652,7 @@ export class E2eCoordinator {
     if (outcome.kind === "active") {
       e.status = "active";
       e.key = outcome.key;
+      this.registerFingerprint(ack.machine, e.key);
       this.hooks.emit({ kind: "active", machine: ack.machine });
       return;
     }
@@ -638,6 +665,11 @@ export class E2eCoordinator {
     e.gk = outcome.gk;
     e.gkFp = outcome.gkFp;
     e.idFp = outcome.idFp;
+    // confirming 已持钥且网关已建表（seal_each 按会话表逐把密封——insert 先于
+    // e2e_ack 发出）：同样登记，弹层期间该机器的 enc 帧即可定向投到本连接；
+    // 用户拒绝 → 密钥被弃，登记的 F 成为死绑定——网关该钥从未 confirmed，60s
+    // 半开清理后不再产出该 F 的帧（与现状广播等价收敛，无需撤销信令）。
+    this.registerFingerprint(ack.machine, e.key);
     this.hooks.emit({ kind: "tofu", machine: ack.machine, gkFp: outcome.gkFp, idFp: outcome.idFp });
   }
 
@@ -725,5 +757,18 @@ export class E2eCoordinator {
       clearTimeout(e.timer);
     }
     this.entries.delete(machine);
+  }
+
+  /** 方案C 指纹登记：对刚握手完成的会话密钥算 F 并经 hook 直发一帧明文
+   *  e2e_fingerprint（relay 本地消费、不入业务路由；fire-and-forget）。重握手
+   *  （resolveTofu 确认后 / 断线重连）产生新密钥即新 F，relay 侧按 machine
+   *  replace 覆盖。hook 未注入 → 静默跳过（路由退回广播现状）。 */
+  private registerFingerprint(machine: string, key: Uint8Array): void {
+    this.hooks.sendFingerprint?.({
+      v: 1,
+      type: "e2e_fingerprint",
+      machine,
+      fp: keyFingerprint(key),
+    });
   }
 }

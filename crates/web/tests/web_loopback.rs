@@ -30,6 +30,11 @@
 //! `approval_response(answer)` → recv 得 `ask:` + JSON → `approval_resolved:
 //! answered`（明文期见 `loopback_question_card_roundtrip`，E2E 活跃时 enc 包装见
 //! `loopback_question_card_e2e_encrypted`）。
+//! 方案C 增补：E2E 密钥指纹定向投递——浏览器经 `e2e_fingerprint` 管理帧向
+//! relay 登记本连接的密钥指纹，网关 enc 信封带 `fp` 字段，relay 三级回退路由
+//!（定向 F → 定向 sid → 广播），见 `loopback_fingerprint_*` 五例；不发指纹
+//! 帧的 `loopback_multi_tab_same_session_two_keys_and_e2e_close` 全程走回退，
+//! 自动成为混布回退的回归钉。
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -2800,6 +2805,421 @@ async fn loopback_multi_tab_same_session_two_keys_and_e2e_close() {
     assert_eq!(a_info, gateway_info, "{a_info}");
 
     let _ = std::fs::remove_file(&key_path);
+    handle.shutdown();
+    handle.wait().await;
+    drop(p);
+}
+
+// ---------------------------------------------------------------------------
+// 方案C 密钥指纹定向投递（e2e_fingerprint 登记信令 + enc 信封 fp 字段 +
+// relay 三级回退路由：定向 F → 定向 sid → 广播）
+// ---------------------------------------------------------------------------
+
+/// 会话密钥指纹（与网关侧 `key_fingerprint` 同款截短约定：SHA-256 前 8
+/// 字节 16 hex 小写）。测试内独立计算，不经被测代码——两侧产出一致才是
+/// 定向路由成立的判别键。
+fn fp_of(key: &[u8; 32]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(key)[..8])
+}
+
+/// 方案C：浏览器向 relay 登记**本连接**的密钥指纹（manage 帧族，relay
+/// 自产自消——不进业务路由，网关收不到、无回执）。
+async fn send_fingerprint(ws: &mut Ws, machine: &str, fp: &str) {
+    ws.send(Message::text(
+        serde_json::json!({
+            "v": 1, "type": "e2e_fingerprint", "machine": machine, "fp": fp,
+        })
+        .to_string(),
+    ))
+    .await
+    .unwrap();
+}
+
+/// 排空反断言：`within` 内连接上不得再有任何应用帧——定向投递「恰收 N
+/// 帧」的另一半。多投的帧必然已确定性入队（relay 对网关帧按序路由，前序
+/// 哨兵 pong 的收取保证其处理已完成；本地回环 300ms 足够任何在途帧落地），
+/// 漏投即超时通过。
+async fn assert_no_frames(ws: &mut Ws, within: Duration, why: &str) {
+    let got = tokio::time::timeout(within, ws.next()).await;
+    assert!(got.is_err(), "{why}：{got:?}");
+}
+
+/// 方案C 用例的平台底座（真 relay + E2E 密钥临时路径，与既有用例同构）。
+async fn fp_platform(tag: &str, addr: &SocketAddr, sk: SigningKey) -> WebPlatform {
+    let p = WebPlatform::new_with_e2e(
+        format!("ws://{addr}/gateway"),
+        GatewayCredential::Key(sk),
+        "default".to_string(),
+        MACHINE.to_string(),
+        &e2e_test_key_path(tag),
+        loopback_store(tag).await,
+        valid_ws_dir(),
+        nop_models(),
+        Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
+        imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
+        300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+    );
+    eventually(Duration::from_secs(10), || p.is_online()).await;
+    p
+}
+
+/// 浏览器标签页建连 + 登录：`session_token` None = USER_TOKEN 新登录（换取
+/// 会话凭证），Some = 复用同一登录会话（同一 sid）。返回 (连接, sid,
+/// session_token)，machine/machines 快照噪声已消费。
+async fn connect_tab(addr: &SocketAddr, session_token: Option<&str>) -> (Ws, String, String) {
+    let mut ws = connect_ws(addr, "/ws", None).await;
+    let hello = match session_token {
+        None => format!(r#"{{"v":1,"type":"hello","token":"{USER_TOKEN}"}}"#),
+        Some(t) => format!(r#"{{"v":1,"type":"hello","session":"{t}"}}"#),
+    };
+    ws.send(Message::text(hello)).await.unwrap();
+    let login: serde_json::Value = serde_json::from_str(&next_text(&mut ws).await).unwrap();
+    assert_eq!(login["type"], "hello_ack", "{login}");
+    let sid = login["session"]["id"].as_str().unwrap().to_string();
+    let token = login["session"]["token"].as_str().unwrap().to_string();
+    let _ = next_of_type(&mut ws, "machines").await;
+    (ws, sid, token)
+}
+
+/// 方案C 定向投递主收益（真实 relay 全链路）：双标签共 sid、各自握手后各发
+/// `e2e_fingerprint` 登记 F → 网关每把密钥密封的 enc{sid,fp} 只投登记了
+/// 同一指纹的连接——每标签**恰收自己那份**（text + pong 共 2 帧；v1.44 起
+/// 的现状为 4），对方密钥密封的帧不再出现在本人队列（现状广播下必有）。
+#[tokio::test]
+async fn loopback_fingerprint_targeted_delivery() {
+    let (handle, sk) = spawn_test_relay().await;
+    let addr = handle.addr;
+    let p = fp_platform("fp-targeted", &addr, sk.clone()).await;
+    let (mut tab_a, sid, token) = connect_tab(&addr, None).await;
+    let (mut tab_b, sid_b, _) = connect_tab(&addr, Some(&token)).await;
+    assert_eq!(sid_b, sid, "同一登录会话 → 同一 sid");
+
+    let ka = handshake_verified(&mut tab_a, &sid, &sk).await;
+    let kb = handshake_verified(&mut tab_b, &sid, &sk).await;
+    send_fingerprint(&mut tab_a, MACHINE, &fp_of(&ka)).await;
+    send_fingerprint(&mut tab_b, MACHINE, &fp_of(&kb)).await;
+
+    // 出站 text + B 的 enc-ping → 网关产 4 份（各密钥 text/pong 各一），
+    // 全部按指纹定向。
+    p.send_text(&conv(), "指纹定向", &ReplyHint::None)
+        .await
+        .unwrap();
+    send_enc_ping(&mut tab_b, &kb).await;
+    let b_frames = collect_enc_until_pong(&mut tab_b, &kb).await;
+    assert_eq!(
+        b_frames.len(),
+        2,
+        "B 恰收自己那份（text + pong）：{b_frames:?}"
+    );
+    assert!(
+        e2e_open(&kb, &enc_box_of(&b_frames[0])).contains("指纹定向"),
+        "第 1 帧是自己密钥密封的 text"
+    );
+    assert_eq!(
+        inner_type(&e2e_open(&kb, &enc_box_of(&b_frames[1]))),
+        "pong"
+    );
+    let a_frames = collect_enc_until_pong(&mut tab_a, &ka).await;
+    assert_eq!(a_frames.len(), 2, "A 恰收自己那份：{a_frames:?}");
+    assert!(
+        e2e_open(&ka, &enc_box_of(&a_frames[0])).contains("指纹定向"),
+        "A 解得出自己那份 text"
+    );
+    assert_eq!(
+        inner_type(&e2e_open(&ka, &enc_box_of(&a_frames[1]))),
+        "pong"
+    );
+    // 反断言（对方密文在本人队列中出现 = 现状广播，定向后必不出现）。
+    assert_no_frames(
+        &mut tab_a,
+        Duration::from_millis(300),
+        "A 不得再收任何帧（kb 那份定向给了 B）",
+    )
+    .await;
+    assert_no_frames(
+        &mut tab_b,
+        Duration::from_millis(300),
+        "B 不得再收任何帧（ka 那份定向给了 A）",
+    )
+    .await;
+
+    handle.shutdown();
+    handle.wait().await;
+    drop(p);
+}
+
+/// 方案C 混布回退（关键格「新网关 + 旧 SPA」仿真）：A 登记指纹、B 不发指纹
+/// 帧（绑定空）。网关密文仍带 fp：ka 那份定向投 A；kb 那份在 ① 无命中 →
+/// 回退 ② 同 sid 全连接——B 收到的每份密文都恰是它能解开的（现状语义完整
+/// 保留，旧 SPA 对信封多出的 fp 字段放行、box 零改动照常试解），A 额外收
+/// 到 B 那 2 份回退帧（解不开、试解丢弃——现状广播语义）。
+#[tokio::test]
+async fn loopback_fingerprint_mixed_fallback() {
+    let (handle, sk) = spawn_test_relay().await;
+    let addr = handle.addr;
+    let p = fp_platform("fp-mixed", &addr, sk.clone()).await;
+    let (mut tab_a, sid, token) = connect_tab(&addr, None).await;
+    let (mut tab_b, sid_b, _) = connect_tab(&addr, Some(&token)).await;
+    assert_eq!(sid_b, sid, "同一登录会话 → 同一 sid");
+
+    let ka = handshake_verified(&mut tab_a, &sid, &sk).await;
+    let kb = handshake_verified(&mut tab_b, &sid, &sk).await;
+    // 只有 A 登记（= 旧 SPA 仿真：B 不发指纹帧）。
+    send_fingerprint(&mut tab_a, MACHINE, &fp_of(&ka)).await;
+
+    p.send_text(&conv(), "混布回退", &ReplyHint::None)
+        .await
+        .unwrap();
+    send_enc_ping(&mut tab_b, &kb).await;
+
+    // B（未登记）：收到的恰是自己密钥密封的全部密文并逐把试解成功。
+    let b_frames = collect_enc_until_pong(&mut tab_b, &kb).await;
+    assert_eq!(b_frames.len(), 2, "B 收自己那份（kb 回退 ②）：{b_frames:?}");
+    assert!(
+        e2e_open(&kb, &enc_box_of(&b_frames[0])).contains("混布回退"),
+        "B 解得出自己那份 text"
+    );
+    assert_eq!(
+        inner_type(&e2e_open(&kb, &enc_box_of(&b_frames[1]))),
+        "pong"
+    );
+    assert_no_frames(
+        &mut tab_b,
+        Duration::from_millis(300),
+        "B 只收自己密钥那份（ka 定向给了 A）",
+    )
+    .await;
+
+    // A（已登记）：自己那份定向（text + pong）+ B 那 2 份回退（解不开）。
+    let a_frames = collect_enc_until_pong(&mut tab_a, &ka).await;
+    assert_eq!(
+        a_frames.len(),
+        3,
+        "text(ka 定向) + text(kb 回退) + pong(ka 定向)：{a_frames:?}"
+    );
+    assert!(
+        e2e_open(&ka, &enc_box_of(&a_frames[0])).contains("混布回退"),
+        "A 解得出自己那份 text（定向）"
+    );
+    assert!(
+        e2e_try_open(&ka, &enc_box_of(&a_frames[1])).is_none(),
+        "kb 那份（回退广播）A 解不开"
+    );
+    assert_eq!(
+        inner_type(&e2e_open(&ka, &enc_box_of(&a_frames[2]))),
+        "pong"
+    );
+    // 回退帧收齐（共 4 份）：第 4 帧 kb 的 pong 回退帧解不开，且信封确带
+    // fp（路由看过 fp、命中集空才回退的——新网关形态）。
+    let leftover = next_raw_of_type(&mut tab_a, "enc").await;
+    assert!(e2e_try_open(&ka, &enc_box_of(&leftover)).is_none());
+    let leftover_v: serde_json::Value = serde_json::from_str(&leftover).unwrap();
+    assert_eq!(
+        leftover_v["fp"],
+        fp_of(&kb).as_str(),
+        "回退帧携带未命中的 fp"
+    );
+
+    handle.shutdown();
+    handle.wait().await;
+    drop(p);
+}
+
+/// 方案C e2e_close 与死密钥：A/B 都登记后 A 发 enc 密封 `e2e_close` 注销
+/// ka → 网关摘钥后不再产出 F_A 帧（绑定 F_A→A 空转无害），后续密文（kb
+/// 那份）恰定向投 B、不再投给死密钥的 A；A 的 WS 断开后其绑定随槽位消失，
+/// B 不受扰动（槽位清理的 relay 单测见
+/// `hub_gateway_frame_fingerprint_targeting`，此处验证真实链路）。
+#[tokio::test]
+async fn loopback_fingerprint_e2e_close_cleanup() {
+    let (handle, sk) = spawn_test_relay().await;
+    let addr = handle.addr;
+    let p = fp_platform("fp-close", &addr, sk.clone()).await;
+    let (mut tab_a, sid, token) = connect_tab(&addr, None).await;
+    let (mut tab_b, sid_b, _) = connect_tab(&addr, Some(&token)).await;
+    assert_eq!(sid_b, sid, "同一登录会话 → 同一 sid");
+
+    let ka = handshake_verified(&mut tab_a, &sid, &sk).await;
+    let kb = handshake_verified(&mut tab_b, &sid, &sk).await;
+    send_fingerprint(&mut tab_a, MACHINE, &fp_of(&ka)).await;
+    send_fingerprint(&mut tab_b, MACHINE, &fp_of(&kb)).await;
+
+    // 排队噪声对齐：各一轮哨兵，顺带排掉对端握手 ack 残留（明文，collect
+    // 跳过）——此后两连接的队列确定性归零，为下面的空队列断言铺底。收集
+    // 顺序避免在任一队列留下陈旧 pong：A ping → 各自收掉 → B ping → 各自
+    // 收掉（每轮每队列恰 1 份：F 帧 #① 定向给登记者）。
+    send_enc_ping(&mut tab_a, &ka).await;
+    assert_eq!(collect_enc_until_pong(&mut tab_a, &ka).await.len(), 1);
+    assert_eq!(
+        collect_enc_until_pong(&mut tab_b, &kb).await.len(),
+        1,
+        "A 的 ping 让 B 收到自己那份 pong（顺带排掉）"
+    );
+    send_enc_ping(&mut tab_b, &kb).await;
+    assert_eq!(collect_enc_until_pong(&mut tab_a, &ka).await.len(), 1);
+    assert_eq!(collect_enc_until_pong(&mut tab_b, &kb).await.len(), 1);
+
+    // A 注销自己的密钥（WS 同序：e2e_close 先于 A 之后所发的一切帧被网关
+    // 处理 → 本行返回时 ka 已摘）。
+    send_enc(&mut tab_a, &ka, r#"{"v":1,"type":"e2e_close"}"#).await;
+    // 正向屏障：B 哨兵——网关活着、且 A 的 e2e_close（先入网关 WS）已处理。
+    // B 恰收 1 帧（kb 定向；若 ka 未摘，此处仍是 1——判别器在 A 的静默）。
+    send_enc_ping(&mut tab_b, &kb).await;
+    let b_frames = collect_enc_until_pong(&mut tab_b, &kb).await;
+    assert_eq!(
+        b_frames.len(),
+        1,
+        "B 恰收自己那份 pong（定向）：{b_frames:?}"
+    );
+    assert_eq!(
+        inner_type(&e2e_open(&kb, &enc_box_of(&b_frames[0]))),
+        "pong"
+    );
+    // 判别器：ka 已摘 → A 不再有 F_A 帧；kb 那份定向 B（绑定在场）——
+    // 「后续密文不再投给死连接」。
+    assert_no_frames(
+        &mut tab_a,
+        Duration::from_millis(300),
+        "ka 摘除后 A 不得再收任何帧（若收到可解开的 pong = ka 未摘）",
+    )
+    .await;
+    // 稳态复验一轮。
+    send_enc_ping(&mut tab_b, &kb).await;
+    assert_eq!(collect_enc_until_pong(&mut tab_b, &kb).await.len(), 1);
+    assert_no_frames(&mut tab_a, Duration::from_millis(300), "稳态：A 持续静默").await;
+
+    // A 断开：绑定随槽位消失（relay 侧零新增清理路径），B 不受扰动。
+    tab_a.close(None).await.unwrap();
+    send_enc_ping(&mut tab_b, &kb).await;
+    let b_frames = collect_enc_until_pong(&mut tab_b, &kb).await;
+    assert_eq!(b_frames.len(), 1, "A 断开不扰动 B：仍恰收自己那份 pong");
+
+    handle.shutdown();
+    handle.wait().await;
+    drop(p);
+}
+
+/// 方案C 新标签加入：A/B 定向运行中，第三个标签 C（同 sid）握手并登记 →
+/// 此后三方各自恰收自己那份（text + pong 共 2 帧），互不串扰。
+#[tokio::test]
+async fn loopback_fingerprint_new_tab_joins() {
+    let (handle, sk) = spawn_test_relay().await;
+    let addr = handle.addr;
+    let p = fp_platform("fp-join", &addr, sk.clone()).await;
+    let (mut tab_a, sid, token) = connect_tab(&addr, None).await;
+    let (mut tab_b, sid_b, _) = connect_tab(&addr, Some(&token)).await;
+    assert_eq!(sid_b, sid, "同一登录会话 → 同一 sid");
+    let ka = handshake_verified(&mut tab_a, &sid, &sk).await;
+    let kb = handshake_verified(&mut tab_b, &sid, &sk).await;
+    send_fingerprint(&mut tab_a, MACHINE, &fp_of(&ka)).await;
+    send_fingerprint(&mut tab_b, MACHINE, &fp_of(&kb)).await;
+
+    // 第三标签 C：同 sid、握手、登记指纹。
+    let (mut tab_c, sid_c, _) = connect_tab(&addr, Some(&token)).await;
+    assert_eq!(sid_c, sid, "C 复用同一登录会话");
+    let kc = handshake_verified(&mut tab_c, &sid, &sk).await;
+    send_fingerprint(&mut tab_c, MACHINE, &fp_of(&kc)).await;
+
+    // 出站 text + C 的 enc-ping → 6 份，三方各恰收自己那份。
+    p.send_text(&conv(), "新标签加入", &ReplyHint::None)
+        .await
+        .unwrap();
+    send_enc_ping(&mut tab_c, &kc).await;
+    for (name, tab, key) in [
+        ("A", &mut tab_a, ka),
+        ("B", &mut tab_b, kb),
+        ("C", &mut tab_c, kc),
+    ] {
+        let frames = collect_enc_until_pong(tab, &key).await;
+        assert_eq!(frames.len(), 2, "{name} 恰收自己那份：{frames:?}");
+        assert!(
+            e2e_open(&key, &enc_box_of(&frames[0])).contains("新标签加入"),
+            "{name} 解得出自己那份 text"
+        );
+        assert_eq!(inner_type(&e2e_open(&key, &enc_box_of(&frames[1]))), "pong");
+        assert_no_frames(tab, Duration::from_millis(300), "{name} 无多余帧").await;
+    }
+
+    handle.shutdown();
+    handle.wait().await;
+    drop(p);
+}
+
+/// 方案C 指纹失步回退：A 登记一个格式合法但**值错误**的 fp（仿真「绑定在
+/// 而密钥换了」的失步窗口，如网关重启后续握手间隙），B 不登记。没有任何帧
+/// 的 fp 命中绑定 → 全部回退 ②：A/B 均收齐会话内全部密文（各 4 份），各自
+/// 解开自己那份——正确性不依赖信令新鲜度。
+#[tokio::test]
+async fn loopback_fingerprint_mismatch_fallback() {
+    let (handle, sk) = spawn_test_relay().await;
+    let addr = handle.addr;
+    let p = fp_platform("fp-mismatch", &addr, sk.clone()).await;
+    let (mut tab_a, sid, token) = connect_tab(&addr, None).await;
+    let (mut tab_b, sid_b, _) = connect_tab(&addr, Some(&token)).await;
+    assert_eq!(sid_b, sid, "同一登录会话 → 同一 sid");
+
+    let ka = handshake_verified(&mut tab_a, &sid, &sk).await;
+    let kb = handshake_verified(&mut tab_b, &sid, &sk).await;
+    // A 登记错值（16 位小写 hex、合法形态、≠ 真指纹）；B 不登记。
+    send_fingerprint(&mut tab_a, MACHINE, "ffffffffffffffff").await;
+
+    p.send_text(&conv(), "失步回退", &ReplyHint::None)
+        .await
+        .unwrap();
+    send_enc_ping(&mut tab_b, &kb).await;
+
+    // A：ka 那份（fp=真值，登记的是错值 → ① 无命中）与 kb 那份都回退 →
+    // 收齐 4 份，解开自己两份。
+    let a_frames = collect_enc_until_pong(&mut tab_a, &ka).await;
+    assert_eq!(
+        a_frames.len(),
+        3,
+        "text(F_A) + text(F_B) + pong(F_A)：{a_frames:?}"
+    );
+    let a0: serde_json::Value = serde_json::from_str(&a_frames[0]).unwrap();
+    assert_eq!(
+        a0["fp"],
+        fp_of(&ka).as_str(),
+        "真 fp 在场（信封不撒谎）但登记的是错值 → 无命中"
+    );
+    assert!(
+        e2e_open(&ka, &enc_box_of(&a_frames[0])).contains("失步回退"),
+        "A 解得出自己那份 text"
+    );
+    assert!(
+        e2e_try_open(&ka, &enc_box_of(&a_frames[1])).is_none(),
+        "kb 那份（回退）A 解不开"
+    );
+    assert_eq!(
+        inner_type(&e2e_open(&ka, &enc_box_of(&a_frames[2]))),
+        "pong"
+    );
+    let leftover_a = next_raw_of_type(&mut tab_a, "enc").await;
+    assert!(
+        e2e_try_open(&ka, &enc_box_of(&leftover_a)).is_none(),
+        "第 4 份回退帧"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&leftover_a).unwrap()["fp"],
+        fp_of(&kb).as_str()
+    );
+
+    // B：收齐 4 份（回退），解开自己两份——未登记连接的收全语义不因他人
+    // 登记错值而破坏。
+    let b_frames = collect_enc_until_pong(&mut tab_b, &kb).await;
+    assert_eq!(b_frames.len(), 4, "B 收齐会话内全部密文：{b_frames:?}");
+    assert!(e2e_try_open(&kb, &enc_box_of(&b_frames[0])).is_none());
+    assert!(
+        e2e_open(&kb, &enc_box_of(&b_frames[1])).contains("失步回退"),
+        "B 解得出自己那份 text"
+    );
+    assert!(e2e_try_open(&kb, &enc_box_of(&b_frames[2])).is_none());
+    assert_eq!(
+        inner_type(&e2e_open(&kb, &enc_box_of(&b_frames[3]))),
+        "pong"
+    );
+
     handle.shutdown();
     handle.wait().await;
     drop(p);

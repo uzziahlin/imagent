@@ -1101,6 +1101,18 @@ describe("v1.4 E2E 帧", () => {
     );
   });
 
+  it("方案C：enc 帧容忍信封级 fp 字段（旧 SPA 兼容钉——新网关 enc{machine,sid,fp,box} 整帧放行）", () => {
+    const parsed = parseFrame('{"v":1,"type":"enc","machine":"m","box":"AAE","fp":"0123456789abcdef"}');
+    expect(parsed?.type).toBe("enc");
+    expect((parsed as Record<string, unknown>).fp).toBe("0123456789abcdef");
+  });
+
+  it("方案C：e2e_fingerprint 出站序列化字节精确（指纹登记帧契约形状）", () => {
+    expect(encodeFrame({ v: 1, type: "e2e_fingerprint", machine: "home-mac", fp: "0123456789abcdef" })).toBe(
+      '{"v":1,"type":"e2e_fingerprint","machine":"home-mac","fp":"0123456789abcdef"}',
+    );
+  });
+
   it("reducer 对 e2e_ack/enc 静默忽略（ws 层消费，不进消息流）", () => {
     const s0 = initialState();
     const s1 = run(
