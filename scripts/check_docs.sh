@@ -27,6 +27,13 @@
 #      ← README.md「当前版本 / 当前 release / 当前稳定版」后的 vX.Y.Z。
 #        取舍说明：本仓 README 的既定写法是「以 CHANGELOG.md 最新版本为准」
 #        （不落具体数字，天然防漂移）——本规则只在 README 真写出数字时才生效。
+#   4. 网关限流档位不变量：relay src/lib.rs 的 GATEWAY_RATE_MAX_FRAMES 与其
+#      const 断言乘数（跨 crate 镜像字面量）
+#      ← crates/web/src/e2e.rs 的 MAX_KEYS_TOTAL 与 crates/core/src/card_session.rs
+#        的 CARD_THROTTLE 毫秒数。relay 不依赖 web/core crate，档位下限不变量
+#        在 relay 里只能字面量钉死——断言乘数 ≠ 事实源提取值、或档位 < 密钥
+#        全表 × 流式帧率 × 断言并发数均判红（v1.42 掐断网关 / v1.44 漏重估，
+#        同型两犯的根因防护；换算口径见 relay GATEWAY_RATE_MAX_FRAMES doc）。
 #
 # 依赖：bash + grep/sed/awk（macOS Bash 3.2 与 GNU 均可，无额外依赖）。
 # CI：.github/workflows/ci.yml 的 docs job；本地：bash scripts/check_docs.sh
@@ -199,11 +206,71 @@ while IFS= read -r numbered; do
 done < <(grep -n '' README.md)
 
 # ---------------------------------------------------------------------------
+# 规则 4：网关限流档位不变量（relay GATEWAY_RATE_MAX_FRAMES ← web/core 事实源）
+# ---------------------------------------------------------------------------
+MAX_KEYS_TOTAL=$(sed -n 's/^pub(crate) const MAX_KEYS_TOTAL: usize = \([0-9][0-9]*\);.*/\1/p' \
+    crates/web/src/e2e.rs | head -n 1)
+if [ -z "$MAX_KEYS_TOTAL" ]; then
+    err "crates/web/src/e2e.rs: 提取不到 MAX_KEYS_TOTAL（pub(crate) const MAX_KEYS_TOTAL: usize = N;）"
+fi
+
+CARD_THROTTLE_MS=$(sed -n 's/^const CARD_THROTTLE: Duration = Duration::from_millis(\([0-9][0-9]*\));.*/\1/p' \
+    crates/core/src/card_session.rs | head -n 1)
+if [ -z "$CARD_THROTTLE_MS" ]; then
+    err "crates/core/src/card_session.rs: 提取不到 CARD_THROTTLE（const CARD_THROTTLE: Duration = Duration::from_millis(N);）"
+fi
+
+GATEWAY_TIER=$(sed -n 's/^const GATEWAY_RATE_MAX_FRAMES: usize = \([0-9][0-9]*\);.*/\1/p' \
+    crates/relay/src/lib.rs | head -n 1)
+if [ -z "$GATEWAY_TIER" ]; then
+    err "crates/relay/src/lib.rs: 提取不到 GATEWAY_RATE_MAX_FRAMES（const GATEWAY_RATE_MAX_FRAMES: usize = N;）"
+fi
+
+# relay const 断言行：`GATEWAY_RATE_MAX_FRAMES >= K * F * C`——K（密钥全表）/
+# F（流式帧率）是从 web/core 镜像来的乘数字面量，C（双并发）是只存在于该行
+# 的建模常数。`|| true`：无匹配时 grep 退出 1，pipefail + set -e 会误杀脚本
+# （「断言行缺失」是漂移，下方单独报错而非直接死）。
+TIER_ASSERT=$(grep -n 'GATEWAY_RATE_MAX_FRAMES >= ' crates/relay/src/lib.rs | head -n 1 || true)
+tier_no=${TIER_ASSERT%%:*}
+tier_line=${TIER_ASSERT#*:}
+tier_mults=$(printf '%s' "$tier_line" | sed -n 's/.*GATEWAY_RATE_MAX_FRAMES >= \([0-9][0-9]*\) \* \([0-9][0-9]*\) \* \([0-9][0-9]*\).*/\1 \2 \3/p')
+if [ -z "$tier_mults" ]; then
+    err "crates/relay/src/lib.rs: 提取不到档位下限 const 断言的三个乘数（GATEWAY_RATE_MAX_FRAMES >= K * F * C）"
+fi
+
+frames_per_window=''
+if [ -n "$CARD_THROTTLE_MS" ] && [ "$CARD_THROTTLE_MS" -gt 0 ]; then
+    # 单流式帧率 = 限流窗口 10s（relay RATE_WINDOW）÷ 节流间隔。整除时精确
+    # （当前 500ms → 20 帧 / 10s）；不整除向下取整（档位下限口径，至多差
+    # 1 帧 × 密钥数）。
+    frames_per_window=$((10000 / CARD_THROTTLE_MS))
+fi
+
+if [ -n "$tier_mults" ]; then
+    key_mult=${tier_mults%% *}
+    rate_mult=${tier_mults#* }
+    rate_mult=${rate_mult%% *}
+    concur_mult=${tier_mults##* }
+    if [ -n "$MAX_KEYS_TOTAL" ] && [ "$key_mult" -ne "$MAX_KEYS_TOTAL" ]; then
+        err "crates/relay/src/lib.rs:$tier_no 档位断言密钥乘数 $key_mult ≠ web 事实源 MAX_KEYS_TOTAL=$MAX_KEYS_TOTAL（crates/web/src/e2e.rs）：$tier_line"
+    fi
+    if [ -n "$frames_per_window" ] && [ "$rate_mult" -ne "$frames_per_window" ]; then
+        err "crates/relay/src/lib.rs:$tier_no 档位断言帧率乘数 $rate_mult ≠ core 事实源换算 10000ms ÷ CARD_THROTTLE=${CARD_THROTTLE_MS}ms = $frames_per_window（crates/core/src/card_session.rs）：$tier_line"
+    fi
+    if [ -n "$MAX_KEYS_TOTAL" ] && [ -n "$frames_per_window" ] && [ -n "$GATEWAY_TIER" ]; then
+        tier_floor=$((MAX_KEYS_TOTAL * frames_per_window * concur_mult))
+        if [ "$GATEWAY_TIER" -lt "$tier_floor" ]; then
+            err "crates/relay/src/lib.rs 网关档 $GATEWAY_TIER < 密钥全表 $MAX_KEYS_TOTAL × 流式帧率 $frames_per_window/10s × 并发 $concur_mult = $tier_floor：档位须重估（推导见 GATEWAY_RATE_MAX_FRAMES doc）"
+        fi
+    fi
+fi
+
+# ---------------------------------------------------------------------------
 # 汇总
 # ---------------------------------------------------------------------------
 if [ "$fail" -gt 0 ]; then
     printf 'docs 单一事实源检查失败：%d 处漂移（修正文档或事实源后重跑）\n' "$fail" >&2
     exit 1
 fi
-printf '✓ docs 单一事实源检查通过（schema v%s / CODE_REVIEW v%s / workspace %s）\n' \
-    "$SCHEMA" "$MAX_REVIEW" "$VERSION"
+printf '✓ docs 单一事实源检查通过（schema v%s / CODE_REVIEW v%s / workspace %s / 网关档 %s ≥ %s×%s×%s）\n' \
+    "$SCHEMA" "$MAX_REVIEW" "$VERSION" "$GATEWAY_TIER" "$MAX_KEYS_TOTAL" "$frames_per_window" "$concur_mult"

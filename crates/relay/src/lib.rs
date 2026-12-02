@@ -162,7 +162,8 @@ const GATEWAY_RATE_MAX_FRAMES: usize = 800;
 // `MAX_KEYS_TOTAL` = 16，`pub(crate)` 且 relay 不依赖该 crate，数值钉死于
 // 此）× 单流式帧率（core `CARD_THROTTLE` 500ms → 20 帧 / 10s）× 双并发
 // 流式 2。web/core 侧上调任一因子（密钥表扩容、节流加速）须同步重估本
-// 档位；测试侧镜像见 `tests::gateway_tier_covers_e2e_key_fanout`。
+// 档位：跨 crate 字面量联动由 scripts/check_docs.sh 规则 4 机读强制（web/core
+// 改值即红），测试侧哨兵见 `tests::gateway_tier_covers_e2e_key_fanout`。
 const _: () = assert!(
     GATEWAY_RATE_MAX_FRAMES >= 16 * 20 * 2,
     "网关档须 ≥ E2E 全表密钥 16 × 单流式帧率 20 × 双并发 2 = 640（联动 web e2e.rs MAX_KEYS_TOTAL 与 core CARD_THROTTLE，推导见 GATEWAY_RATE_MAX_FRAMES 注释）"
@@ -852,8 +853,9 @@ impl RateWindow {
 
 /// 按连接角色选限流档位（每连接入站文本帧的窗口上限，v1.42）：网关连接
 /// 聚合了全部浏览器会话的出站流量，量级远高于用户操作驱动的浏览器连接
-/// （数值推导见 [`RATE_MAX_FRAMES`] / [`GATEWAY_RATE_MAX_FRAMES`]）。
-fn rate_limit_for_role(role: Role) -> usize {
+/// （数值推导见 [`RATE_MAX_FRAMES`] / [`GATEWAY_RATE_MAX_FRAMES`]）。`pub`：
+/// 集成测试直连取真实档位而非镜像数值（调档时测试零改动）。
+pub fn rate_limit_for_role(role: Role) -> usize {
     match role {
         Role::Gateway => GATEWAY_RATE_MAX_FRAMES,
         Role::Browser => RATE_MAX_FRAMES,
@@ -908,9 +910,10 @@ impl OfflineBuffer {
 // Hub 状态机（§4.3）
 // ---------------------------------------------------------------------------
 
-/// 连接角色：决定槽位、认证路径与转发方向。
+/// 连接角色：决定槽位、认证路径与转发方向。`pub`：[`rate_limit_for_role`]
+/// 的参数类型——集成测试直连真实档位需要能构造角色值（消灭测试侧镜像数值）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Role {
+pub enum Role {
     Gateway,
     Browser,
 }
@@ -2847,8 +2850,9 @@ mod tests {
     /// 因子数值在此钉死并与 web e2e.rs `MAX_KEYS_TOTAL` / core
     /// card_session.rs `CARD_THROTTLE` 的注释互链——任一因子上调或本档位
     /// 下调破坏不等式，此测试红；改档位须同步常量推导注释、const 断言与本
-    /// 测试三处 + docs/WEB_DESIGN.md §3.1 + 集成测试
-    /// `e2e_rate_limit_gateway_over_tier_frame` 的镜像常量。
+    /// 测试三处 + docs/WEB_DESIGN.md §3.1 + scripts/check_docs.sh 规则 4
+    /// （集成测试 `e2e_rate_limit_gateway_over_tier_frame` 已直连
+    /// `rate_limit_for_role`，零镜像数值）。
     #[test]
     // 断言条件全部是 const（常量折叠后恒真/恒假是本测试的设计意图——数值
     // 钉死的哨兵，任一因子漂移即红），非失控的恒真断言，故豁免该 lint。

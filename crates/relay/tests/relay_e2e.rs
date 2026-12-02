@@ -24,8 +24,8 @@ use std::time::Duration;
 use ed25519_dalek::{Signer, SigningKey};
 use futures::{SinkExt, StreamExt};
 use imagent_relay::{
-    spawn_relay, GatewayKeys, GatewayTokens, RelayConfig, RelayHandle, DEFAULT_PAIRING_TTL_SECS,
-    DEFAULT_SESSION_TTL_SECS,
+    rate_limit_for_role, spawn_relay, GatewayKeys, GatewayTokens, RelayConfig, RelayHandle, Role,
+    DEFAULT_PAIRING_TTL_SECS, DEFAULT_SESSION_TTL_SECS,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::http::Request;
@@ -1438,10 +1438,11 @@ async fn e2e_security_headers_on_all_responses() {
     handle.wait().await;
 }
 
-/// 场景 8（v1.42 改写：限流按角色分档）：**浏览器连接** 60 帧 / 10s。
-/// 25 帧（≈ 12 次切换会话的量——旧上限 20 下第 21 帧即被 close 1008）不被
-/// 关闭；满 60 帧仍放行；第 61 帧 → rate_limited error + close 1008
-/// "rate limited"（回归：洪泛闸仍在，只是档位上调）。
+/// 场景 8（v1.42 改写：限流按角色分档）：**浏览器连接**按浏览器档
+/// （当前 60 帧 / 10s，直连 `rate_limit_for_role(Role::Browser)` 取真实档位，
+/// 无镜像数值）。25 帧（≈ 12 次切换会话的量——旧上限 20 下第 21 帧即被
+/// close 1008）不被关闭；满档仍放行；超档第 1 帧 → rate_limited error +
+/// close 1008 "rate limited"（回归：洪泛闸仍在，只是档位上调）。
 #[tokio::test]
 async fn e2e_rate_limit_browser_61st_frame() {
     let handle = spawn_test_relay().await;
@@ -1451,6 +1452,7 @@ async fn e2e_rate_limit_browser_61st_frame() {
     hello_handshake(&mut br, USER_TOKEN).await;
     consume_browser_snapshots(&mut br, false, &[]).await; // 网关未连
 
+    let browser_tier = rate_limit_for_role(Role::Browser);
     let frame = |i: usize| Message::text(format!(r#"{{"v":1,"type":"message","text":"{i}"}}"#));
 
     // 25 帧：连接保持（旧上限下第 21 帧即被关）。
@@ -1459,14 +1461,18 @@ async fn e2e_rate_limit_browser_61st_frame() {
     }
     assert_no_frame(&mut br, "浏览器 25 帧不得触发限流").await;
 
-    // 发到满 60 帧（档位内）：仍放行。
-    for i in 25..60 {
+    // 发到满档（档位内）：仍放行。
+    for i in 25..browser_tier {
         br.send(frame(i)).await.unwrap();
     }
-    assert_no_frame(&mut br, "浏览器 60 帧（档位内）不得触发限流").await;
+    assert_no_frame(
+        &mut br,
+        &format!("浏览器 {browser_tier} 帧（档位内）不得触发限流"),
+    )
+    .await;
 
-    // 第 61 帧：error + close 1008 "rate limited"。
-    br.send(frame(60)).await.unwrap();
+    // 超档第 1 帧：error + close 1008 "rate limited"。
+    br.send(frame(browser_tier)).await.unwrap();
     let err = next_text(&mut br).await;
     assert!(
         err.contains(r#""type":"error""#) && err.contains("rate_limited"),
@@ -1480,18 +1486,19 @@ async fn e2e_rate_limit_browser_61st_frame() {
 }
 
 /// 场景 8b（v1.42 分档；v1.44 多标签 E2E 模型下重估）：**网关连接**
-/// `GATEWAY_TIER` 帧 / 10s。网关连接上是全部会话的聚合出站流量——旧版与
-/// 浏览器共用 20 帧 / 10s，真实环境两台设备在线 + 任一任务流式输出（≈ 40
-/// 帧 / 10s）时网关连接在任务开始后 3–8 秒被掐断（v1.42）；v1.44 起每标签
-/// 页一把密钥、单流式最坏 320 帧 / 10s，400 档余量收缩到双并发流式必掐，
-/// 重估上调。25 帧（旧上限下第 21 帧即被关）不被关闭；满档仍放行；
-/// 超档第 1 帧 → close 1008 "rate limited"。
+/// `gateway_tier` 帧 / 10s（直连 `rate_limit_for_role(Role::Gateway)` 取真实
+/// 档位）。网关连接上是全部会话的聚合出站流量——旧版与浏览器共用 20 帧 /
+/// 10s，真实环境两台设备在线 + 任一任务流式输出（≈ 40 帧 / 10s）时网关连接
+/// 在任务开始后 3–8 秒被掐断（v1.42）；v1.44 起每标签页一把密钥、单流式
+/// 最坏 320 帧 / 10s，400 档余量收缩到双并发流式必掐，重估上调。25 帧（旧
+/// 上限下第 21 帧即被关）不被关闭；满档仍放行；超档第 1 帧 → close 1008
+/// "rate limited"。
 #[tokio::test]
 async fn e2e_rate_limit_gateway_over_tier_frame() {
-    // 网关档镜像（lib 的 GATEWAY_RATE_MAX_FRAMES 不 pub，集成测试只能镜像
-    // 数值）：调档时同步此处 + lib 常量推导注释 / const 断言 / 单测
-    // gateway_tier_covers_e2e_key_fanout / docs/WEB_DESIGN.md §3.1。
-    const GATEWAY_TIER: usize = 800;
+    // 网关档直连 lib（rate_limit_for_role pub 化）：无镜像数值，调档时本
+    // 测试零改动。档位下限的跨 crate 数值联动由 lib 的 const 断言 / 单测
+    // gateway_tier_covers_e2e_key_fanout / scripts/check_docs.sh 规则 4 钉死。
+    let gateway_tier = rate_limit_for_role(Role::Gateway);
 
     let handle = spawn_test_relay().await;
     let addr = handle.addr;
@@ -1515,26 +1522,26 @@ async fn e2e_rate_limit_gateway_over_tier_frame() {
     assert_no_frame(&mut gw, "网关 25 帧不得触发限流").await;
 
     // 发到满档（档位内）：仍放行。
-    for i in 25..GATEWAY_TIER {
+    for i in 25..gateway_tier {
         gw.send(frame(i)).await.unwrap();
     }
     assert_no_frame(
         &mut gw,
-        &format!("网关 {GATEWAY_TIER} 帧（档位内）不得触发限流"),
+        &format!("网关 {gateway_tier} 帧（档位内）不得触发限流"),
     )
     .await;
 
-    // 限流是 10s 滑动窗口：前 GATEWAY_TIER 帧必须都还在窗内，下面的边界
+    // 限流是 10s 滑动窗口：前 gateway_tier 帧必须都还在窗内，下面的边界
     // 断言才成立。loopback 上档位+1 个小帧毫秒级发完，留一半窗口作保守余量。
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "测试机过慢：{} 帧发送耗时 {:?}，超过限流窗口一半，边界结论不可信",
-        GATEWAY_TIER + 1,
+        gateway_tier + 1,
         started.elapsed()
     );
 
     // 超档第 1 帧：error + close 1008 "rate limited"。
-    gw.send(frame(GATEWAY_TIER)).await.unwrap();
+    gw.send(frame(gateway_tier)).await.unwrap();
     let err = next_text(&mut gw).await;
     assert!(
         err.contains(r#""type":"error""#) && err.contains("rate_limited"),
