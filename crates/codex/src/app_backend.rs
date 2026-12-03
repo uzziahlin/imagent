@@ -2,11 +2,12 @@
 //!
 //! 与 [`crate::backend::CodexBackend`]（exec 单发版）的关键差异：
 //! - **审批闭环成立**（[`PermissionCapability::FullLoop`]）：app-server 把命令
-//!   执行/文件修改/权限提升/工具输入四类审批作为 **server→client JSON-RPC 请求**
-//!   推来（`item/commandExecution/requestApproval` 等，信封样本见
+//!   执行/文件修改/权限提升三类审批 + `item/tool/requestUserInput` 用户输入
+//!   请求作为 **server→client JSON-RPC 请求**推来（信封样本见
 //!   [`crate::app_server`] 模块注释），本 backend 经注入的 [`ImPermissionHook`]
-//!   走 IM 审批闭环（与 claude-acp 的 `session/request_permission` 同构），
-//!   hook 返回 bool 后按 `decision: accept/decline` 回执；
+//!   走 IM 闭环（与 claude-acp 的 `session/request_permission` 同构）：审批类
+//!   只读回复的 `allow`（accept/decline 回执），requestUserInput 走问题卡链路
+//!   （合成 AUQ 出站，见下）；
 //! - **steering 真实可用**：`_steer` receiver 接 `turn/steer`（exec 版的
 //!   stdin 转写在 app-server 协议下无 stdin 可写，这里走协议方法）；
 //! - **AgentMessageDelta 是真实增量**：v2 协议的 `item/agentMessage/delta`
@@ -20,8 +21,13 @@
 //!
 //! core 的 `AgentChunk` **没有 Ask 变体**——「dispatcher Ask 通道」的实际形态
 //! 是 [`ImPermissionHook`]（`set_im_permission_hook` 注入，[`ImPermissionAsk`]
-//! 携带 `request_id` 路由键，返回 `bool` = allow/deny）。本实现按 ACP 先例走
-//! hook 通道，不新增 chunk 形态。
+//! 携带 `request_id` 路由键）。本实现按 ACP 先例走 hook 通道，不新增 chunk
+//! 形态。v1.47（问题卡泛化方案C 切片 1）：hook 返回完整
+//! [`PermissionReply`]，requestUserInput 且 `params.questions` 可解析成 AUQ
+//! 形态时携带 `questions` 载荷（`tool_name="AskUserQuestion"`）进问题卡
+//! （dispatch 侧护栏仅对该组合绕过审批集过滤），提交的答案经
+//! [`request_user_input_answers`] 回填 `{"answers": {...}}`；解析失败/超限
+//! 降级既有审批卡路径（v1.46 行为，空 answers）。
 //!
 //! ## usage 与 v2 协议差异
 //!
@@ -43,6 +49,7 @@ use std::sync::{Mutex, RwLock};
 
 use async_trait::async_trait;
 use imagent_core::{
+    question::{parse_questions, AnswerEntry, Question, QUESTION_MAX_CHARS, QUESTION_TOOL},
     AgentChunk, Backend, ConvId, CoreError, ImPermissionAsk, ImPermissionHook, LocalSession,
     PermissionCapability, PermissionMode, Result, RoundContext, RunOutcome, SessionId, TodoItem,
     TodoStatus, UsageStats,
@@ -92,6 +99,12 @@ fn approval_policy_for(mode: PermissionMode) -> &'static str {
 
 /// 审批摘要截断（与 claude-acp / socket 闭环同口径：2000 字符）。
 const SUMMARY_MAX_CHARS: usize = 2000;
+
+/// 问题卡出站 input_summary 上限（与 core dispatch/socket.rs `ask_input_cap` 的
+/// AskUserQuestion 档同口径 8000——多题+选项的 AUQ JSON 轻松超 2000）。超长
+/// **截断**会让 JSON 非法 → 网关问题卡解析降级成审批卡（socket 路径真机症状），
+/// 故合成后超限显式判负、降级审批路径（见 [`request_user_input_auq`]）。
+const QUESTION_INPUT_MAX_CHARS: usize = 8000;
 
 /// v1.38 extras 补全：实时模型目录桥闭包类型（与 web 驾驶舱 ModelsContext 的
 /// `ListModelsFn` 同构——bin 装配处直接绑定注入，default/extras 同源）。
@@ -273,7 +286,8 @@ impl CodexAppBackend {
         out
     }
 
-    /// 服务端请求（审批四类）处理：hook Ask → 等用户表态 → 按结果回执。
+    /// 服务端请求（审批三类 + requestUserInput）处理：hook Ask → 等用户表态 →
+    /// 按结果回执。
     async fn handle_server_request(&self, conv_id: &str, req: IncomingRequest) {
         if !is_approval_method(&req.method) {
             // item/tool/call（DynamicToolCall）等未接请求：显式 -32601 失败，
@@ -289,7 +303,7 @@ impl CodexAppBackend {
         let hook = self.hook.read().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(hook) = hook else {
             // B3 fail-closed（对齐 ACP）：hook 未注入（backend 未挂到
-            // Dispatcher）时无 IM 闭环可用，一律拒绝，绝不静默放行。
+            // Dispatcher）时无 IM 闭环可用，一律拒绝/空答案，绝不静默放行。
             warn!(
                 target: "imagent::codex-app",
                 method = %req.method,
@@ -299,18 +313,53 @@ impl CodexAppBackend {
             let _ = req.respond(reply);
             return;
         };
+        // v1.47 问题卡泛化（方案C 切片 1）：requestUserInput 且 questions 可
+        // 解析成 AUQ 形态 → 走问题卡链路（tool_name=AskUserQuestion + questions
+        // 载荷；dispatch 护栏仅对该组合绕过审批集过滤），提交的结构化答案经
+        // [`request_user_input_answers`] 回填 `{"answers": {...}}`。解析失败 /
+        // 超限 → 降级既有审批卡路径（tool_name="input"，allow 回空 answers，
+        // 与 v1.46 行为一致）。
+        if req.method == "item/tool/requestUserInput" {
+            if let Some((input_summary, questions)) = request_user_input_auq(&req.params) {
+                let request_id = format!("codex-app-{}", compact_id(&req.id));
+                let reply = hook(ImPermissionAsk {
+                    conv_id: conv_id.to_string(),
+                    request_id,
+                    tool_name: QUESTION_TOOL.to_string(),
+                    input_summary,
+                    questions: Some(questions),
+                })
+                .await;
+                let answers = request_user_input_answers(&req.params, reply.answers.as_deref());
+                debug!(
+                    target: "imagent::codex-app",
+                    method = %req.method,
+                    answered = answers.as_object().map_or(0, |m| m.len()),
+                    "问题卡答案回填 requestUserInput"
+                );
+                let _ = req.respond(RpcReply::Result(json!({ "answers": answers })));
+                return;
+            }
+            warn!(
+                target: "imagent::codex-app",
+                "requestUserInput 的 questions 缺失/畸形/超限，降级通用审批卡（空 answers）"
+            );
+        }
         let (tool_name, input_summary) = describe_approval(&req.method, &req.params);
         let request_id = format!("codex-app-{}", compact_id(&req.id));
-        let allow = hook(ImPermissionAsk {
+        // 权限类请求只读 allow——结构化答案（Answered）在 dispatch 侧已收敛为
+        // deny 并剥掉 answers 载荷（fail-closed），此处 deny 即 decline。
+        let reply = hook(ImPermissionAsk {
             conv_id: conv_id.to_string(),
             request_id,
             tool_name,
             input_summary,
+            questions: None,
         })
         .await;
-        debug!(target: "imagent::codex-app", method = %req.method, allow, "审批闭环回执");
-        let reply = approval_reply(&req.method, &req.params, allow);
-        let _ = req.respond(reply);
+        debug!(target: "imagent::codex-app", method = %req.method, allow = reply.allow, "审批闭环回执");
+        let reply_frame = approval_reply(&req.method, &req.params, reply.allow);
+        let _ = req.respond(reply_frame);
     }
 }
 
@@ -333,8 +382,10 @@ fn is_approval_method(method: &str) -> bool {
 /// - permissions → `{"permissions": <allow 时请求的 profile 原样回授 | deny 时
 ///   空 profile>, "scope":"turn"}`（空 profile = 不授任何附加权限，即 deny 的
 ///   表达形态——该请求的响应 schema 无 decline 值）；
-/// - requestUserInput → `{"answers": {}}`（批 1 的 bool 通道表达不了选项级
-///   回答，空 answers 让 codex 侧按未答处理；选项级交互属批 2 接线）。
+/// - requestUserInput → `{"answers": {}}`：仅用于**降级路径**（hook 未注入
+///   fail-closed / questions 解析失败走审批卡）。bool 通道表达不了选项级回答，
+///   空 answers 让 codex 侧按未答处理；问题卡链路的带答案回执走
+///   [`request_user_input_answers`]。
 fn approval_reply(method: &str, params: &Value, allow: bool) -> RpcReply {
     match method {
         "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -358,6 +409,95 @@ fn approval_reply(method: &str, params: &Value, allow: bool) -> RpcReply {
             message: format!("imagent codex-app: {other} not implemented"),
         },
     }
+}
+
+/// requestUserInput 的 `params.questions`（codex 形态）→ 问题卡出站原料：
+/// `(AUQ JSON 文本, core Question 列表)`。
+///
+/// 解析直接复用 core 出站协议 [`parse_questions`]（trim / 超长截断 / 题数·选项
+/// 数上限 / 畸形整体判负全继承）——codex 的 `id` 键不在 core Question 模型里，
+/// 转换时自然丢弃（答案回填按题面匹配后另取原始 params 里的 id，见
+/// [`request_user_input_answers`]）。codex 的 options 形状若与 AUQ 不符
+///（0.166 schema 未实证部分）整体判负，调用方降级审批卡。
+///
+/// 返回 `None` = questions 缺失 / 非数组 / 空数组 / 任一题畸形 / 合成 JSON 超出
+/// [`QUESTION_INPUT_MAX_CHARS`]。
+fn request_user_input_auq(params: &Value) -> Option<(String, Vec<Question>)> {
+    let auq = json!({ "questions": params.get("questions")? });
+    let questions = parse_questions(&auq.to_string())?;
+    let input = json!({ "questions": questions });
+    let summary = input.to_string();
+    (summary.chars().count() <= QUESTION_INPUT_MAX_CHARS).then_some((summary, questions))
+}
+
+/// 问题卡提交的结构化答案 → codex requestUserInput 回执的 `answers` map
+///（`handle_server_request` 问题卡分支的回执载荷）。
+///
+/// **键语义 0.166 schema 未实证（决策门 1）**：优先取 codex 题目的 `id`（实测
+/// 样本 `{"id":"q1","header":"H","question":"选哪个？"}` 形态的机器键），id
+/// 缺失 / 非字符串 / 空白回退**题面原文**。匹配：答案条目的题面 == codex 题面
+/// 经 AUQ 出站口径（trim + [`QUESTION_MAX_CHARS`] 截断）后的文本——浏览器
+/// 回传的就是出站渲染的题面。值形态（单答案字符串 / 多答案数组）与 AUQ
+/// updatedInput 约定同形，codex 侧实际读取形态未实证。
+///
+/// 容错（决策门 1 处置）：`entries` 缺失 / questions 不可读 → 空 map（codex
+/// 按未答处理，与 v1.46 行为一致）；未命中任何题目的条目 warn 跳过；重复键
+/// 首个生效；全程不 panic。
+fn request_user_input_answers(params: &Value, entries: Option<&[AnswerEntry]>) -> Value {
+    let mut out = serde_json::Map::new();
+    let Some(entries) = entries else {
+        return Value::Object(out);
+    };
+    let Some(questions) = params.get("questions").and_then(Value::as_array) else {
+        warn!(target: "imagent::codex-app", "回填时 questions 不可读（异常路径），回空 answers");
+        return Value::Object(out);
+    };
+    for q in questions {
+        let Some(obj) = q.as_object() else {
+            continue;
+        };
+        let raw = obj.get("question").and_then(Value::as_str).unwrap_or("");
+        if raw.trim().is_empty() {
+            continue;
+        }
+        // 与出站口径一致：条目题面 = trim + 截断后的文本。
+        let rendered = truncate_chars(raw.trim(), QUESTION_MAX_CHARS);
+        let Some(entry) = entries.iter().find(|e| e.question == rendered) else {
+            continue;
+        };
+        let value = match entry.answers.as_slice() {
+            [one] => Value::String(one.clone()),
+            many => Value::Array(many.iter().map(|s| Value::String(s.clone())).collect()),
+        };
+        let key = match obj.get("id").and_then(Value::as_str) {
+            Some(id) if !id.trim().is_empty() => id.to_string(),
+            _ => raw.to_string(),
+        };
+        if out.contains_key(&key) {
+            warn!(target: "imagent::codex-app", key = %key, "answers 键重复，首个生效（后续跳过）");
+            continue;
+        }
+        out.insert(key, value);
+    }
+    // 未命中任何题目的答案条目：warn 留痕（决策门 1：键语义未实证，形态漂移
+    // 时可从日志发现），不进回执。
+    for e in entries {
+        let matched = questions.iter().any(|q| {
+            q.as_object()
+                .and_then(|o| o.get("question"))
+                .and_then(Value::as_str)
+                .map(|r| truncate_chars(r.trim(), QUESTION_MAX_CHARS) == e.question)
+                .unwrap_or(false)
+        });
+        if !matched {
+            warn!(
+                target: "imagent::codex-app",
+                question = %e.question,
+                "答案条目未命中 requestUserInput 的任何题目（键语义漂移？），跳过"
+            );
+        }
+    }
+    Value::Object(out)
 }
 
 /// 审批卡文案（tool_name 进 core `needs_approval` 匹配 + 审批卡标题；
@@ -1072,7 +1212,29 @@ impl Backend for CodexAppBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imagent_core::{AnswerEntry, PermissionReply};
     use serde_json::json;
+
+    /// hook 测试桩：合成一个 allow/deny 的权限类回复（无答案载荷）。
+    fn allow_reply(allow: bool) -> PermissionReply {
+        PermissionReply {
+            allow,
+            always: false,
+            message: None,
+            raw_text: None,
+            cancelled: false,
+            answers: None,
+        }
+    }
+
+    /// 问题卡答案条目构造。
+    fn entry(question: &str, header: &str, answers: &[&str]) -> AnswerEntry {
+        AnswerEntry {
+            question: question.into(),
+            header: header.into(),
+            answers: answers.iter().map(|s| s.to_string()).collect(),
+        }
+    }
 
     /// 纯解析一块通知序列 → chunks（不含终态收尾，终态单测单独覆盖）。
     fn feed(lines: &[(&str, Value)], st: &mut LoopState) -> Vec<AgentChunk> {
@@ -1463,7 +1625,8 @@ mod tests {
             panic!("应 Result")
         };
         assert_eq!(v["permissions"], json!({}));
-        // requestUserInput：bool 通道限制，空 answers。
+        // requestUserInput：降级路径（解析失败 / hook 未注入）回空 answers；
+        // 问题卡链路的带答案回执走 request_user_input_answers。
         let RpcReply::Result(v) = approval_reply(
             "item/tool/requestUserInput",
             &json!({"questions": []}),
@@ -1480,7 +1643,7 @@ mod tests {
     }
 
     /// 审批 Ask 往返：hook 收到 ImPermissionAsk（含 request_id 路由键与审批
-    /// 卡文案）→ 返回 bool → 回执 decision 与之对应；未注入 hook → fail-closed。
+    /// 卡文案）→ 按回复 allow → 回执 decision 与之对应；未注入 hook → fail-closed。
     #[tokio::test]
     async fn approval_ask_round_trip_via_hook() {
         let backend = CodexAppBackend::new(Some("untrusted"));
@@ -1489,7 +1652,7 @@ mod tests {
         let got_c = got.clone();
         let hook: ImPermissionHook = std::sync::Arc::new(move |ask: ImPermissionAsk| {
             *got_c.lock().unwrap() = Some(ask);
-            Box::pin(async move { true })
+            Box::pin(async move { allow_reply(true) })
         });
         backend.set_im_permission_hook(Some(hook));
         let (req, reply_rx) = IncomingRequest::new(
@@ -1510,10 +1673,12 @@ mod tests {
         assert_eq!(ask.request_id, "codex-app-0");
         assert_eq!(ask.tool_name, "shell");
         assert_eq!(ask.input_summary, "rm -rf /");
+        // 权限类请求不带 questions 载荷（问题卡护栏的判别字段）。
+        assert!(ask.questions.is_none(), "审批类 ask 不应携带 questions");
 
         // deny 路径。
         let deny_hook: ImPermissionHook =
-            std::sync::Arc::new(|_ask| Box::pin(async move { false }));
+            std::sync::Arc::new(|_ask| Box::pin(async move { allow_reply(false) }));
         backend.set_im_permission_hook(Some(deny_hook));
         let (req, reply_rx) = IncomingRequest::new(
             json!(1),
@@ -1547,7 +1712,8 @@ mod tests {
     #[tokio::test]
     async fn unsupported_server_request_gets_error_frame() {
         let backend = CodexAppBackend::new(None);
-        let hook: ImPermissionHook = std::sync::Arc::new(|_ask| Box::pin(async move { true }));
+        let hook: ImPermissionHook =
+            std::sync::Arc::new(|_ask| Box::pin(async move { allow_reply(true) }));
         backend.set_im_permission_hook(Some(hook));
         let (req, reply_rx) =
             IncomingRequest::new(json!(3), "item/tool/call".into(), json!({"tool":"x"}));
@@ -1556,6 +1722,221 @@ mod tests {
             panic!("应 Error 回执")
         };
         assert_eq!(code, -32601);
+    }
+
+    /// v1.47 问题卡链路端到端（codex 侧）：requestUserInput（codex 实测样本
+    /// 形态）→ 合成 AUQ 出站（tool_name=AskUserQuestion + questions 载荷，
+    /// dispatch 护栏的判别条件）→ 问题卡提交的结构化答案 → `{"answers": {…}}`
+    /// 回执（键 = codex 题 id 优先）。
+    #[tokio::test]
+    async fn request_user_input_question_card_via_hook_and_answers_backfill() {
+        let backend = CodexAppBackend::new(Some("untrusted"));
+        let got = std::sync::Arc::new(std::sync::Mutex::new(None::<ImPermissionAsk>));
+        let got_c = got.clone();
+        let entries = vec![
+            entry("要查哪个环境的日志？", "环境", &["生产"]),
+            entry("跑哪些检查？", "", &["单测", "性能回归"]),
+        ];
+        let hook: ImPermissionHook = std::sync::Arc::new(move |ask: ImPermissionAsk| {
+            *got_c.lock().unwrap() = Some(ask);
+            let entries = entries.clone();
+            Box::pin(async move {
+                PermissionReply {
+                    allow: false,
+                    always: false,
+                    message: None,
+                    raw_text: None,
+                    cancelled: false,
+                    answers: Some(entries),
+                }
+            })
+        });
+        backend.set_im_permission_hook(Some(hook));
+        let (req, reply_rx) = IncomingRequest::new(
+            json!(7),
+            "item/tool/requestUserInput".into(),
+            json!({"kind":"tool","threadId":"th","turnId":"t1","itemId":"tool_1",
+            "questions":[
+                {"id":"q1","header":"环境","question":"要查哪个环境的日志？"},
+                {"id":"q2","question":"跑哪些检查？","options":[{"label":"单测"},{"label":"性能回归"}]},
+            ]}),
+        );
+        backend.handle_server_request("conv-1", req).await;
+        let ask = got.lock().unwrap().clone().expect("hook 应被调用");
+        assert_eq!(ask.conv_id, "conv-1");
+        assert_eq!(ask.request_id, "codex-app-7");
+        assert_eq!(
+            ask.tool_name, "AskUserQuestion",
+            "问题卡判定：tool_name 固定 AskUserQuestion"
+        );
+        let qs = ask
+            .questions
+            .expect("应携带 questions 载荷（dispatch 护栏的判别条件）");
+        assert_eq!(qs.len(), 2);
+        assert_eq!(qs[0].header, "环境");
+        assert_eq!(qs[0].question, "要查哪个环境的日志？");
+        assert!(
+            qs[0].options.is_empty(),
+            "无 options 的 codex 题 → 自由输入题"
+        );
+        assert_eq!(qs[1].options.len(), 2, "options 兼容形态逐题带出");
+        // 出站 summary 必须能被网关 parse_questions 解析（问题卡渲染的前提）。
+        assert!(
+            imagent_core::question::parse_questions(&ask.input_summary).is_some(),
+            "出站 summary 应为合法 AUQ JSON: {}",
+            ask.input_summary
+        );
+        let RpcReply::Result(v) = reply_rx.await.expect("回执帧") else {
+            panic!("应 Result 回执")
+        };
+        assert_eq!(
+            v["answers"]["q1"],
+            json!("生产"),
+            "单答案 → 字符串，键 = codex 题 id"
+        );
+        assert_eq!(
+            v["answers"]["q2"],
+            json!(["单测", "性能回归"]),
+            "多答案 → 字符串数组"
+        );
+    }
+
+    /// 答案映射容错（决策门 1）：空/None/questions 不可读 → 空 map；id 缺失 /
+    /// 空白回退题面键；未命中条目跳过；超长题面按出站截断口径命中；全程不
+    /// panic。
+    #[test]
+    fn request_user_input_answers_map_shapes() {
+        let params = json!({"questions": [
+            {"id":"q1","header":"环境","question":"要查哪个环境的日志？"},
+            {"id":"q2","question":"跑哪些检查？"},
+            {"question":"没有 id 的题"},
+            {"id":"  ","question":"空白 id 的题"},
+        ]});
+        let entries = vec![
+            entry("要查哪个环境的日志？", "环境", &["生产"]),
+            entry("跑哪些检查？", "", &["单测", "性能回归"]),
+            entry("没有 id 的题", "", &["自由输入"]),
+            entry("空白 id 的题", "", &["回退题面键"]),
+        ];
+        let v = request_user_input_answers(&params, Some(&entries));
+        assert_eq!(v["q1"], json!("生产"), "单答案 → 字符串，键 = id");
+        assert_eq!(v["q2"], json!(["单测", "性能回归"]), "多答案 → 数组");
+        assert_eq!(v["没有 id 的题"], json!("自由输入"), "id 缺失回退题面");
+        assert_eq!(v["空白 id 的题"], json!("回退题面键"), "空白 id 回退题面");
+
+        // 空 / None / questions 不可读 → 空 map（codex 按未答处理，v1.46 行为）。
+        assert_eq!(request_user_input_answers(&params, None), json!({}));
+        assert_eq!(request_user_input_answers(&params, Some(&[])), json!({}));
+        assert_eq!(
+            request_user_input_answers(&json!({}), Some(&entries)),
+            json!({}),
+            "questions 不可读"
+        );
+        // 未命中任何题目的条目：跳过（warn 留痕），不 panic。
+        let off = vec![entry("别的题", "", &["a"])];
+        assert_eq!(request_user_input_answers(&params, Some(&off)), json!({}));
+        // 畸形条目（question 非字符串）：跳过不 panic。
+        let odd = json!({"questions": [1, {"question": 2}, {"id":"q1","question":"要查哪个环境的日志？"}]});
+        let v = request_user_input_answers(&odd, Some(&entries));
+        assert_eq!(v["q1"], json!("生产"), "畸形题跳过，合法题照常命中");
+        // 超长题面：出站按 4000 截断渲染，回传截断题面仍命中，键取 id。
+        let long = "题".repeat(QUESTION_MAX_CHARS + 5);
+        let p2 = json!({"questions": [{"id":"q9","question": long}]});
+        let e2 = vec![entry(&"题".repeat(QUESTION_MAX_CHARS), "", &["b"])];
+        assert_eq!(
+            request_user_input_answers(&p2, Some(&e2))["q9"],
+            json!("b"),
+            "截断题面命中（键取 id）"
+        );
+    }
+
+    /// 解析降级（护栏边界）：questions 缺失/非数组/空/题目畸形（含 AUQ 外的
+    /// options 形状）→ 走既有审批卡路径（tool_name="input"、无 questions 载荷），
+    /// 回执空 answers——不 panic、不静默放行。
+    #[tokio::test]
+    async fn request_user_input_fallback_when_questions_unparseable() {
+        let backend = CodexAppBackend::new(Some("untrusted"));
+        let got = std::sync::Arc::new(std::sync::Mutex::new(None::<ImPermissionAsk>));
+        let got_c = got.clone();
+        let hook: ImPermissionHook = std::sync::Arc::new(move |ask: ImPermissionAsk| {
+            *got_c.lock().unwrap() = Some(ask);
+            Box::pin(async move { allow_reply(true) })
+        });
+        backend.set_im_permission_hook(Some(hook));
+        let cases = [
+            json!({"command":"x"}),
+            json!({"questions": null}),
+            json!({"questions": "not-an-array"}),
+            json!({"questions": []}),
+            json!({"questions": [{"header":"只有 header"}]}),
+            json!({"questions": [{"question":"Q","options":["AUQ 外形状"]}]}),
+        ];
+        for (i, params) in cases.iter().enumerate() {
+            let (req, reply_rx) = IncomingRequest::new(
+                json!(100 + i),
+                "item/tool/requestUserInput".into(),
+                params.clone(),
+            );
+            backend.handle_server_request("conv-1", req).await;
+            let ask = got.lock().unwrap().clone().expect("hook 应被调用");
+            assert_eq!(ask.tool_name, "input", "{params} 应降级审批卡路径");
+            assert!(
+                ask.questions.is_none(),
+                "{params} 降级不得携带 questions 载荷"
+            );
+            let RpcReply::Result(v) = reply_rx.await.expect("回执帧") else {
+                panic!("应 Result 回执: {params}")
+            };
+            assert_eq!(v["answers"], json!({}), "{params} 降级回空 answers");
+            *got.lock().unwrap() = None;
+        }
+    }
+
+    /// hook 未注入（独立使用）→ requestUserInput fail-closed 回空 answers
+    ///（codex 按未答处理，绝不悬挂服务端）。
+    #[tokio::test]
+    async fn request_user_input_without_hook_fails_closed_empty_answers() {
+        let backend = CodexAppBackend::new(None);
+        let (req, reply_rx) = IncomingRequest::new(
+            json!(8),
+            "item/tool/requestUserInput".into(),
+            json!({"questions": [{"id":"q1","question":"Q"}]}),
+        );
+        backend.handle_server_request("conv-1", req).await;
+        let RpcReply::Result(v) = reply_rx.await.expect("回执帧") else {
+            panic!("应 Result 回执")
+        };
+        assert_eq!(v["answers"], json!({}));
+    }
+
+    /// AUQ 合成判定：codex 实测样本形态可解析；超 8000（不截断出非法 JSON）/
+    /// 缺失 / 空数组 / 畸形 options 形状判负。
+    #[test]
+    fn request_user_input_auq_rejects_overlong_and_malformed() {
+        let big = json!({"questions": [
+            {"id":"a","question":"题".repeat(QUESTION_MAX_CHARS)},
+            {"id":"b","question":"题".repeat(QUESTION_MAX_CHARS)},
+            {"id":"c","question":"题".repeat(QUESTION_MAX_CHARS)},
+        ]});
+        assert!(request_user_input_auq(&big).is_none(), "合成超限判负");
+        assert!(
+            request_user_input_auq(&json!({})).is_none(),
+            "questions 缺失"
+        );
+        assert!(request_user_input_auq(&json!({"questions": null})).is_none());
+        assert!(request_user_input_auq(&json!({"questions": "x"})).is_none());
+        assert!(request_user_input_auq(&json!({"questions": []})).is_none());
+        assert!(
+            request_user_input_auq(&json!({"questions": [{"question":"Q","options":["a"]}]}))
+                .is_none(),
+            "AUQ 外的 options 形状判负（降级审批卡）"
+        );
+        let ok = json!({"questions": [{"id":"q1","header":"H","question":"选哪个？"}]});
+        let (summary, qs) = request_user_input_auq(&ok).expect("codex 样本形态应可解析");
+        assert!(summary.starts_with(r#"{"questions":"#));
+        assert_eq!(qs.len(), 1);
+        assert_eq!(qs[0].question, "选哪个？");
+        assert_eq!(qs[0].header, "H");
     }
 
     /// 审批卡文案与截断。

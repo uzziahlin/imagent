@@ -1431,14 +1431,19 @@ async fn permission_outcome(
                 2000,
             );
             let request_id = format!("acp-{}", request.tool_call.tool_call_id);
-            let allow = hook(ImPermissionAsk {
+            // v1.47：hook 返回完整 PermissionReply。ACP 只有权限语义，只读
+            // `allow`——结构化答案（Answered，问题卡提交）对权限请求恒 deny
+            //（dispatch 侧已收敛并剥掉 answers 载荷，此处 allow=false 即 reject，
+            // 语义与 bool 时代逐字节一致）。
+            let reply = hook(ImPermissionAsk {
                 conv_id: conv.to_string(),
                 request_id,
                 tool_name,
                 input_summary,
+                questions: None,
             })
             .await;
-            if allow {
+            if reply.allow {
                 allow_outcome(&request.options)
             } else {
                 // 用户拒绝 / 超时 deny（hook 内部已收敛 pending 与询问卡）。
@@ -1501,6 +1506,7 @@ mod tests {
         ToolCall, ToolCallId, ToolCallUpdate, ToolCallUpdateFields,
     };
     use agent_client_protocol::{Agent, Channel};
+    use imagent_core::PermissionReply;
     use std::time::Duration;
 
     /// v1.38 P1-a：测试 ctx 快捷口（默认形态：空工具白名单 / 无模型覆盖；特殊
@@ -2062,10 +2068,19 @@ mod tests {
 
         let allow_hook: ImPermissionHook = Arc::new(|ask| {
             Box::pin(async move {
-                // 映射检查：title 首 token → tool_name，request_id 带 acp- 前缀。
+                // 映射检查：title 首 token → tool_name，request_id 带 acp- 前缀；
+                // 权限类 ask 无 questions 载荷（问题卡护栏判别字段）。
                 assert_eq!(ask.tool_name, "Read");
                 assert!(ask.request_id.starts_with("acp-"));
-                true
+                assert!(ask.questions.is_none());
+                PermissionReply {
+                    allow: true,
+                    always: false,
+                    message: None,
+                    raw_text: None,
+                    cancelled: false,
+                    answers: None,
+                }
             })
         });
         match permission_outcome(&request, "c", &mode, Some(&allow_hook)).await {
@@ -2075,7 +2090,18 @@ mod tests {
             _ => panic!("hook allow 应选中 allow 选项"),
         }
 
-        let deny_hook: ImPermissionHook = Arc::new(|_| Box::pin(async move { false }));
+        let deny_hook: ImPermissionHook = Arc::new(|_| {
+            Box::pin(async move {
+                PermissionReply {
+                    allow: false,
+                    always: false,
+                    message: None,
+                    raw_text: None,
+                    cancelled: false,
+                    answers: None,
+                }
+            })
+        });
         match permission_outcome(&request, "c", &mode, Some(&deny_hook)).await {
             RequestPermissionOutcome::Selected(sel) => {
                 assert_eq!(sel.option_id.0.as_ref(), "reject", "hook 拒绝应选 reject")
@@ -2378,17 +2404,32 @@ mod tests {
                 .await;
         });
 
-        // 审批 hook：等闸门放行才回答（true = 放行）。watch::Receiver 可 Clone，
+        // 审批 hook：等闸门放行才回答（allow = 放行）。watch::Receiver 可 Clone，
         // hook（Fn）每次调用持自己的克隆。
         let hook: ImPermissionHook = Arc::new(move |_ask| {
             let mut rx = release_for_hook.clone();
             Box::pin(async move {
                 while !*rx.borrow_and_update() {
                     if rx.changed().await.is_err() {
-                        return false; // 发送端全丢（测试异常）：deny 兜底
+                        // 发送端全丢（测试异常）：deny 兜底
+                        return PermissionReply {
+                            allow: false,
+                            always: false,
+                            message: None,
+                            raw_text: None,
+                            cancelled: false,
+                            answers: None,
+                        };
                     }
                 }
-                true
+                PermissionReply {
+                    allow: true,
+                    always: false,
+                    message: None,
+                    raw_text: None,
+                    cancelled: false,
+                    answers: None,
+                }
             })
         });
         let backend = AcpBackend::with_permission_mode(PermissionMode::Ask);

@@ -76,13 +76,30 @@ pub struct ImPermissionAsk {
     pub tool_name: String,
     /// 工具输入摘要（审批卡正文，调用方负责截断）。
     pub input_summary: String,
+    /// v1.47 问题卡泛化（方案C 切片 1）：结构化问题载荷（AUQ 形态，
+    /// [`crate::question::Question`]）。仅 codex `item/tool/requestUserInput`
+    /// （合成 AUQ 出站）填充；`None` = 权限类请求，照旧走审批流。与
+    /// `tool_name == [`crate::question::QUESTION_TOOL`]` **双条件绑定**构成
+    /// dispatcher 侧问题卡护栏（`build_im_permission_hook`：仅该组合绕过审批集
+    /// 过滤与会话 allow-set）——权限类请求无 questions 载荷，借道无效。
+    pub questions: Option<Vec<crate::question::Question>>,
 }
 
-/// IM 审批回调：返回 `true` = 放行（选 allow 类选项），`false` = 拒绝/超时（deny）。
-/// dispatcher 注入（复用 PermissionRouter + platform 发卡），backend 在权限请求
-/// 到达时调用并阻塞等待用户表态。
-pub type ImPermissionHook =
-    Arc<dyn Fn(ImPermissionAsk) -> futures::future::BoxFuture<'static, bool> + Send + Sync>;
+/// IM 审批回调：返回用户的完整表态 [`crate::permission::PermissionReply`]——
+/// `allow=true` 放行；结构化答案（`answers`，问题卡提交）仅提问类请求
+///（[`ImPermissionAsk::questions`] 非 None）有语义，后端适配层据此回填
+/// （codex requestUserInput → `{"answers": {...}}`）。权限类请求只读 `allow`：
+/// dispatcher 侧已把 Answered（答案不带放行）收敛为 deny 并剥掉 answers 载荷
+///（fail-closed，见 `build_im_permission_hook`），后端不必自行防御。
+/// dispatcher 注入（复用 PermissionRouter + platform 发卡），backend 在权限/
+/// 提问请求到达时调用并阻塞等待用户表态。
+pub type ImPermissionHook = Arc<
+    dyn Fn(
+            ImPermissionAsk,
+        ) -> futures::future::BoxFuture<'static, crate::permission::PermissionReply>
+        + Send
+        + Sync,
+>;
 
 /// per-conv 引擎覆盖键前缀（批 A/2 多引擎 Dispatcher）：`/backend` 命令写入，
 /// [`Dispatcher::resolve_backend`](crate::dispatch::Dispatcher) 在 run 入口解析。

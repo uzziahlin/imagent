@@ -258,8 +258,10 @@ pub fn parse_answer_text(text: &str) -> Option<Vec<AnswerEntry>> {
 }
 
 /// 按工具 input 里 `questions` 的顺序拼出 `updatedInput.answers`：逐题找
-/// `question` 与条目**精确相等**的答案（两侧都比较 trim 后的题面；键用 input
-/// 里的题面**原文**）。该题答案恰 1 项 → 字符串，≥2 项 → 字符串数组。
+/// `question` 与条目**精确相等**的答案（两侧都比较 trim + 截断到
+/// [`QUESTION_MAX_CHARS`] 后的题面——出站对超长题面截断渲染，浏览器回传的
+/// 是截断版，匹配口径必须与出站一致，否则"已回答"静默降级"拒绝+文本"；
+/// 键用 input 里的题面**原文**）。该题答案恰 1 项 → 字符串，≥2 项 → 字符串数组。
 ///
 /// 返回保序的键值对（序 = `input.questions` 的顺序，同一原文键只出一次）。
 /// 至少命中一题才返回 `Some`；没命中、`entries` 为 `None`、input 不是对象或
@@ -280,7 +282,10 @@ pub fn updated_input_answers(
         else {
             continue;
         };
-        let Some(entry) = entries.iter().find(|e| e.question == raw.trim()) else {
+        let Some(entry) = entries
+            .iter()
+            .find(|e| e.question == truncate_chars(raw.trim(), QUESTION_MAX_CHARS))
+        else {
             continue;
         };
         if out.iter().any(|(k, _)| k == raw) {
@@ -798,6 +803,33 @@ mod tests {
                 (" Q ".to_string(), Value::String("a".to_string())),
             ]),
             "原文不同的题各自成键"
+        );
+    }
+
+    /// D2（v1.47 顺车）：出站对超长题面**截断**（`parse_questions` 口径），
+    /// 浏览器提交的 `question` 是截断版——匹配按**截断后**比较仍命中（修复前
+    /// 按原文匹配必失，"已回答"静默降级"拒绝+文本"）；键仍写 input 原文。
+    #[test]
+    fn updated_input_answers_matches_truncated_question_key_keeps_original() {
+        let original = format!("{}超长尾部", "题".repeat(QUESTION_MAX_CHARS));
+        let input = json!({"questions": [{"question": original}]});
+        let entries = vec![entry(&"题".repeat(QUESTION_MAX_CHARS), "", &["a"])];
+        let got = updated_input_answers(&input, Some(&entries)).expect("截断题面应命中");
+        assert_eq!(
+            got,
+            vec![(original.clone(), Value::String("a".to_string()))],
+            "键 = input 原文（未截断的完整题面）"
+        );
+        assert_eq!(got[0].0.chars().count(), QUESTION_MAX_CHARS + 4);
+        // 恰好等于上限不截断：原样命中（边界不变）。
+        let exact = json!({"questions": [{"question": "q".repeat(QUESTION_MAX_CHARS)}]});
+        let entries = vec![entry(&"q".repeat(QUESTION_MAX_CHARS), "", &["b"])];
+        assert_eq!(
+            updated_input_answers(&exact, Some(&entries)),
+            Some(vec![(
+                "q".repeat(QUESTION_MAX_CHARS),
+                Value::String("b".to_string())
+            )])
         );
     }
 

@@ -11120,3 +11120,215 @@ async fn permission_socket_reply_carries_structured_answers() {
     let _ = std::fs::remove_dir_all(&dir);
     drop_db(ctx.db).await;
 }
+
+// ------------------------------------------------------------------
+// v1.47（方案C 切片 1）：ImPermissionHook 问题卡护栏（build_im_permission_hook）。
+//
+// 护栏判定：**提问类请求** = `tool_name == QUESTION_TOOL && questions 载荷非空`
+// （仅 codex `item/tool/requestUserInput` 合成 AUQ 后满足）——绕过审批集过滤与
+// 会话 allow-set 直接进问题卡（"审批集外放行"会让问题卡静默失效回空 answers）。
+// 权限类请求（questions=None）借道无效，照旧走审批流；其回复里的 Answered
+//（结构化答案）收敛为 deny 并剥掉 answers 载荷（fail-closed，防后端适配层在
+// 权限分支误读答案——重构风险点测试锚）。
+// ------------------------------------------------------------------
+
+/// hook 测试用 dispatcher：审批集可配；审批等待预算收窄（路由异常时快速失败
+/// 而非挂满 300s）。
+async fn build_hook_disp(
+    approval_tools: Vec<String>,
+) -> (
+    Arc<Dispatcher>,
+    InboxHandle,
+    CounterHandle,
+    std::path::PathBuf,
+) {
+    let auth = Auth::new(vec!["u1".into()]);
+    let (plat, inbox, send_count) = MockPlatform::new();
+    let (back, _calls, _prompts, _order) = MockBackend::new();
+    let (store, db) = tmp_store().await;
+    let admins = auth.snapshot();
+    let disp = Arc::new(Dispatcher::new(
+        Arc::new(plat),
+        Arc::new(back),
+        store,
+        auth,
+        std::path::PathBuf::from("/tmp/imagent-test-ws"),
+        vec!["Read".into()],
+        PermissionMode::Off,
+        TaskBudgets {
+            permission_ask_timeout: Duration::from_secs(2),
+            ..test_budgets()
+        },
+        CotDetail::Brief,
+        admins,
+    ));
+    disp.set_approval_tools(approval_tools);
+    (disp, inbox, send_count, db)
+}
+
+/// hook 测试用 AUQ 形态 ask（codex requestUserInput 合成后的形状）。
+fn question_ask(conv: &str, request_id: &str) -> crate::backend::ImPermissionAsk {
+    crate::backend::ImPermissionAsk {
+        conv_id: conv.into(),
+        request_id: request_id.into(),
+        tool_name: crate::question::QUESTION_TOOL.into(),
+        input_summary: r#"{"questions":[{"header":"环境","question":"要查哪个环境的日志？","multiSelect":false,"options":[{"label":"生产","description":""}]}]}"#.into(),
+        questions: Some(vec![crate::question::Question {
+            header: "环境".into(),
+            question: "要查哪个环境的日志？".into(),
+            multi_select: false,
+            options: vec![crate::question::QuestionOption {
+                label: "生产".into(),
+                description: String::new(),
+            }],
+        }]),
+    }
+}
+
+/// hook 测试用权限类 ask（无 questions 载荷——护栏判别的反面）。
+fn permission_ask(conv: &str, request_id: &str, tool: &str) -> crate::backend::ImPermissionAsk {
+    crate::backend::ImPermissionAsk {
+        conv_id: conv.into(),
+        request_id: request_id.into(),
+        tool_name: tool.into(),
+        input_summary: "rm -rf /".into(),
+        questions: None,
+    }
+}
+
+/// 等 hook 把 pending 登记上（护栏缺失时 has_pending 恒 false）。
+async fn wait_hook_pending(disp: &Dispatcher, conv: &str) -> bool {
+    for _ in 0..100 {
+        if disp.router().has_pending(conv).await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
+/// 问题卡 ask 绕过审批集过滤（审批集不含 AskUserQuestion 仍登记 pending），
+/// 结构化答案原样返回（codex 回填 requestUserInput 的载荷通道）。
+#[tokio::test]
+async fn im_permission_hook_question_card_bypasses_approval_filter() {
+    let _g = SERIAL.lock().await;
+    let (disp, _inbox, _send, db) = build_hook_disp(vec!["Bash".into()]).await;
+    let hook = disp.build_im_permission_hook();
+    let waiter = tokio::spawn(async move { hook(question_ask("c-hook-q", "codex-app-q1")).await });
+    assert!(
+        wait_hook_pending(&disp, "c-hook-q").await,
+        "问题卡 ask 应绕过审批集过滤并登记 pending（护栏缺失时这里直接放行回 allow）"
+    );
+    // 模拟问题卡提交结构化答案 → route 按 request_id 精确命中。
+    let entries = vec![crate::question::AnswerEntry {
+        question: "要查哪个环境的日志？".into(),
+        header: "环境".into(),
+        answers: vec!["生产".into()],
+    }];
+    let routed = disp
+        .router()
+        .route(
+            "c-hook-q",
+            Some("codex-app-q1"),
+            None,
+            parse_reply(&crate::question::encode_answer_text(&entries)),
+        )
+        .await;
+    assert!(routed.is_some(), "结构化答案应路由到问题卡 pending");
+    let reply = waiter.await.expect("hook 不 panic");
+    assert!(!reply.allow, "问题卡答案 allow 恒 false");
+    assert_eq!(
+        reply.answers.as_deref(),
+        Some(entries.as_slice()),
+        "提问类回复原样返回（answers 载荷供 codex 回填）"
+    );
+    drop_db(db).await;
+}
+
+/// 权限类 ask 不借道：审批集内仍走审批（Answered 回复收敛为 deny + 剥
+/// answers），审批集外照旧直接放行且不登记 pending。
+#[tokio::test]
+async fn im_permission_hook_permission_ask_still_filtered_and_answers_collapsed() {
+    let _g = SERIAL.lock().await;
+    let (disp, _inbox, _send, db) = build_hook_disp(vec!["Bash".into()]).await;
+    let hook = disp.build_im_permission_hook();
+
+    // ① 审批集内权限类 ask → 登记审批 pending（走审批流，非问题卡直通）。
+    let waiter = tokio::spawn({
+        let hook = hook.clone();
+        async move { hook(permission_ask("c-hook-p", "codex-app-p1", "Bash")).await }
+    });
+    assert!(
+        wait_hook_pending(&disp, "c-hook-p").await,
+        "审批集内权限类仍走审批流"
+    );
+    // 模拟「问题卡式」回复路由到权限 pending（正常不应发生；必须 fail-closed）。
+    let entries = vec![crate::question::AnswerEntry {
+        question: "要查哪个环境的日志？".into(),
+        header: "环境".into(),
+        answers: vec!["生产".into()],
+    }];
+    let routed = disp
+        .router()
+        .route(
+            "c-hook-p",
+            Some("codex-app-p1"),
+            None,
+            parse_reply(&crate::question::encode_answer_text(&entries)),
+        )
+        .await;
+    assert!(routed.is_some());
+    let reply = waiter.await.expect("hook 不 panic");
+    assert!(
+        !reply.allow,
+        "权限类回复 Answered → deny 收敛（fail-closed）"
+    );
+    assert!(
+        reply.answers.is_none(),
+        "权限类回复的 answers 载荷必须剥除（防后端适配层误读）"
+    );
+
+    // ② 审批集外权限类 ask → 直接放行（既有语义保持），不登记 pending。
+    let reply = hook(permission_ask("c-hook-p", "codex-app-p2", "Write")).await;
+    assert!(reply.allow, "审批集外权限类照旧直接放行");
+    assert!(reply.answers.is_none());
+    assert!(
+        !disp.router().has_pending("c-hook-p").await,
+        "放行路径不登记 pending"
+    );
+    drop_db(db).await;
+}
+
+/// 提问类 ask 不消费会话 allow-set（"始终允许"语义不适用于提问——自动放行
+/// 等于回空答案）；权限类 ask 的 allow-set 短路保持不变。系统取消（cancel）
+/// 对问题卡回复 = deny + cancelled。
+#[tokio::test]
+async fn im_permission_hook_question_card_ignores_session_allow_set() {
+    let _g = SERIAL.lock().await;
+    let (disp, _inbox, _send, db) = build_hook_disp(vec!["Bash".into()]).await;
+    let hook = disp.build_im_permission_hook();
+    disp.router()
+        .allow_always("c-hook-s", "AskUserQuestion")
+        .await;
+    disp.router().allow_always("c-hook-s", "Bash").await;
+
+    // ① 权限类 Bash：allow-set 命中 → 直接放行（既有语义保持）。
+    let reply = hook(permission_ask("c-hook-s", "codex-app-s0", "Bash")).await;
+    assert!(reply.allow, "allow-set 短路对权限类保持不变");
+
+    // ② 问题卡 ask：allow-set 已含 AskUserQuestion 仍登记 pending（不消费）。
+    let waiter = tokio::spawn(async move { hook(question_ask("c-hook-s", "codex-app-s1")).await });
+    assert!(
+        wait_hook_pending(&disp, "c-hook-s").await,
+        "提问类不消费 allow-set，问题卡照常进卡"
+    );
+    // 系统取消（/stop / 超时同款收敛路径）：deny + cancelled，无 answers。
+    disp.router().cancel("c-hook-s", "codex-app-s1").await;
+    let reply = waiter.await.expect("hook 不 panic");
+    assert!(
+        !reply.allow && reply.cancelled,
+        "系统取消收敛为 deny + cancelled"
+    );
+    assert!(reply.answers.is_none());
+    drop_db(db).await;
+}

@@ -190,6 +190,34 @@ fn backend_failure_reply(backend_name: &str) -> String {
     )
 }
 
+/// [`Dispatcher::build_im_permission_hook`] 早退回复：直接放行（审批集外 /
+/// 会话 allow-set 命中）。无 message / 无答案——与旧 bool `true` 返回的
+/// 信息面一致。
+fn hook_auto_allow_reply() -> PermissionReply {
+    PermissionReply {
+        allow: true,
+        always: false,
+        message: None,
+        raw_text: None,
+        cancelled: false,
+        answers: None,
+    }
+}
+
+/// [`Dispatcher::build_im_permission_hook`] 系统收敛回复（发卡失败 / 回复路由
+/// 失效 / 等待超时）：deny + cancelled（非用户答复，与 router.cancel 的系统
+/// 收敛语义一致）；无 answers。旧 bool 通道只回 `false`，此处仅补结构化形态。
+fn hook_system_deny_reply() -> PermissionReply {
+    PermissionReply {
+        allow: false,
+        always: false,
+        message: None,
+        raw_text: None,
+        cancelled: true,
+        answers: None,
+    }
+}
+
 /// B1 能力门：best-effort 平台调用前查 [`PlatformCaps`]，平台未声明该能力则
 /// 返回 false（调用方跳过）。**行为不变**——过此门的族 default 本就是 no-op
 /// （ASK 收敛族 / REACTIONS / TYPING / URGENT_TEXT），跳过只省一次注定无效的
@@ -1640,6 +1668,14 @@ impl Dispatcher {
     /// `handle_permission_kind_socket` 同一套语义（审批集过滤 → register →
     /// send_permission_ask → permission_ask_timeout 等待 → 超时/失败 deny），
     /// 只是回复走内存回调而非 socket 写回。
+    ///
+    /// v1.47 问题卡泛化（方案C 切片 1）：**提问类请求**（`tool_name ==
+    /// QUESTION_TOOL` 且 `questions` 载荷非空——仅 codex requestUserInput 合成
+    /// AUQ 后满足）绕过审批集过滤与会话 allow-set 直接进问题卡——它不是权限
+    /// 请求，「审批集外放行」会让问题卡静默失效（回空 answers）；护栏双条件
+    /// 绑定，权限类请求（无 questions 载荷）借道无效，仍走下方审批流（防权限
+    /// 请求搭问题卡的车绕过审批）。提问类回复原样返回（answers 载荷供 codex
+    /// 回填）；权限类回复把 Answered 收敛为 deny 并剥掉 answers（fail-closed）。
     fn build_im_permission_hook(&self) -> crate::backend::ImPermissionHook {
         let platform = self.platform.clone();
         let router = self.router.clone();
@@ -1658,8 +1694,16 @@ impl Dispatcher {
             let store = store.clone();
             let conv_states = conv_states.clone();
             Box::pin(async move {
+                // v1.47 问题卡护栏（方案C 切片 1）：仅「提问类请求」（codex
+                // requestUserInput 合成 AUQ：tool_name==QUESTION_TOOL 且带
+                // questions 载荷）绕过审批集过滤与会话 allow-set。双条件绑定，
+                // 权限类请求（questions=None）不得借道——照旧走下方审批流。
+                let is_question_card =
+                    ask.tool_name == crate::question::QUESTION_TOOL && ask.questions.is_some();
                 // 审批集外直接放行（空集 = 全部过审），与 socket 路径口径一致。
-                if !crate::permission::needs_approval(&approval_tools.read(), &ask.tool_name) {
+                if !is_question_card
+                    && !crate::permission::needs_approval(&approval_tools.read(), &ask.tool_name)
+                {
                     info!(
                         target: "imagent::core",
                         conv_id = %ask.conv_id,
@@ -1670,13 +1714,15 @@ impl Dispatcher {
                         .permission_decisions
                         .with_label_values(&["allow"])
                         .inc();
-                    return true;
+                    return hook_auto_allow_reply();
                 }
                 // D-记忆：该 conv 已「始终允许」此工具 → 跳过 IM 审批直接放行
-                //（连续 N 次同工具不再每条进 IM）。
-                if router
-                    .is_session_allowed(&ask.conv_id, &ask.tool_name)
-                    .await
+                //（连续 N 次同工具不再每条进 IM）。提问类请求不消费 allow-set
+                //（「始终允许」语义不适用于提问——自动放行等于回空答案）。
+                if !is_question_card
+                    && router
+                        .is_session_allowed(&ask.conv_id, &ask.tool_name)
+                        .await
                 {
                     info!(
                         target: "imagent::core",
@@ -1688,7 +1734,7 @@ impl Dispatcher {
                         .permission_decisions
                         .with_label_values(&["allow"])
                         .inc();
-                    return true;
+                    return hook_auto_allow_reply();
                 }
                 let conv = ConvId(ask.conv_id.clone());
                 // P2（v13）：发起者锚定——无在飞轮次记录（compact 自动轮等边缘
@@ -1742,7 +1788,7 @@ impl Dispatcher {
                             .permission_decisions
                             .with_label_values(&["dropped"])
                             .inc();
-                        return false;
+                        return hook_system_deny_reply();
                     }
                 };
                 router
@@ -1773,7 +1819,16 @@ impl Dispatcher {
                             .permission_decisions
                             .with_label_values(&[if r.allow { "allow" } else { "deny" }])
                             .inc();
-                        r.allow
+                        // v1.47：权限类请求的回复收敛——Answered（问题卡结构化答案）
+                        // 对权限语义恒 deny（allow 恒 false 已保证），显式剥掉
+                        // answers 载荷，杜绝后端适配层在权限分支误读答案（重构
+                        // 风险点钉死，测试锚见 im_permission_hook_* 用例）；提问类
+                        // 请求原样返回（answers 载荷供 codex 回填 requestUserInput）。
+                        if is_question_card {
+                            r
+                        } else {
+                            PermissionReply { answers: None, ..r }
+                        }
                     }
                     AskWaitOutcome::Dropped => {
                         router.cancel(&ask.conv_id, &ask.request_id).await;
@@ -1781,7 +1836,7 @@ impl Dispatcher {
                             .permission_decisions
                             .with_label_values(&["dropped"])
                             .inc();
-                        false
+                        hook_system_deny_reply()
                     }
                     AskWaitOutcome::TimedOut => {
                         router.cancel(&ask.conv_id, &ask.request_id).await;
@@ -1832,7 +1887,7 @@ impl Dispatcher {
                                 "append_audit(permission_decision timeout) 失败"
                             );
                         }
-                        false
+                        hook_system_deny_reply()
                     }
                 }
             })
