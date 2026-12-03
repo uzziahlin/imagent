@@ -2262,10 +2262,11 @@ mod tests {
         };
         // 等 mock 收到 turn/start（turn 在飞）再发中断信号——与真实 /stop 时
         // 序一致；即便信号早于事件循环启动，watch 保留版本也会首轮触发。
-        // （预算 30s，与 app_server 同类用例一致：断言的是中断时序逻辑而非快慢，
+        // （预算 90s，与 app_server 同类用例一致：断言的是中断时序逻辑而非快慢，
         // 预算只防悬挂。15s 在 CI 的 2 核 runner 上全量并行时偶发不够——v1.42.1
-        // 的 Release 流程就栽在这里。）
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // 的 Release 流程就栽在这里；v1.47 又栽一次（30s 在 I3 批新增大量测试
+        // 拉长并行负载后仍偶发不够）——三倍上调并同步 run_handle 预算。）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
             let logged = std::fs::read_to_string(&log).unwrap_or_default();
             if logged.contains("\"method\":\"turn/start\"") {
@@ -2279,7 +2280,7 @@ mod tests {
         }
         backend.interrupt_run(&ConvId("conv-1".into())).await;
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(25), run_handle)
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(75), run_handle)
             .await
             .expect("run 应在预算内自然结束（而非悬挂至超时）")
             .expect("run task join")
