@@ -2,6 +2,23 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.46.0] — 2026-12-03
+
+> MSRV 升级 1.88→1.100（还清安全债）：4 条 audit ignore 减至 2 条（2 条解除、2 条带完整留痕），11 crate 全量在新工具链下测试通过。
+
+### Changed
+- **MSRV 1.88→1.100**：rust-toolchain.toml pin、Cargo.toml rust-version、CI 六处 toolchain 同步（pin==MSRV==rust-version 哲学延续；msrv job 按新口径调整）。14 处 clippy 机械修复（is_multiple_of / values_mut / sort_by_key / cloned_ref_to_slice_refs 等，1.100 新 lint）
+- **audit ignore 4 条 → 2 条**：
+  - ✅ 解除 **RUSTSEC-2026-0459**（libsqlite3-sys bundled SQLite）：rusqlite 0.40→0.43（libsqlite3-sys 0.40.0 ≥ 0.39；store 无 API 适配成本）
+  - ✅ 解除 **RUSTSEC-2023-0071**（rsa Marvin Attack）：superboring 0.1.13→0.1.18（rsa 链更新至 0.10.0）
+  - 📌 保留 **RUSTSEC-2026-0387**（crypto-bigint timing）：superboring 0.1.18 已使 crypto-bigint 0.7.11 进树，但残余 0.5.5 仍经 p256 0.13 ← jwt-simple 0.12 ← web-push 0.11.0（上游未放宽约束，crates.io 2026-12-03 实查）；VAPID 为本机 ES256 签名，计时面极小——web-push 出新版即解
+  - 📌 保留 **RUSTSEC-2026-0620**（curve25519-dalek AVX-512）：只影响 nightly+CPU 探测启用 AVX-512 后端的构建，本仓全部产物 stable 构建不受影响；彻底修复需 dalek 链跨大版本（curve25519-dalek 5.1 + ed25519-dalek 3 + x25519-dalek 3，触端到端加密与签名验签代码），单独批次
+- ilink：ecb crate 依赖移除（零引用残留清理），AES-128-ECB 手写逐块实现不变（仅分块惯用法现代化）
+- 文档：CLAUDE.md crate 计数漂移修正（8→11）、README 版本口径同步
+
+### 兼容性
+- MSRV 1.100：从源码编译本仓需要 rustc ≥1.100（precompiled Release 产物用户不受影响）；依赖树 rsa/libsqlite3-sys 版本变更见上
+
 ## [1.45.4] — 2026-12-03
 
 > 方案C 密钥指纹定向路由——驾驶舱多标签 E2E 投递从「会话内广播 + 逐把试解」升级为「按密钥指纹定向」，N×M 平方扇出收敛为 N×1，每标签恰好收到自己的密文。
