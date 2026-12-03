@@ -2,6 +2,25 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.47.0] — 2026-12-03
+
+> 问题卡跨后端泛化（方案C 切片 1）——codex 后端的用户提问首次接入驾驶舱问题卡；附 D2 超长题面匹配修复。
+
+### Added
+- **codex `requestUserInput` 接入问题卡**：codex app-server 的 `item/tool/requestUserInput` 请求在 questions 可解析为 AUQ 形态时合成问题卡出站（复用 core `parse_questions` 协议，SPA/飞书零改动），用户提交的答案回填 `{"answers": {...}}` 给 codex 的 await 点；解析失败/超限（合成后 >8000 字符判负而非截断出非法 JSON）降级既有审批卡路径（v1.46 行为）
+- **答案通道**：`ImPermissionHook` 返回类型 bool → 完整 `PermissionReply`——结构化答案（问题卡提交）仅提问类请求有语义，后端适配层（codex）据此回填
+- codex 单测 ×7（端到端问答回环/answers 容错解析六种畸形/fail-safe 降级/hook 未注入 fail-closed/超限判负）+ core dispatch 护栏端到端 ×3 + D2 单测 ×1
+
+### Fixed
+- **D2：超长题面"已回答"静默降级"拒绝+文本"**——出站对题面截断渲染而入站按原文匹配必失；`updated_input_answers` 匹配口径改为截断后比较、键仍写原文（claude-cli socket 路径同样受益）
+
+### 安全
+- **问题卡护栏（三层纵深）**：①双条件绑定——仅 `tool_name=="AskUserQuestion" && questions.is_some()` 绕过审批集过滤与会话 allow-set（`questions` 载荷仅 codex requestUserInput 分支可填充，权限类请求无借道面）；②提问类请求不消费 allow-set；③权限类 pending 收到结构化答案时 fail-closed——Answered 收敛为 deny 且剥掉 answers 载荷（后端只读 `allow`，无需自行防御）。提问类 pending 保留全部既有闭环设施（占位/发起者锚定/泄漏防护/催办/超时预算/撤卡审计）
+
+### 兼容性
+- `ImPermissionHook` 签名变更（bool → PermissionReply）：仅影响自定义 hook 的嵌入方——ACP 侧机械适配后行为逐字节不变（权限类只读 allow，Answered→deny 收敛在 dispatcher 完成）
+- codex answers 键语义（id 优先、题面回退）与 options 形状待真机校准——不可解析形态已全部 fail-safe 降级，零回归风险
+
 ## [1.46.0] — 2026-12-03
 
 > MSRV 升级 1.88→1.100（还清安全债）：4 条 audit ignore 减至 2 条（2 条解除、2 条带完整留痕），11 crate 全量在新工具链下测试通过。
