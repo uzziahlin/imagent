@@ -2851,11 +2851,12 @@ mod tests {
         );
         // 精确名。
         let live = sender.list_windows().await;
-        let names: Vec<&str> = live.iter().map(|e| e.name.as_str()).collect();
+        let mut names: Vec<&str> = live.iter().map(|e| e.name.as_str()).collect();
+        names.sort_unstable();
         assert_eq!(
             names,
-            ["alpha-window", "alpha-other"],
-            "startedAt 倒序无关紧要，两条都在"
+            ["alpha-other", "alpha-window"],
+            "startedAt 倒序无关紧要，两条都在（HashMap 序每进程随机，比较前排序）"
         );
         // 唯一前缀。
         let hits: Vec<String> = live
