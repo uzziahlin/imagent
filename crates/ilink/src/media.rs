@@ -57,23 +57,21 @@ fn pkcs7_unpad(data: &[u8]) -> Option<Vec<u8>> {
 pub fn aes_encrypt(plaintext: &[u8], key: &[u8; 16]) -> Vec<u8> {
     let cipher = Aes128::new_from_slice(key).expect("16-byte key");
     let mut out = pkcs7_pad(plaintext);
-    for chunk in out.chunks_exact_mut(BLOCK) {
-        let arr: &mut [u8; BLOCK] = chunk.try_into().expect("chunks_exact_mut 保证 16 字节");
-        cipher.encrypt_block(arr.into());
+    for chunk in out.as_chunks_mut::<BLOCK>().0 {
+        cipher.encrypt_block(chunk.into());
     }
     out
 }
 
 /// AES-128-ECB + PKCS7 解密；密文长度非块倍数或填充非法时返回 `None`。
 pub fn aes_decrypt(ciphertext: &[u8], key: &[u8; 16]) -> Option<Vec<u8>> {
-    if ciphertext.is_empty() || ciphertext.len() % BLOCK != 0 {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(BLOCK) {
         return None;
     }
     let cipher = Aes128::new_from_slice(key).expect("16-byte key");
     let mut buf = ciphertext.to_vec();
-    for chunk in buf.chunks_exact_mut(BLOCK) {
-        let arr: &mut [u8; BLOCK] = chunk.try_into().expect("chunks_exact_mut 保证 16 字节");
-        cipher.decrypt_block(arr.into());
+    for chunk in buf.as_chunks_mut::<BLOCK>().0 {
+        cipher.decrypt_block(chunk.into());
     }
     pkcs7_unpad(&buf)
 }

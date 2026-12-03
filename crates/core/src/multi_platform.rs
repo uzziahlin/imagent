@@ -1288,7 +1288,7 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner());
             assert_eq!(
                 seen.as_slice(),
-                &[windows.clone()],
+                std::slice::from_ref(&windows),
                 "每个子平台都收到同一份完整快照（{}）",
                 child.name
             );

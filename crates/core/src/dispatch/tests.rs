@@ -10584,7 +10584,7 @@ async fn publish_windows_forwards_snapshots_and_pushable_events() {
     ctx.disp.publish_windows_changed(&windows);
     assert_eq!(
         ctx.windows_changed.lock().unwrap().as_slice(),
-        &[windows.clone()],
+        std::slice::from_ref(&windows),
         "快照原样转给平台钩子"
     );
     let event = |push| WindowEvent {

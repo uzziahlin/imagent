@@ -1,11 +1,12 @@
-# imagent toolchain pin（E-5）：MSRV 1.88（= workspace.package rust-version）。
-# 本地 + CI 统一用 1.88 编译，保证 MSRV 声明真实可构建。
-# 1.88 起因：核心依赖声明 rust-version 1.88——agent-client-protocol-schema、
-# serde_with、darling、image 等；更早的 edition2024 manifest 还需 cargo 1.85+。
+# imagent toolchain pin（E-5）：MSRV 1.100（= workspace.package rust-version）。
+# 本地 + CI 统一用 1.100 编译，保证 MSRV 声明真实可构建。
+# 历史：1.88 起因于核心依赖声明 rust-version 1.88（agent-client-protocol-schema、
+# serde_with、darling、image 等）；2026-12-03 随 MSRV 升级批提升至 1.100
+# （rusqlite 0.43 线声明 rust-version 1.89 > 旧 1.88，且 1.100 为当时最新 stable）。
 [toolchain]
-channel = "1.88"
+channel = "1.100"
 # 显式声明 fmt/lint 所需 components：cargo 经本文件解析 toolchain 时默认
 # profile=minimal（不含 rustfmt），会致 `cargo fmt` 报 'cargo-fmt is not
-# installed for 1.88'（即便 CI 的 dtolnay action 装了 rustfmt，也被本文件的
-# toolchain 解析覆盖）。显式列 components，本地 + CI 的 1.88 都带 rustfmt/clippy。
+# installed for 1.100'（即便 CI 的 dtolnay action 装了 rustfmt，也被本文件的
+# toolchain 解析覆盖）。显式列 components，本地 + CI 的 1.100 都带 rustfmt/clippy。
 components = ["rustfmt", "clippy"]

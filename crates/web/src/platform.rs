@@ -360,7 +360,7 @@ pub(crate) fn approvals_snapshot(
     let mut items = Vec::new();
     // 先按 conv 排序（HashMap 迭代序随机），再排同 conv 内的请求先后。
     let mut convs: Vec<(&String, &Vec<PendingAsk>)> = pending.iter().collect();
-    convs.sort_by(|(a, _), (b, _)| a.cmp(b));
+    convs.sort_by_key(|(a, _)| *a);
     for (conv_id, asks) in convs {
         let mut asks: Vec<&PendingAsk> = asks.iter().collect();
         asks.sort_by(|a, b| {

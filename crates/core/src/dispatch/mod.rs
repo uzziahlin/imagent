@@ -20,6 +20,7 @@ mod socket;
 #[cfg(test)]
 mod tests;
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2914,7 +2915,7 @@ impl Dispatcher {
         let mut removed_ids: Vec<i64> = Vec::new();
         {
             let mut states = self.conv_states.lock().await;
-            for (_conv, cs) in states.iter_mut() {
+            for cs in states.values_mut() {
                 let Some(pending) = cs.queue.as_mut() else {
                     continue;
                 };
@@ -3098,7 +3099,7 @@ impl Dispatcher {
                 });
             }
         }
-        entries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        entries.sort_by_key(|e| Reverse(e.updated_at));
         entries.truncate(MAX);
         entries
     }

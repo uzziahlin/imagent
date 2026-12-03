@@ -7,7 +7,7 @@
 
 ## 你正在做什么（重开会话 onboarding）
 
-这是一个 **Rust 写的 IM ↔ agent 网关**，8 个 crate 的 workspace（`core` 调度/鉴权/权限 / `feishu`+`wecom`+`ilink` 三平台 / `claude`（CLI+ACP）+`codex`+`gemini` 四后端 / `store` SQLite 持久化 + 二进制 `src/`）。
+这是一个 **Rust 写的 IM ↔ agent 网关**，11 个 crate 的 workspace（`core` 调度/鉴权/权限 / `feishu`+`wecom`+`ilink` 三平台 / `claude`（CLI+ACP）+`codex`+`gemini` 四后端 / `store` SQLite 持久化 / `relay` 网关认证 + `web` E2E 中继 / `localterm` 本地终端 + 二进制 `src/`）。
 
 开始写代码前，**必须先读**：
 1. **`docs/ARCHITECTURE.md`** —— 当前架构总览（crate 划分、数据流、安全不变量；随迭代维护）。
@@ -17,7 +17,7 @@
 5. **`CHANGELOG.md`** —— 各版本交付明细（当前版本以此为准，勿凭记忆）。
 6. 长期决策与教训在 **engram 记忆库**，`project_id = "imagent"`（不是 "engram"）：`search_memory` / `architectural_decisions` / `recent_failures`。
 
-当前进度：P0–P10 全部交付，v1.45.x 系列迭代中（版本以 CHANGELOG 为准）。三平台（飞书为一等公民：CardKit 真流式卡片/审批按钮卡/云文档评论；wecom 长连接；ilink 实验性私聊）× 四后端（claude-cli/claude-acp/codex/gemini）+ webhook/cron 事件驱动。CI 双平台（ubuntu + macOS）跑 fmt/clippy/test/MSRV/audit/deny；tag push 触发 CI 测试 + Release 前置测试 job（发布流程：打 `v*` tag → release.yml 构建 macOS arm64/x86_64 + Linux x86_64 产物并附 sha256 上传 GitHub Releases）。
+当前进度：P0–P10 全部交付，v1.45.x 系列迭代中（版本以 CHANGELOG 为准）。三平台（飞书为一等公民：CardKit 真流式卡片/审批按钮卡/云文档评论；wecom 长连接；ilink 实验性私聊）× 四后端（claude-cli/claude-acp/codex/gemini）+ webhook/cron 事件驱动。CI 双平台（ubuntu + macOS）跑 fmt/clippy/test/audit/deny（MSRV 门禁 2026-12-03 起 pin==MSRV==rust-version=1.100，check-only 独立 job 已并入 lint-and-test）；tag push 触发 CI 测试 + Release 前置测试 job（发布流程：打 `v*` tag → release.yml 构建 macOS arm64/x86_64 + Linux x86_64 产物并附 sha256 上传 GitHub Releases）。
 
 代码改动约定：`.rs` 生产代码需方案设计到位 + `cargo test --workspace` 验证 + commit 注明待 review（详见 `CONTRIBUTING.md`）。
 
@@ -43,7 +43,7 @@ trait Platform                        trait Backend
 
 ## 开发约定
 
-- **Rust**：edition 2021，workspace 多 crate，`?` + `thiserror`/`anyhow` 错误处理，`tracing` 日志，`tokio` 异步，`#![forbid(unsafe_code)]`，MSRV 1.88（rust-toolchain.toml pin）。
+- **Rust**：edition 2021，workspace 多 crate，`?` + `thiserror`/`anyhow` 错误处理，`tracing` 日志，`tokio` 异步，`#![forbid(unsafe_code)]`，MSRV 1.100（rust-toolchain.toml pin）。
 - **代码改动约定**：`.rs` 生产代码需方案设计 + `cargo test --workspace` 验证（详见 [CONTRIBUTING.md](CONTRIBUTING.md)）；纯配置/文档/脚手架可直接改。
 - **安全是硬约束，不是可选**（fail-closed 一致倾向）：
   - IM 入口**必须**做发送者白名单 + 会话（群）白名单鉴权；审批回复鉴权 = sender 白名单 OR admin（空 admin 不放权）。

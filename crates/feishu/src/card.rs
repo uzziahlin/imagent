@@ -167,7 +167,7 @@ fn escape_lt(text: &str) -> String {
 /// 也被转义（显示成 \<）——fail-safe 优先，理由同 escape_lt 的未闭合围栏。
 fn escape_lt_inline(line: &str) -> String {
     let segments: Vec<&str> = line.split('`').collect();
-    if segments.len() % 2 == 0 {
+    if segments.len().is_multiple_of(2) {
         // 反引号数为奇（未配对）：无法可靠界定 span 边界，整行按普通文本转义。
         return line.replace('<', "\\<");
     }
@@ -903,11 +903,8 @@ fn todo_list_md(todos: &[imagent_core::TodoItem]) -> Option<String> {
         .collect();
     let total = todos.len();
     // 卡片 UX 批（v1.24）：▓ 进度条（10 段量化）——长任务进度一眼可感。
-    let filled = if total == 0 {
-        0
-    } else {
-        (done * 10 + total / 2) / total
-    };
+    // total == 0（无 todo）→ checked_div 返 None → unwrap_or(0) 保持原零分支语义。
+    let filled = (done * 10 + total / 2).checked_div(total).unwrap_or(0);
     let bar = format!(
         "{}{}",
         "▓".repeat(filled.min(10)),
@@ -4398,7 +4395,7 @@ mod tests {
                 continue;
             }
             let segs: Vec<&str> = line.split('`').collect();
-            if segs.len() % 2 == 0 {
+            if segs.len().is_multiple_of(2) {
                 hits += pattern_hits(line, pat);
             } else {
                 for (i, seg) in segs.iter().enumerate() {

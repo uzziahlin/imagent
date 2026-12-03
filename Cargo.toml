@@ -7,9 +7,9 @@ exclude = ["fuzz"]  # cargo-fuzz 独立 crate（需 nightly，E-7）
 members = ["crates/store", "crates/core", "crates/claude", "crates/codex", "crates/gemini", "crates/ilink", "crates/wecom", "crates/feishu", "crates/relay", "crates/web", "crates/localterm"]
 
 [workspace.package]
-version = "1.45.4"
+version = "1.46.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.100"
 license = "MIT"
 authors = ["Uzziah"]
 repository = "https://github.com/uzziahlin/imagent"
@@ -34,9 +34,9 @@ regex = { version = "1", default-features = false, features = ["std", "perf"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# 加密（iLink 媒体 AES-128-ECB + PKCS7，协议强制，见 docs/RESEARCH.md）
+# 加密（iLink 媒体 AES-128-ECB + PKCS7，协议强制，见 docs/RESEARCH.md；
+# ECB 逐块手写于 ilink/src/media.rs，ecb crate 已零引用不再声明）
 aes = "0.9"
-ecb = "0.2"
 cipher = "0.4"
 base64 = "0.23"
 hex = "0.4"
@@ -50,17 +50,17 @@ hmac = { version = "0.13", default-features = false }
 # bundled SQLite 的 CVE 不进 cargo-audit（audit 只看 RUSTSEC，bundled 的 C 代码
 # 无 advisory 源）；升级本依赖 = 升级内嵌 SQLite，需定期（每季度）手动检查
 # libsqlite3-sys 版本（T16 供应链，见 CODE_REVIEW_v13 P3）。运行时版本见 /doctor。
-# 2026-11-21 注：advisory-db 已开始收录 bundled SQLite 的 advisory
-# （RUSTSEC-2026-0459，修复需 rusqlite ≥0.41 → libsqlite3-sys ≥0.39，但
-# rusqlite 0.41 线声明 MSRV 1.89 > workspace 1.88）——该条现于 CI audit
-# --ignore 放行，随未来 MSRV 升级一并处理（见 ci.yml audit job 注释）。
-rusqlite = { version = "0.40", features = ["bundled"] }
+# 2026-12-03：rusqlite 0.40→0.43（libsqlite3-sys ≥0.39，SQLite 3.54+）解除
+# RUSTSEC-2026-0459——0.41 线曾声明 MSRV 1.89 > 旧 workspace 1.88，随本次
+# MSRV 升级（rust-version = 1.100）消除（ci.yml audit job 注释同步留痕）。
+rusqlite = { version = "0.43", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 qrcode = "0.14"        # 扫码登录终端二维码
 rand = "0.9"
 # 本地终端（imagent claude）客户端行编辑/历史（crates/localterm term.rs）。
-# 版本上限受 workspace rust-version=1.88 约束：rustyline 18+ 用到 file_lock
-# （Rust 1.89 起稳定），17.x 为 1.88 可编译的最新线。
+# 历史：曾受 workspace rust-version=1.88 约束钉在 17（rustyline 18+ 用到
+# file_lock，Rust 1.89 起稳定）；2026-12-03 MSRV 升 1.100 后约束已解除，
+# 升 18/19 属可选跟进项（未做，独立小批）。
 rustyline = "17"
 thiserror = "2"
 anyhow = "1"
@@ -112,6 +112,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
+repository.workspace = true
+description.workspace = true
 publish.workspace = true
 
 [dependencies]

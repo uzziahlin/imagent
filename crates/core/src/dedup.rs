@@ -54,7 +54,7 @@ impl Dedup {
         // 每 64 次检查或超硬上限时清理一次；窗口内命中不受影响（contains_key
         // 与插入均在清理之外判定）。
         st.checks = st.checks.wrapping_add(1);
-        if st.checks % 64 == 0 || st.seen.len() > self.max_entries {
+        if st.checks.is_multiple_of(64) || st.seen.len() > self.max_entries {
             st.seen
                 .retain(|_, ts| now.duration_since(*ts) < self.window);
             if st.seen.len() > self.max_entries {

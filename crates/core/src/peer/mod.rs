@@ -3457,7 +3457,7 @@ mod tests {
         );
         // 仅 statusUpdatedAt 变 → 变（一轮短到轮询没看到 busy，也靠它发现）。
         let a1 = win("a", WindowStatus::Idle, 1_001);
-        assert!(s.apply_snapshot(&[a1.clone()], t0).0);
+        assert!(s.apply_snapshot(std::slice::from_ref(&a1), t0).0);
         // 仅 cwd 变 → 不算变化（对比键不含 cwd），但 latest 已更新。
         let mut a2 = a1.clone();
         a2.cwd = "/elsewhere".into();

@@ -1078,7 +1078,7 @@ mod tests {
         let link = std::env::temp_dir().join(format!("imagent_deny_link_{tag}"));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let raw = state_dir_deny_settings(&[link.clone()]);
+        let raw = state_dir_deny_settings(std::slice::from_ref(&link));
         // 断言 needle 与生成器同构：绝对路径剥前导 `/`，`//` + 剥离后路径。
         let needle = |p: &std::path::Path| {
             format!(

@@ -47,7 +47,7 @@ agent            ✅ 已完成 → 📊 chart.png 已发到「数据组」群
 
 ## 快速开始
 
-支持 macOS（Apple Silicon / Intel）和 Linux x86_64，需要 Rust 1.88+ 才能从源码构建。
+支持 macOS（Apple Silicon / Intel）和 Linux x86_64，需要 Rust 1.100+ 才能从源码构建。
 
 ```bash
 # 一键安装：下载二进制（带 sha256 校验）→ 生成配置 → 挂载 MCP。已有配置不会被覆盖
