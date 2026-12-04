@@ -11,7 +11,8 @@ use std::sync::LazyLock;
 
 use prometheus::{
     register_counter_vec, register_histogram, register_int_counter, register_int_counter_vec,
-    register_int_gauge, Encoder, Histogram, IntCounter, IntCounterVec, IntGauge, TextEncoder,
+    register_int_gauge, register_int_gauge_vec, Encoder, Histogram, IntCounter, IntCounterVec,
+    IntGauge, IntGaugeVec, TextEncoder,
 };
 
 /// 全局指标集合。惰性初始化（首次访问即注册到默认 registry）。
@@ -64,6 +65,36 @@ pub struct Metrics {
     /// P2-11 合帧效果——delta 级 chunk（claude-acp）应聚成较大消息而非逐条
     /// 发送；bucket 对数分布（16B～64KB）。
     pub text_flush_bytes: Histogram,
+    /// I4（v1.48 peer 兼容探测）：peer 注册表条目解析失败数。打在
+    /// [`PeerRegistry::scan`](crate::peer::PeerRegistry::scan) 的两处静默
+    /// continue（JSON 畸形 / 缺 `messagingSocketPath`）。已知 benign 基线：
+    /// sdk-ts（ACP）条目无 messagingSocketPath 且常驻目录（不清扫），会让本
+    /// 计数持续缓涨——断链判定以 [`Self::peer_registry_entries`] 归零为主信号，
+    /// 本计数看突增（配合启动探测的 warn）。
+    pub peer_registry_parse_fail: IntCounter,
+    /// I4：最近一次 scan 解析成功的注册表条目数（scan 内维护——窗口轮询每 3s
+    /// 刷新，其余 scan 调用方顺带刷新）。本机确有 claude 进程而连续为 0 =
+    /// 注册表形状断链（升级改了条目字段名 / 文件名规则）的先行信号。
+    pub peer_registry_entries: IntGauge,
+    /// I4：peer 入站帧解析失败数（handle_conn 的畸形行跳过点——`parse_frame_line`
+    /// 返回 None：JSON 畸形 / 缺 type）。持续增长 = 对端帧契约变化或异常发送方。
+    pub peer_frame_malformed: IntCounter,
+    /// I4：Stop 钩子上报与网关窗口对不上数（handle_peer_report 反查不到窗口）。
+    /// 已知 benign 基线：网关自身无头会话（sdk-cli）每轮的上报天然反查不到，
+    /// 该计数会随网关轮次缓涨——断链判定用 [`Self::peer_hook_report`] 对账
+    /// （matched = total − unmatched）。
+    pub peer_hook_report_unmatched: IntCounter,
+    /// I4（批2）：Stop 钩子上报总量（handle_peer_report 入口计数）——hook 链路
+    /// 流量的对账基准。批3 用「TurnEnd 发生但 N 秒无上报」做断链判定（阈值待
+    /// 真机校准），本轮只出原始计数。
+    pub peer_hook_report: IntCounter,
+    /// I4（批2）：注册表条目自报版本值域（info gauge：`{version,peer_protocol}`
+    /// → 1，启动探测一次性写入，见
+    /// [`probe_registry_compat`](crate::peer::probe_registry_compat)）。label
+    /// 基数 = 启动时在跑的 claude 版本数（版本串有限，无基数风险）；「注册表
+    /// 里出现了没见过的版本」即升级发生的信号。网关自身条目 version 恒
+    /// "imagent"，探测在其注册之前跑，不含它。
+    pub peer_claude_version_info: IntGaugeVec,
 }
 
 impl Metrics {
@@ -145,6 +176,37 @@ impl Metrics {
                 vec![16.0, 64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0]
             )
             .expect("register text_flush_bytes"),
+            peer_registry_parse_fail: register_int_counter!(
+                "imagent_peer_registry_parse_fail_total",
+                "peer 注册表条目解析失败数（JSON 畸形 / 缺 messagingSocketPath 的跳过点）"
+            )
+            .expect("register peer_registry_parse_fail"),
+            peer_registry_entries: register_int_gauge!(
+                "imagent_peer_registry_entries",
+                "最近一次 scan 解析成功的注册表条目数（连续为 0 = 形状断链先行信号）"
+            )
+            .expect("register peer_registry_entries"),
+            peer_frame_malformed: register_int_counter!(
+                "imagent_peer_frame_malformed_total",
+                "peer 入站帧解析失败数（畸形 JSON / 缺 type 的跳行）"
+            )
+            .expect("register peer_frame_malformed"),
+            peer_hook_report_unmatched: register_int_counter!(
+                "imagent_peer_hook_report_unmatched_total",
+                "Stop 钩子上报反查不到窗口数（无头 / 后台 / 网关自身会话为正常基线）"
+            )
+            .expect("register peer_hook_report_unmatched"),
+            peer_hook_report: register_int_counter!(
+                "imagent_peer_hook_report_total",
+                "Stop 钩子上报总量（hook 链路对账基准）"
+            )
+            .expect("register peer_hook_report"),
+            peer_claude_version_info: register_int_gauge_vec!(
+                "imagent_peer_claude_version_info",
+                "注册表条目自报版本值域（info gauge，启动探测写入；1 = 该版本在场）",
+                &["version", "peer_protocol"]
+            )
+            .expect("register peer_claude_version_info"),
         }
     }
 }
@@ -234,6 +296,18 @@ mod tests {
         METRICS.agent_channel_depth.set(0);
         METRICS.card_patch_seconds.observe(0.05);
         METRICS.text_flush_bytes.observe(256.0);
+        // I4：peer 探测六指标——计数器观测一次，gauge 平衡，info gauge 子指标
+        // 用完移除（全局 registry 共享，不留测试 label 残值）。
+        METRICS.peer_registry_parse_fail.inc();
+        METRICS.peer_registry_entries.set(2);
+        METRICS.peer_registry_entries.set(0);
+        METRICS.peer_frame_malformed.inc();
+        METRICS.peer_hook_report_unmatched.inc();
+        METRICS.peer_hook_report.inc();
+        METRICS
+            .peer_claude_version_info
+            .with_label_values(&["2.1.332", "1"])
+            .set(1);
         let out = render();
         assert!(
             out.contains("imagent_messages_in_total"),
@@ -287,6 +361,37 @@ mod tests {
             out.contains("imagent_text_flush_bytes"),
             "missing text_flush_bytes: {out}"
         );
+        assert!(
+            out.contains("imagent_peer_registry_parse_fail_total"),
+            "missing peer_registry_parse_fail: {out}"
+        );
+        assert!(
+            out.contains("imagent_peer_registry_entries"),
+            "missing peer_registry_entries: {out}"
+        );
+        assert!(
+            out.contains("imagent_peer_frame_malformed_total"),
+            "missing peer_frame_malformed: {out}"
+        );
+        assert!(
+            out.contains("imagent_peer_hook_report_unmatched_total"),
+            "missing peer_hook_report_unmatched: {out}"
+        );
+        assert!(
+            out.contains("imagent_peer_hook_report_total"),
+            "missing peer_hook_report: {out}"
+        );
+        assert!(
+            out.contains("imagent_peer_claude_version_info"),
+            "missing peer_claude_version_info: {out}"
+        );
+        // info gauge 的子指标在 render 之后移除——空 vec 的 family 不出现在
+        // Prometheus 文本里，先移除会让上面的 contains 断言落空；移除是为了
+        // 不给共享 registry 留测试 label 残值。
+        METRICS
+            .peer_claude_version_info
+            .remove_label_values(&["2.1.332", "1"])
+            .expect("remove peer_claude_version_info child");
     }
 
     /// P3-c（code-review v14）：按轮记账槽——多轮（两个槽并发存活）时全局

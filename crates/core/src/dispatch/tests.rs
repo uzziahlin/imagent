@@ -10376,6 +10376,47 @@ async fn peer_report_ignores_sessions_that_are_not_live_windows() {
     let _ = std::fs::remove_dir_all(&win.base);
 }
 
+/// I4：钩子上报的对账计数——总量 `peer_hook_report_total` 在入口计数（含反查
+/// 不到的）；反查不到窗口的额外计入 `peer_hook_report_unmatched_total`，反查
+/// 命中的只增总量。断言用差量（全局计数器；handle_peer_report 的调用方在本
+/// 测试二进制内全被 SERIAL 串行化，差量窗口内不会有其它用例的贡献）。
+#[tokio::test]
+async fn peer_report_counters_account_total_and_unmatched() {
+    let _g = SERIAL.lock().await;
+    let (ctx, win, _sender) = peer_ctx_with_window("win-cnt").await;
+    let total_before = crate::metrics::METRICS.peer_hook_report.get();
+    let unmatched_before = crate::metrics::METRICS.peer_hook_report_unmatched.get();
+    // 反查命中（登记的交互窗口）：只增总量，unmatched 不动。
+    ctx.disp
+        .handle_peer_report(&win.session_id, "这一轮的结论")
+        .await;
+    assert_eq!(
+        crate::metrics::METRICS.peer_hook_report.get(),
+        total_before + 1,
+        "上报总量在入口计数（含反查命中的）"
+    );
+    assert_eq!(
+        crate::metrics::METRICS.peer_hook_report_unmatched.get(),
+        unmatched_before,
+        "反查命中的上报不计 unmatched"
+    );
+    // 反查不到（sessionId 未登记——无头会话 / 后台作业 / 网关自身的形态）：
+    // 总量与 unmatched 各 +1（matched = total − unmatched 对账口径）。
+    ctx.disp
+        .handle_peer_report("no-such-session", "无头结论")
+        .await;
+    assert_eq!(
+        crate::metrics::METRICS.peer_hook_report.get(),
+        total_before + 2
+    );
+    assert_eq!(
+        crate::metrics::METRICS.peer_hook_report_unmatched.get(),
+        unmatched_before + 1,
+        "反查不到窗口的上报计入 unmatched"
+    );
+    let _ = std::fs::remove_dir_all(&win.base);
+}
+
 /// 去重之一：正文归一化（trim、空白折叠）后为空 → 不注入；推送仍按闸门
 /// （关注的窗口确实跑完了一轮，结论为空也是新信息）。
 #[tokio::test]

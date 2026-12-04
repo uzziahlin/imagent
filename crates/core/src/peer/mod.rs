@@ -5,8 +5,13 @@
 //! `SendMessage` 语义给网关发消息（网关推驾驶舱 `peer:<窗口名>` 会话），用户在
 //! 驾驶舱回复（网关投回窗口，窗口空闲时自动开新轮处理——claude 原生行为）。
 //! 协议为逆向 port（无官方契约，对 Claude Code 2.1.310 双向实测验证；参考
-//! pi-claude-link claude-protocol.ts，对 2.1.224 验证），claude 升级若变格式
-//! 需跟进本模块薄适配。
+//! pi-claude-link claude-protocol.ts，对 2.1.224 验证）。2026-12-04 复核（本机
+//! CLI 2.1.332）：安装包内 C1/C3/C4 契约字段名（messagingSocketPath /
+//! statusUpdatedAt / peerProtocol / cross-session-message / last_assistant_message /
+//! msgV / cc-socks）全部在场，注册表实测条目（2.1.283 / 2.1.310 cli、2.1.232
+//! sdk-ts）解析一致；2.1.332 起无交互窗口条目，帧协议未再双向回放——断链面由
+//! peer 探测计数兜底（`crate::metrics` 的 `imagent_peer_*` 指标）。claude 升级
+//! 若变格式需跟进本模块薄适配。
 //!
 //! 模块分四块（均在本文件）：
 //! - 帧纯函数（envelope 构造/剥离/转义、user 帧组帧、注册条目 JSON）；
@@ -48,6 +53,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::CoreError;
+use crate::metrics::METRICS;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -122,7 +128,11 @@ const FALLBACK_SOCKS_DIR: &str = "cc-socks";
 // ---------------------------------------------------------------------------
 
 /// 注册表条目（`<registry_dir>/<pid>.json` 解析产物，字段与 claude 侧契约
-/// 同名；`live` 为探活结果非文件内容）。
+/// 同名；`live` 为探活结果非文件内容）。scan 只取本结构列出的字段——实机观察
+/// 到（2026-12-04，2.1.283 / 2.1.310 的 cli 条目）网关未消费的新字段
+/// `peerFeatures` / `pidDomain` / `nameSince` / `updatedAt`，目录里另有
+/// `<pid>.<64hex>.key` 文件（非 `.json`，scan 按文件名过滤天然忽略）；字段
+/// 新增不破坏解析，但**改名**会让条目整条跳过（跳过计数见 [`PeerRegistry::scan`]）。
 #[derive(Debug, Clone)]
 pub struct PeerEntry {
     /// 实例进程 pid（注册表文件名来源）。
@@ -156,6 +166,13 @@ pub struct PeerEntry {
     /// 能判定刚跑完一轮，而把它的变化算进快照变化也不会在一轮运行期间制造
     /// 帧风暴。
     pub status_updated_at: Option<i64>,
+    /// 注册方自报版本（`version`：claude 条目为其 CLI 版本串，如 "2.1.310"；
+    /// 网关自身条目恒 [`ENTRYPOINT`] = "imagent"）。此前网关从不读取该字段——
+    /// I4 批2 起由启动探测记入版本 info gauge（升级信号源）。
+    pub version: Option<String>,
+    /// peer 帧协议版本位（`peerProtocol`，如 1）。网关不校验（无握手语义），
+    /// 仅观测：升级若 bump 且帧契约同变，它是断链归因的第一线索。
+    pub peer_protocol: Option<i64>,
 }
 
 impl PeerEntry {
@@ -667,8 +684,18 @@ impl PeerRegistry {
     /// 扫描全部条目（文件名 `^\d+\.json$`；畸形 JSON / 缺 messagingSocketPath
     /// 的条目跳过——best-effort，单文件损坏不拖垮扫描）。不做探活（`live`
     /// 恒 false）。
+    ///
+    /// I4 观测面（行为零变化，只加计数）：两处跳过计入
+    /// `imagent_peer_registry_parse_fail_total`，成功条数记入
+    /// `imagent_peer_registry_entries` gauge（最近一次 scan 的值——窗口轮询每
+    /// 3s 刷新，其余调用方顺带刷新）。已知 benign 基线：sdk-ts（ACP）条目无
+    /// messagingSocketPath 且常驻目录，会让 fail 计数持续缓涨——断链判定以
+    /// gauge 归零为主信号。文件名规则若被升级改掉（非 `<pid>.json`）走的是
+    /// 上面的文件名 continue，不计 fail——那类断链由 gauge 归零 + 启动探测
+    /// 的「有 .json 文件但 0 条解析」warn 兜住。
     pub fn scan(&self) -> Vec<PeerEntry> {
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
+            METRICS.peer_registry_entries.set(0);
             return Vec::new();
         };
         let mut rows = Vec::new();
@@ -686,6 +713,7 @@ impl PeerRegistry {
                 continue;
             };
             let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+                METRICS.peer_registry_parse_fail.inc();
                 continue;
             };
             let Some(sock) = v
@@ -693,6 +721,7 @@ impl PeerRegistry {
                 .and_then(|s| s.as_str())
                 .filter(|s| !s.is_empty())
             else {
+                METRICS.peer_registry_parse_fail.inc();
                 continue;
             };
             rows.push(PeerEntry {
@@ -729,8 +758,14 @@ impl PeerRegistry {
                     .and_then(|w| w.as_str())
                     .map(str::to_string),
                 status_updated_at: v.get("statusUpdatedAt").and_then(|s| s.as_i64()),
+                version: v
+                    .get("version")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string),
+                peer_protocol: v.get("peerProtocol").and_then(|s| s.as_i64()),
             });
         }
+        METRICS.peer_registry_entries.set(rows.len() as i64);
         rows
     }
 
@@ -840,6 +875,91 @@ impl PeerRegistry {
             removed += 1;
         }
         removed
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 启动契约探测（I4 批2：升级信号源）
+// ---------------------------------------------------------------------------
+
+/// 版本值域 label 的占位值（条目缺 `version` / `peerProtocol` 字段或形态不符时
+/// 用——不把缺失序列化成空串 label）。
+#[cfg(unix)]
+const VERSION_LABEL_UNKNOWN: &str = "unknown";
+
+/// 启动时契约探测（只读、best-effort；[`PeerServer::start`] 在**注册自己之前**
+/// 调用——此刻注册表里只有 claude 侧条目，版本值域即本机在跑的 Claude Code
+/// 版本；注册之后再探测会被本网关条目（version 恒 "imagent"）遮住断链信号）：
+///
+/// - 条目 `version` / `peerProtocol` 值域 → `imagent_peer_claude_version_info`
+///   info gauge（`{version,peer_protocol} = 1`，每次启动一次性写入——label 基数
+///   = 启动时在跑的实例数，不随轮询刷新积累）；「注册表里出现了没见过的版本」
+///   即升级发生的信号。
+/// - 目录里有 `.json` 条目文件但 0 条解析成功 → warn（升级断链第一信号：文件
+///   命名规则或条目形状变了）。已知误报形态：目录里只剩无套接字的 sdk-ts 残留
+///   条目（它们天然解析不出条目）——真实交互窗口在场时必然有可解析条目，误报
+///   可接受（一条 warn，无行为影响）。
+///
+/// 探测任何一步失败都不影响 peer 通道启动（不改文件、不 panic、错误即缺省）。
+#[cfg(unix)]
+fn probe_registry_compat(dir: &Path) {
+    let entries = PeerRegistry::new(dir.to_path_buf()).scan();
+    let info = &METRICS.peer_claude_version_info;
+    for e in &entries {
+        let version = e
+            .version
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(VERSION_LABEL_UNKNOWN);
+        let protocol = e
+            .peer_protocol
+            .map(|p| p.to_string())
+            .unwrap_or_else(|| VERSION_LABEL_UNKNOWN.to_string());
+        info.with_label_values(&[version, protocol.as_str()]).set(1);
+        debug!(
+            target: "imagent::core",
+            pid = e.pid,
+            name = %e.name,
+            version,
+            peer_protocol = %protocol,
+            "peer 注册表条目版本（启动探测）"
+        );
+    }
+    if !entries.is_empty() {
+        info!(
+            target: "imagent::core",
+            entries = entries.len(),
+            versions = %{
+                let mut vs: BTreeSet<&str> = BTreeSet::new();
+                for e in &entries {
+                    if let Some(v) = e.version.as_deref().filter(|s| !s.is_empty()) {
+                        vs.insert(v);
+                    }
+                }
+                vs.into_iter().collect::<Vec<_>>().join(",")
+            },
+            "peer 注册表版本值域（启动探测；info gauge 已按条目写入）"
+        );
+        return;
+    }
+    // 0 条解析：区分「目录不存在 / 为空」（正常首启，无需声张）与「有 .json
+    // 条目文件但解析不出」（形状断链候选——升级改了字段名或文件名规则）。
+    let json_files = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+                .count()
+        })
+        .unwrap_or(0);
+    if json_files > 0 {
+        warn!(
+            target: "imagent::core",
+            dir = %dir.display(),
+            json_files,
+            "peer 注册表目录存在 .json 条目文件但 0 条解析成功——疑似 Claude Code 升级改变注册表形状 \
+             （文件名规则或条目字段），peer 看板将不可见窗口（断链信号：见 \
+             imagent_peer_registry_parse_fail_total / imagent_peer_registry_entries）"
+        );
     }
 }
 
@@ -1610,6 +1730,11 @@ impl PeerServer {
         if orphans > 0 {
             info!(target: "imagent::core", orphans, "peer 注册表孤儿清理完成");
         }
+        // ①.5 I4 启动契约探测（只读，版本 info gauge + 0 条解析 warn）：必须在
+        // ④ 注册**之前**——此刻注册表里只有 claude 侧条目，版本值域即本机在跑
+        // 的 Claude Code 版本；注册后再探测会被本网关条目（version 恒 "imagent"）
+        // 遮住「有文件但 0 条解析」的断链信号。
+        probe_registry_compat(registry.dir());
         // ② socket 目录：发现（注册表既有条目 dirname）→ 建目录 0700。
         let sock_dir = discover_socks_dir(registry.dir()).await;
         std::fs::create_dir_all(&sock_dir).map_err(|e| {
@@ -2158,7 +2283,12 @@ fn handle_conn(
                             tokio::spawn(async move { cb(session_id, message).await });
                         }
                         Some(_) => continue, // control 等其它类型忽略
-                        None => continue,    // 畸形行跳过
+                        None => {
+                            // I4：畸形行（JSON 坏 / 缺 type）计数——帧契约变化
+                            // 的观测出口（跳行行为不变）。
+                            METRICS.peer_frame_malformed.inc();
+                            continue;
+                        }
                     }
                 }
                 Ok(None) => break, // 对端 EOF（半关闭）：跳出后 drop 连接 → 全关闭
@@ -2417,6 +2547,156 @@ mod tests {
             Some("1234".to_string())
         );
         assert_eq!(sock_file_stem(""), None);
+    }
+
+    // ---- I4 探测计数（scan / 启动契约探测 / 畸形帧） ----
+
+    /// I4 批1：scan 的两处静默跳过点计数 + 条目数 gauge。计数器断言用增量
+    /// （全局指标，并行用例共享）；gauge 断言在竞争窗口内可能被并行用例的
+    /// scan 覆写——整体重试，真实回归会稳定失败（同 channel_depth_slot 的
+    /// 处理方式）。
+    #[test]
+    fn scan_counts_skips_and_sets_entries_gauge() {
+        let tmp = tmp_dir("scanmetrics");
+        // ① 畸形 JSON（合法文件名）→ parse_fail +1。
+        std::fs::write(tmp.join("101.json"), b"not json").unwrap();
+        // ② JSON 合法但缺 messagingSocketPath（sdk-ts 条目形态）→ parse_fail +1。
+        std::fs::write(
+            tmp.join("102.json"),
+            r#"{"pid":102,"entrypoint":"sdk-ts","version":"2.1.232"}"#,
+        )
+        .unwrap();
+        // ③ 合法条目 ×2 → gauge = 2；version/peerProtocol 进条目投影。
+        write_entry(
+            &tmp,
+            103,
+            "win-a",
+            Path::new("/tmp/cc-socks/103.sock"),
+            "cli",
+        );
+        write_entry(
+            &tmp,
+            104,
+            "win-b",
+            Path::new("/tmp/cc-socks/104.sock"),
+            "cli",
+        );
+        let fail_before = METRICS.peer_registry_parse_fail.get();
+        for _ in 0..100 {
+            let rows = PeerRegistry::new(tmp.clone()).scan();
+            let ok = rows.len() == 2
+                && METRICS.peer_registry_entries.get() == 2
+                && METRICS.peer_registry_parse_fail.get() >= fail_before + 2
+                && rows
+                    .iter()
+                    .all(|e| e.version.is_some() && e.peer_protocol == Some(1));
+            if ok {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        panic!("scan 计数/gauge 断言持续不成立（真实回归，非并行测试干扰）");
+    }
+
+    /// I4 批2：启动契约探测——版本值域写入 info gauge（缺 version /
+    /// peerProtocol 的条目落 "unknown" 占位）；「有 .json 文件但 0 条解析」
+    /// 与「目录不存在」两条路径都不 panic（前者额外打 warn，日志面在此不
+    /// 断言）。子指标断言后移除——全局 registry 共享，不留测试 label 残值。
+    #[test]
+    fn probe_registry_records_versions_and_tolerates_empty_parse() {
+        let tmp = tmp_dir("probemetrics");
+        // 真实形态：cli 条目 version = CLI 版本串。
+        write_entry_with(
+            &tmp,
+            201,
+            "win-a",
+            Some(Path::new("/tmp/cc-socks/201.sock")),
+            &[("version", serde_json::json!("2.1.310"))],
+        );
+        // 缺 version/peerProtocol 的条目 → "unknown" 占位。
+        write_entry_with(
+            &tmp,
+            202,
+            "win-b",
+            Some(Path::new("/tmp/cc-socks/202.sock")),
+            &[
+                ("version", serde_json::Value::Null),
+                ("peerProtocol", serde_json::Value::Null),
+            ],
+        );
+        probe_registry_compat(&tmp);
+        let info = &METRICS.peer_claude_version_info;
+        assert_eq!(
+            info.with_label_values(&["2.1.310", "1"]).get(),
+            1,
+            "实值 version/peerProtocol 各占一个 label 子指标"
+        );
+        assert_eq!(
+            info.with_label_values(&["unknown", "unknown"]).get(),
+            1,
+            "缺失字段落 unknown 占位"
+        );
+        // 「有 .json 文件但 0 条解析成功」路径（升级断链第一信号）：只剩畸形
+        // 文件 → warn + 不 panic，info gauge 子指标原样（本用例的 label 值对
+        // 并行用例唯一，断言不受其它用例的 probe/scan 干扰）。
+        std::fs::remove_file(tmp.join("201.json")).unwrap();
+        std::fs::remove_file(tmp.join("202.json")).unwrap();
+        std::fs::write(tmp.join("203.json"), b"not json").unwrap();
+        probe_registry_compat(&tmp);
+        assert_eq!(
+            info.with_label_values(&["unknown", "unknown"]).get(),
+            1,
+            "0 条解析的探测不改写 info gauge（unknown 子指标原样）"
+        );
+        // 目录不存在：空扫描路径，同样不 panic。
+        probe_registry_compat(&tmp.join("no-such-dir"));
+        info.remove_label_values(&["2.1.310", "1"]).unwrap();
+        info.remove_label_values(&["unknown", "unknown"]).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// I4 批1：畸形行（JSON 坏 / 缺 type）在 handle_conn 跳行处计数——行为
+    /// 零变化（照旧忽略、不回写），只是不再完全静默。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn server_counts_malformed_frames() {
+        let tmp = tmp_dir("malformed");
+        let registry_dir = tmp.join("r");
+        let sock_dir = tmp.join("s");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sender_sock = sock_dir.join("9401.sock");
+        write_entry(&registry_dir, 9401, "probe-window", &sender_sock, "cli");
+        let server = PeerServer::start(server_config(
+            &registry_dir,
+            tmp.clone(),
+            CancellationToken::new(),
+            Arc::new(|_, _| Box::pin(async {})),
+        ))
+        .await
+        .expect("server start");
+        let gw_sock = server.sender().own_sock().to_string_lossy().into_owned();
+        // 基线先取（帧处理是异步的——晚取会把已被计数的行算进基线）。
+        let malformed_before = METRICS.peer_frame_malformed.get();
+        let mut conn = tokio::net::UnixStream::connect(&gw_sock)
+            .await
+            .expect("connect gw");
+        use tokio::io::AsyncWriteExt;
+        conn.write_all(b"not json\n").await.unwrap();
+        conn.write_all(b"{\"msgV\":1}\n").await.unwrap(); // 缺 type → None
+        conn.shutdown().await.unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while METRICS.peer_frame_malformed.get() < malformed_before + 2
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            METRICS.peer_frame_malformed.get() >= malformed_before + 2,
+            "两条畸形行各计一次 frame_malformed"
+        );
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     // ---- 集成：PeerServer + mock 窗口（tempdir 注入） ----
@@ -3074,6 +3354,8 @@ mod tests {
             live: true,
             waiting_for: Some("input needed".into()),
             status_updated_at: Some(9),
+            version: Some("2.1.310".into()),
+            peer_protocol: Some(1),
         });
         assert_eq!(
             info,
@@ -3174,6 +3456,8 @@ mod tests {
             live: true,
             waiting_for: None,
             status_updated_at: None,
+            version: None,
+            peer_protocol: None,
         };
         // 是窗口：终端里的交互 claude（kind 缺省即 interactive）。
         assert!(entry(Some("cli"), None).is_window());

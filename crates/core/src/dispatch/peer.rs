@@ -142,10 +142,16 @@ impl Dispatcher {
     /// 缩进**：它是窗口 claude 的最终回复（markdown），驾驶舱按 markdown
     /// 渲染；折叠成单行会把代码块与列表压成一团。归一化只用于第 2 步比较。
     pub async fn handle_peer_report(&self, session_id: &str, message: &str) {
+        // I4：上报总量在入口计数（对账基准——含反查不到窗口的，见下）。
+        crate::metrics::METRICS.peer_hook_report.inc();
         let Some(peer) = self.peer.read().clone() else {
             return;
         };
         let Some(entry) = peer.registry().find_by_session_id(session_id).await else {
+            // I4：反查不到窗口计数。已知 benign 基线：网关自身无头会话
+            // （sdk-cli）每轮的上报天然反查不到——断链判定用总量对账
+            // （matched = peer_hook_report_total − unmatched）。
+            crate::metrics::METRICS.peer_hook_report_unmatched.inc();
             debug!(
                 target: "imagent::core",
                 session_id,
