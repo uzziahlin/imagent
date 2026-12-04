@@ -2,6 +2,21 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.48.1] — 2026-12-04
+
+> codex 问题卡功能正确性修复（真机探针实测驱动）——v1.47 的答案回执被 codex **静默丢弃**（模型收到"未提供答案"，无 error 帧），且 requestUserInput 工具默认关、问题卡链路在默认安装上不可达。本版两处修齐。
+
+### Fixed
+- **requestUserInput 回执对齐 0.166 官方 schema**：值形态从裸字符串/裸数组改为恒为嵌套对象 `{"answers": [string...]}`（单选也包数组；键=id 优先、题面回退不变）。真机探针实测（codex app-server 0.166.0 + cc-switch GLM 代理三回合往返）：schema 形态被接受（答案送达模型）、v1.47 裸形态**无 error 帧但静默当未答**——比崩溃更隐蔽的功能失效
+- **app-server spawn 注入解门开关**：`-c features.default_mode_request_user_input=true`（探针实测该工具默认关——`tools.experimental_request_user_input` 是 struct 配置不翻转 feature，不注入则模型调用被 router 拒、问题卡链路真机不可达）；键未来漂移的降级 = codex 告警后按默认关（等同 v1.47 现状，无额外回归面）
+- codex 服务端真实 params 形态实测归档（isOther/isSecret 未知键被 core `parse_questions` 自然忽略——core/SPA/飞书侧零改动确认）
+
+### Changed
+- check_docs.sh 网关档帧率换算从 relay `RATE_WINDOW` 事实源提取（消除脚本自身 10000ms 硬编码盲区；sed 限定单文件避开 webauthn.rs 同名常量），正反两路验证
+
+### 已知边界
+- codex answers 键语义已在三份探针下钉死；多选题（answers 多元素）语义由 schema（required array 无上界）+ 单测承载，未真机多选实测（依赖模型行为）；本机 app-server-daemon 0.174.0 常驻与 PATH 0.166.0 的版本差后续校准需留意
+
 ## [1.48.0] — 2026-12-04
 
 > I4 Claude Code 升级兼容探测与降级遥测（批1+批2）——peer/hook/契约解析链路从"四个静默点零观测"升级为指标可见，Claude Code 升级导致的静默打断从此可被发现。
