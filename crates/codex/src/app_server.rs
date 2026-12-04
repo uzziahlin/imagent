@@ -156,6 +156,14 @@ impl AppServerProcess {
     ) -> Result<Self> {
         let mut cmd = Command::new(program);
         cmd.arg("app-server");
+        // v1.48.1：request_user_input 工具默认关（feature
+        // `default_mode_request_user_input`，0.166 探针实测：默认 false 时模型
+        // 调用被 router 拒——stderr "request_user_input is unavailable in Default
+        // mode"，且 tools.experimental_request_user_input 是 struct 配置、不翻转
+        // 该 feature）——显式解门，v1.47 问题卡链路才真正可达。键漂移的降级 =
+        // codex 报 unrecognized setting 告警后按默认关处理（等同 v1.47 现状，
+        // 无额外回归面）。mock 测试脚本忽略 argv，不受影响。
+        cmd.args(["-c", "features.default_mode_request_user_input=true"]);
         cmd.current_dir(workdir);
         cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::piped());

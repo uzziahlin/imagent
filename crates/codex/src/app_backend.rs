@@ -26,7 +26,8 @@
 //! [`PermissionReply`]，requestUserInput 且 `params.questions` 可解析成 AUQ
 //! 形态时携带 `questions` 载荷（`tool_name="AskUserQuestion"`）进问题卡
 //! （dispatch 侧护栏仅对该组合绕过审批集过滤），提交的答案经
-//! [`request_user_input_answers`] 回填 `{"answers": {...}}`；解析失败/超限
+//! [`request_user_input_answers`] 回填 `{"answers": {...}}`（键/值形态按
+//! 0.166 官方 schema：值恒为嵌套对象 `{"answers": [...]}`）；解析失败/超限
 //! 降级既有审批卡路径（v1.46 行为，空 answers）。
 //!
 //! ## usage 与 v2 协议差异
@@ -433,16 +434,20 @@ fn request_user_input_auq(params: &Value) -> Option<(String, Vec<Question>)> {
 /// 问题卡提交的结构化答案 → codex requestUserInput 回执的 `answers` map
 ///（`handle_server_request` 问题卡分支的回执载荷）。
 ///
-/// **键语义 0.166 schema 未实证（决策门 1）**：优先取 codex 题目的 `id`（实测
-/// 样本 `{"id":"q1","header":"H","question":"选哪个？"}` 形态的机器键），id
-/// 缺失 / 非字符串 / 空白回退**题面原文**。匹配：答案条目的题面 == codex 题面
-/// 经 AUQ 出站口径（trim + [`QUESTION_MAX_CHARS`] 截断）后的文本——浏览器
-/// 回传的就是出站渲染的题面。值形态（单答案字符串 / 多答案数组）与 AUQ
-/// updatedInput 约定同形，codex 侧实际读取形态未实证。
+/// **键/值形态由 codex-cli 0.166.0 官方 `generate-json-schema` 钉死（v1.48.1
+/// 修复，真机探针实测复核）**：回执 = `{"answers": {"<id>": {"answers":
+/// [string...]}}}`——键取 codex 题目的 `id`（`ToolRequestUserInputParams` 中
+/// `id` required，实测样本 `{"id":"q1","header":"H","question":"选哪个？"}`），
+/// id 缺失 / 非字符串 / 空白回退**题面原文**；值**恒为嵌套对象
+/// `{"answers": [...]}` 且恒为数组**（`ToolRequestUserInputAnswer.answers`
+/// required array，单选也是单元素数组）——v1.47 的裸字符串/裸数组与 serde
+/// 期望的 struct 不符，真机上被 codex 拒收（问题卡答案实际失效）。
+/// 匹配：答案条目的题面 == codex 题面经 AUQ 出站口径（trim +
+/// [`QUESTION_MAX_CHARS`] 截断）后的文本——浏览器回传的就是出站渲染的题面。
 ///
-/// 容错（决策门 1 处置）：`entries` 缺失 / questions 不可读 → 空 map（codex
-/// 按未答处理，与 v1.46 行为一致）；未命中任何题目的条目 warn 跳过；重复键
-/// 首个生效；全程不 panic。
+/// 容错（v1.47 决策门 1 处置保留）：`entries` 缺失 / questions 不可读 → 空
+/// map（codex 按未答处理，与 v1.46 行为一致）；未命中任何题目的条目 warn
+/// 跳过；重复键首个生效；全程不 panic。
 fn request_user_input_answers(params: &Value, entries: Option<&[AnswerEntry]>) -> Value {
     let mut out = serde_json::Map::new();
     let Some(entries) = entries else {
@@ -465,10 +470,11 @@ fn request_user_input_answers(params: &Value, entries: Option<&[AnswerEntry]>) -
         let Some(entry) = entries.iter().find(|e| e.question == rendered) else {
             continue;
         };
-        let value = match entry.answers.as_slice() {
-            [one] => Value::String(one.clone()),
-            many => Value::Array(many.iter().map(|s| Value::String(s.clone())).collect()),
-        };
+        // 值形态按 0.166 官方 schema 钉死：恒为嵌套对象 `{"answers": [...]}`，
+        // 单选也包数组（裸字符串/裸数组会被 codex serde 拒收——v1.47 真机 bug）。
+        let value = json!({
+            "answers": entry.answers.iter().map(|s| Value::String(s.clone())).collect::<Vec<_>>(),
+        });
         let key = match obj.get("id").and_then(Value::as_str) {
             Some(id) if !id.trim().is_empty() => id.to_string(),
             _ => raw.to_string(),
@@ -479,8 +485,8 @@ fn request_user_input_answers(params: &Value, entries: Option<&[AnswerEntry]>) -
         }
         out.insert(key, value);
     }
-    // 未命中任何题目的答案条目：warn 留痕（决策门 1：键语义未实证，形态漂移
-    // 时可从日志发现），不进回执。
+    // 未命中任何题目的答案条目：warn 留痕（键语义已按 0.166 schema 钉死，
+    // codex 侧形态漂移时可从日志发现），不进回执。
     for e in entries {
         let matched = questions.iter().any(|q| {
             q.as_object()
@@ -1727,7 +1733,8 @@ mod tests {
     /// v1.47 问题卡链路端到端（codex 侧）：requestUserInput（codex 实测样本
     /// 形态）→ 合成 AUQ 出站（tool_name=AskUserQuestion + questions 载荷，
     /// dispatch 护栏的判别条件）→ 问题卡提交的结构化答案 → `{"answers": {…}}`
-    /// 回执（键 = codex 题 id 优先）。
+    /// 回执（键 = codex 题 id 优先；v1.48.1 值形态对齐官方 schema：恒为嵌套
+    /// 对象 `{"answers": [...]}`，单选也包数组）。
     #[tokio::test]
     async fn request_user_input_question_card_via_hook_and_answers_backfill() {
         let backend = CodexAppBackend::new(Some("untrusted"));
@@ -1791,13 +1798,13 @@ mod tests {
         };
         assert_eq!(
             v["answers"]["q1"],
-            json!("生产"),
-            "单答案 → 字符串，键 = codex 题 id"
+            json!({"answers": ["生产"]}),
+            "单选也包数组：值 = 嵌套对象 {{answers: [...]}}，键 = codex 题 id（0.166 schema 钉死）"
         );
         assert_eq!(
             v["answers"]["q2"],
-            json!(["单测", "性能回归"]),
-            "多答案 → 字符串数组"
+            json!({"answers": ["单测", "性能回归"]}),
+            "多答案 → 嵌套对象 {{answers: [...]}}（schema 形态）"
         );
     }
 
@@ -1819,10 +1826,26 @@ mod tests {
             entry("空白 id 的题", "", &["回退题面键"]),
         ];
         let v = request_user_input_answers(&params, Some(&entries));
-        assert_eq!(v["q1"], json!("生产"), "单答案 → 字符串，键 = id");
-        assert_eq!(v["q2"], json!(["单测", "性能回归"]), "多答案 → 数组");
-        assert_eq!(v["没有 id 的题"], json!("自由输入"), "id 缺失回退题面");
-        assert_eq!(v["空白 id 的题"], json!("回退题面键"), "空白 id 回退题面");
+        assert_eq!(
+            v["q1"],
+            json!({"answers": ["生产"]}),
+            "单选也包数组，键 = id（0.166 schema 钉死）"
+        );
+        assert_eq!(
+            v["q2"],
+            json!({"answers": ["单测", "性能回归"]}),
+            "多答案 → 嵌套对象 answers 数组"
+        );
+        assert_eq!(
+            v["没有 id 的题"],
+            json!({"answers": ["自由输入"]}),
+            "id 缺失回退题面"
+        );
+        assert_eq!(
+            v["空白 id 的题"],
+            json!({"answers": ["回退题面键"]}),
+            "空白 id 回退题面"
+        );
 
         // 空 / None / questions 不可读 → 空 map（codex 按未答处理，v1.46 行为）。
         assert_eq!(request_user_input_answers(&params, None), json!({}));
@@ -1838,15 +1861,74 @@ mod tests {
         // 畸形条目（question 非字符串）：跳过不 panic。
         let odd = json!({"questions": [1, {"question": 2}, {"id":"q1","question":"要查哪个环境的日志？"}]});
         let v = request_user_input_answers(&odd, Some(&entries));
-        assert_eq!(v["q1"], json!("生产"), "畸形题跳过，合法题照常命中");
+        assert_eq!(
+            v["q1"],
+            json!({"answers": ["生产"]}),
+            "畸形题跳过，合法题照常命中"
+        );
         // 超长题面：出站按 4000 截断渲染，回传截断题面仍命中，键取 id。
         let long = "题".repeat(QUESTION_MAX_CHARS + 5);
         let p2 = json!({"questions": [{"id":"q9","question": long}]});
         let e2 = vec![entry(&"题".repeat(QUESTION_MAX_CHARS), "", &["b"])];
         assert_eq!(
             request_user_input_answers(&p2, Some(&e2))["q9"],
-            json!("b"),
+            json!({"answers": ["b"]}),
             "截断题面命中（键取 id）"
+        );
+    }
+
+    /// 回执整体形态对照 codex-cli 0.166.0 官方 `generate-json-schema` 导出的
+    /// `ToolRequestUserInputResponse`（存档 /tmp/codex-schema-probe/，键/值形态
+    /// 的声明 schema 源）：`{"answers": {"<id>": {"answers": [string, ...]}}}`——
+    /// 外层 `answers` object（additionalProperties → ToolRequestUserInputAnswer）；
+    /// 每个值为 object 且 `answers` required array（items string）。单选也必须是
+    /// 单元素数组——裸字符串/裸数组反序列化失败（serde 期望 struct）。
+    #[test]
+    fn request_user_input_answers_matches_official_schema_shape() {
+        let params = json!({"questions": [
+            {"id":"q1","header":"H","question":"选哪个？"},
+            {"id":"q2","question":"多选题"},
+        ]});
+        let entries = vec![
+            entry("选哪个？", "H", &["生产"]),
+            entry("多选题", "", &["单测", "性能回归"]),
+        ];
+        // handle_server_request 的实际回执载荷：json!({"answers": answers})。
+        let receipt = json!({ "answers": request_user_input_answers(&params, Some(&entries)) });
+        // 外层信封：object、唯一 required 键 "answers" 是 object。
+        assert!(receipt.is_object());
+        let answers = receipt
+            .get("answers")
+            .and_then(Value::as_object)
+            .expect("answers 须为 object");
+        // 每个 id → {"answers": [string...]}：object、answers required、恒为数组、
+        // 元素全为字符串；单选恰一元素。
+        for (id, value) in answers {
+            let obj = value
+                .as_object()
+                .expect("每个值须为 object（ToolRequestUserInputAnswer）");
+            let arr = obj
+                .get("answers")
+                .and_then(Value::as_array)
+                .unwrap_or_else(|| panic!("{id}: answers 须为 required array"));
+            assert!(
+                !arr.is_empty(),
+                "{id}: answers 数组非空（parse_answer_entries 保证 1..=N）"
+            );
+            assert!(
+                arr.iter().all(|a| a.is_string()),
+                "{id}: answers 元素全为 string（schema items.type=string）"
+            );
+        }
+        assert_eq!(
+            answers["q1"],
+            json!({"answers": ["生产"]}),
+            "单选 = 单元素数组（裸字符串会被 codex serde 拒收）"
+        );
+        assert_eq!(
+            answers["q2"],
+            json!({"answers": ["单测", "性能回归"]}),
+            "多选 = 多元素数组"
         );
     }
 

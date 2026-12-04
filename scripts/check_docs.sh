@@ -226,6 +226,15 @@ if [ -z "$GATEWAY_TIER" ]; then
     err "crates/relay/src/lib.rs: 提取不到 GATEWAY_RATE_MAX_FRAMES（const GATEWAY_RATE_MAX_FRAMES: usize = N;）"
 fi
 
+# 限流窗口（relay RATE_WINDOW，事实源 lib.rs 单文件——webauthn.rs 另有同名 60s
+# 常量，sed 限定文件即无歧义）。
+RATE_WINDOW_SECS=$(sed -n 's/^const RATE_WINDOW: Duration = Duration::from_secs(\([0-9][0-9]*\));.*/\1/p' \
+    crates/relay/src/lib.rs | head -n 1)
+if [ -z "$RATE_WINDOW_SECS" ]; then
+    err "crates/relay/src/lib.rs: 提取不到 RATE_WINDOW（const RATE_WINDOW: Duration = Duration::from_secs(N);）"
+fi
+RATE_WINDOW_MS=$((RATE_WINDOW_SECS * 1000))
+
 # relay const 断言行：`GATEWAY_RATE_MAX_FRAMES >= K * F * C`——K（密钥全表）/
 # F（流式帧率）是从 web/core 镜像来的乘数字面量，C（双并发）是只存在于该行
 # 的建模常数。`|| true`：无匹配时 grep 退出 1，pipefail + set -e 会误杀脚本
@@ -240,10 +249,10 @@ fi
 
 frames_per_window=''
 if [ -n "$CARD_THROTTLE_MS" ] && [ "$CARD_THROTTLE_MS" -gt 0 ]; then
-    # 单流式帧率 = 限流窗口 10s（relay RATE_WINDOW）÷ 节流间隔。整除时精确
-    # （当前 500ms → 20 帧 / 10s）；不整除向下取整（档位下限口径，至多差
-    # 1 帧 × 密钥数）。
-    frames_per_window=$((10000 / CARD_THROTTLE_MS))
+    # 单流式帧率 = 限流窗口（relay RATE_WINDOW，上方从事实源提取）÷ 节流间隔。
+    # 整除时精确（当前 10000ms ÷ 500ms = 20 帧 / 10s）；不整除向下取整（档位
+    # 下限口径，至多差 1 帧 × 密钥数）。
+    frames_per_window=$((RATE_WINDOW_MS / CARD_THROTTLE_MS))
 fi
 
 if [ -n "$tier_mults" ]; then
@@ -255,7 +264,7 @@ if [ -n "$tier_mults" ]; then
         err "crates/relay/src/lib.rs:$tier_no 档位断言密钥乘数 $key_mult ≠ web 事实源 MAX_KEYS_TOTAL=$MAX_KEYS_TOTAL（crates/web/src/e2e.rs）：$tier_line"
     fi
     if [ -n "$frames_per_window" ] && [ "$rate_mult" -ne "$frames_per_window" ]; then
-        err "crates/relay/src/lib.rs:$tier_no 档位断言帧率乘数 $rate_mult ≠ core 事实源换算 10000ms ÷ CARD_THROTTLE=${CARD_THROTTLE_MS}ms = $frames_per_window（crates/core/src/card_session.rs）：$tier_line"
+        err "crates/relay/src/lib.rs:$tier_no 档位断言帧率乘数 $rate_mult ≠ core 事实源换算 ${RATE_WINDOW_MS}ms ÷ CARD_THROTTLE=${CARD_THROTTLE_MS}ms = $frames_per_window（crates/core/src/card_session.rs）：$tier_line"
     fi
     if [ -n "$MAX_KEYS_TOTAL" ] && [ -n "$frames_per_window" ] && [ -n "$GATEWAY_TIER" ]; then
         tier_floor=$((MAX_KEYS_TOTAL * frames_per_window * concur_mult))
