@@ -1526,7 +1526,11 @@ async fn process_asr_request(
     // 转写体独立 future——完成后（无论成败）先删临时文件再回帧（finally 语义
     // 覆盖超时/失败/成功全部路径）。
     let outcome = run_whisper(bin, model, &wav).await;
-    let elapsed_ms = u64::try_from(unix_ms_now().saturating_sub(started)).unwrap_or(0);
+    // 墙钟毫秒粒度下亚毫秒操作会得 0——转写确实发生了时间，报告下限 1ms
+    // （durationMs=0 对 SPA 展示有误导；.max(1) 让毫秒粒度的取整伪影不外泄）。
+    let elapsed_ms = u64::try_from(unix_ms_now().saturating_sub(started))
+        .unwrap_or(0)
+        .max(1);
     if let Err(e) = std::fs::remove_file(&wav) {
         // best-effort：删除失败仅 warn（tmp 目录无 GC，残留一份 ≤2.5MB 文件
         // 不构成积累面——转写请求频率低；保守记录便于人工排查）。
