@@ -2,6 +2,27 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.48.0] — 2026-12-04
+
+> I4 Claude Code 升级兼容探测与降级遥测（批1+批2）——peer/hook/契约解析链路从"四个静默点零观测"升级为指标可见，Claude Code 升级导致的静默打断从此可被发现。
+
+### Added
+- **peer 协议兼容探测计数与版本 gauge**：六个新指标——
+  - `imagent_peer_registry_parse_fail_total`：注册表 JSON 畸形 / 缺 messagingSocketPath 的跳过计数（原两处静默 continue 点）
+  - `imagent_peer_registry_entries`（gauge）：最近一次 scan 的成功解析条目数——**Claude Code 升级断链的主信号**（条目规则变化 → gauge 归零）
+  - `imagent_peer_frame_malformed_total`：UDS 畸形行跳行计数
+  - `imagent_peer_hook_report_total` / `imagent_peer_hook_report_unmatched_total`：钩子上报对账基准（matched = total − unmatched，断链判定用差量）
+  - `imagent_peer_claude_version_info{version,peer_protocol}`（info gauge）：启动时注册表版本值域一次性写入——**升级发生即信号**
+- 启动契约探测 `probe_registry_compat`（挂在 PeerServer::start 注册前，避免被本网关条目遮蔽）：版本值域 info gauge + 「有 .json 文件但 0 条解析」warn（升级断链第一信号）
+- 行为零变化：全部计数落在既有静默 continue/debug 点，原分支逻辑逐字节保留
+
+### Changed
+- `PeerEntry` 契约投影新增 `version` / `peer_protocol` 字段（加性——原网关从不读取，属 R9 盲区修复）
+- peer/mod.rs 模块头校准注记更新：2026-12-04 对本机 2.1.332 复核结论（安装包静态取证 + 注册表实测条目；C1 注释补实机新字段 peerFeatures/pidDomain/nameSince 与 `<pid>.<64hex>.key` 文件类型）
+
+### 背景
+- Claude Code 上游 4 天 4 版（本机 2.1.332，上游 2.1.336），近期版本动过 hooks/stream-json/权限应答——peer 协议校准锚点 2.1.310 已落后 22 个小版本，本批提供升级静默打断的发现机制；批 3（windows 帧 peerChannelHealth + /health peer 段 + 断链阈值判定）留下轮
+
 ## [1.47.0] — 2026-12-03
 
 > 问题卡跨后端泛化（方案C 切片 1）——codex 后端的用户提问首次接入驾驶舱问题卡；附 D2 超长题面匹配修复。
