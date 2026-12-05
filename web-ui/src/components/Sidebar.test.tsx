@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Sidebar, type ConvItem } from "./Sidebar";
 import type { ThemePref } from "../lib/theme";
-import type { MachineWindows, WindowInfo, WindowStatus } from "../lib/protocol";
+import type { MachineWindows, PeerChannelHealth, PeerChannelHealthState, WindowInfo, WindowStatus } from "../lib/protocol";
 
 afterEach(cleanup);
 
@@ -469,5 +469,68 @@ describe("Sidebar 本地窗口区块（v1.43）", () => {
       vi.advanceTimersByTime(60_000);
     });
     expect(lineOf(rowOf("fresh"))).toBe("空闲 · 1 分钟前");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.49 peer 通道健康徽标：本地窗口区块钩子状态行之下一行（peer 通道：<结论>），
+// 四态配色 ok 绿 / registry_parse_degraded 黄 / no_entries 红 / hook_stale 红；
+// 段缺席（starting 态网关省键 / 旧网关）不渲染——五态里 starting 只以缺席形态
+// 到达 SPA，不在常驻界面挂常灰噪音。
+// ---------------------------------------------------------------------------
+
+describe("Sidebar peer 通道健康徽标（v1.49）", () => {
+  const healthOf = (state: PeerChannelHealthState): PeerChannelHealth => ({
+    state,
+    registryEntries: 3,
+    registryParseFail: 142,
+    frameMalformed: 0,
+    hookReportTotal: 57,
+    hookMatched: 12,
+  });
+
+  /** 挂载侧栏（多机模式 + 空快照，徽标不依赖条目）。 */
+  function mount(windows?: MachineWindows) {
+    render(
+      <Sidebar
+        convs={NO_CONVS}
+        current="web:default"
+        machineOnline={true}
+        machines={["home-mac"]}
+        machinesKnown={true}
+        currentMachine="home-mac"
+        pushEnabled={false}
+        pushAvailable={false}
+        pushBusy={false}
+        themePref="system"
+        onThemeChange={() => {}}
+        onSelect={() => {}}
+        onSelectMachine={() => {}}
+        onCreate={() => {}}
+        windows={windows}
+      />,
+    );
+  }
+
+  it("四态徽标：ok 绿 / registry_parse_degraded 黄 / no_entries 红 / hook_stale 红（文案即结论，title 给解释）", () => {
+    const cases: [PeerChannelHealthState, string, string][] = [
+      ["ok", "正常", "text-emerald-600"],
+      ["registry_parse_degraded", "注册表断链", "text-amber-600"],
+      ["no_entries", "注册表空断", "text-rose-600"],
+      ["hook_stale", "上报断链", "text-rose-600"],
+    ];
+    for (const [state, text, cls] of cases) {
+      cleanup();
+      mount({ hookInstalled: true, items: [], peerChannelHealth: healthOf(state) });
+      const el = screen.getByText(`peer 通道：${text}`);
+      expect(el.className, state).toContain(cls);
+      expect(el.getAttribute("title")).toContain("peer 通道健康");
+    }
+  });
+
+  it("段缺席（starting 省键 / 旧网关）不渲染徽标；本地窗口区块与钩子状态行照常", () => {
+    mount({ hookInstalled: true, items: [] });
+    expect(screen.queryByText(/^peer 通道：/)).toBeNull();
+    expect(screen.getByText("结论自动上报：已开启")).toBeTruthy();
   });
 });

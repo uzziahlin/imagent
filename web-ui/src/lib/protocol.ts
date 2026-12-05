@@ -1229,22 +1229,53 @@ export type WindowInfo = {
   watched: boolean;
 };
 
+/** v1.49 peer 通道健康状态（windows 帧 peerChannelHealth.state 的四值字面量，
+ *  与网关 serde 输出逐字一致；starting（不可判定）态网关侧省略整段——SPA 契约
+ *  只认四值，缺席即旧形态帧或启动首扫前的不可判定窗口，语义见 PeerChannelHealth）。 */
+export type PeerChannelHealthState = "ok" | "registry_parse_degraded" | "no_entries" | "hook_stale";
+
+/** v1.49 peer 通道健康断面（windows 帧可选段 peerChannelHealth，字段名与网关
+ *  契约逐字一致）：state = 判定结论（注册表条目 / 钩子上报链路的对账），其余
+ *  为原始指标投影（自网关进程启动起累计，看趋势不看绝对值——侧栏徽标只消费
+ *  state，其余字段留给排查；网关恒带全键，无缺键形态）。 */
+export type PeerChannelHealth = {
+  state: PeerChannelHealthState;
+  /** 最近一次 scan 解析成功的注册表条目数（归零持续超阈 = 断链主信号）。 */
+  registryEntries: number;
+  /** 注册表条目解析失败累计（benign 基线下也持续缓涨，非零不是信号）。 */
+  registryParseFail: number;
+  /** peer 入站帧解析失败累计（对端帧契约变化信号，不参与判定）。 */
+  frameMalformed: number;
+  /** Stop 钩子上报总量累计（对账基准）。 */
+  hookReportTotal: number;
+  /** 钩子上报对账 matched 累计 = total − unmatched。 */
+  hookMatched: number;
+};
+
 /** v1.43 某机器的窗口快照内容（AppState.windows 的值 / Sidebar 的数据源）：
  *  hookInstalled = 该机器 Claude Code 用户级配置里是否装了指向本网关的 Stop
- *  钩子；items = 在线窗口（网关已按 startedAt 降序、同值按 name 升序排好）。 */
+ *  钩子；items = 在线窗口（网关已按 startedAt 降序、同值按 name 升序排好）；
+ *  v1.49 起 peerChannelHealth = peer 通道健康断面（最新一帧的可选段落表）。 */
 export type MachineWindows = {
   hookInstalled: boolean;
+  /** v1.49 peer 通道健康断面（undefined = 从未收到过该段——旧网关 / 网关
+   *  starting 态省键，侧栏不出健康徽标）。 */
+  peerChannelHealth?: PeerChannelHealth;
   items: WindowInfo[];
 };
 
 /** v1.43 本地窗口快照：应答 windows_query、window_watch 处理完、以及网关轮询
  *  发现快照变化时都会发同一形态的帧。items 可为空数组（peer 通道已启用但没有
- *  在线窗口）。它是机器级数据（不是会话级），不随当前会话变化。 */
+ *  在线窗口）。它是机器级数据（不是会话级），不随当前会话变化。v1.49 起带可选
+ *  段 peerChannelHealth（加性可选段：评估为 starting 时网关省略整键——缺席即
+ *  旧形态帧，旧 SPA 容忍未知字段、新 SPA 消费四值）。 */
 export type WindowsFrame = {
   v: typeof PROTOCOL_VERSION;
   type: "windows";
   machine: string;
   hookInstalled: boolean;
+  /** v1.49 可选段：peer 通道健康断面（缺省 = starting / 旧网关，侧栏不出徽标）。 */
+  peerChannelHealth?: PeerChannelHealth;
   items: WindowInfo[];
 };
 
@@ -1589,6 +1620,41 @@ const backendsOk = (b: unknown): b is BackendsInfo => {
     Array.isArray(r.options) &&
     r.options.length > 0 &&
     r.options.every((x) => typeof x === "string" && x.length > 0)
+  );
+};
+
+// v1.49 windows.peerChannelHealth.state 的四值字面量（与网关 serde 输出逐字一致；
+// starting 态网关侧省键，不在帧契约内）。
+const PEER_HEALTH_STATES: readonly string[] = [
+  "ok",
+  "registry_parse_degraded",
+  "no_entries",
+  "hook_stale",
+];
+
+/** v1.49 健康断面指标形状：有限非负数字（计数器 / gauge 的 JSON 数字投影）。 */
+const peerMetricOk = (v: unknown): boolean =>
+  typeof v === "number" && Number.isFinite(v) && v >= 0;
+
+/** v1.49 windows.peerChannelHealth 段形状（类型谓词，reducer 落表净化用）：state
+ *  四值之一、五个指标均为有限非负数字（网关恒带全键，无缺键形态）。与 backends
+ *  同款：本段纯 UI 可选（侧栏健康徽标），畸形**整段丢弃按缺席**（不拒帧）——
+ *  parseFrame 不拦，reducer 落表处据此净化（徽标优雅降级不渲染，窗口条目与
+ *  hookInstalled 等其余快照段不受牵连）。未知的 state 字面量同按畸形处理：帧
+ *  照常消费（前向容忍），徽标降级缺席——网关加新状态时不致牵连整块看板。 */
+const peerHealthOk = (h: unknown): h is PeerChannelHealth => {
+  if (typeof h !== "object" || h === null) {
+    return false;
+  }
+  const r = h as Record<string, unknown>;
+  return (
+    typeof r.state === "string" &&
+    PEER_HEALTH_STATES.includes(r.state) &&
+    peerMetricOk(r.registryEntries) &&
+    peerMetricOk(r.registryParseFail) &&
+    peerMetricOk(r.frameMalformed) &&
+    peerMetricOk(r.hookReportTotal) &&
+    peerMetricOk(r.hookMatched)
   );
 };
 
@@ -2875,6 +2941,26 @@ function sameWindows(a: readonly WindowInfo[], b: readonly WindowInfo[]): boolea
   );
 }
 
+/** 两份 peer 通道健康断面是否逐字段相同（六个基元字段；任一缺席时按引用同一性
+ *  比较——双方都缺席才算相同）。网关每轮快照都带最新指标（计数器单调涨），内容
+ *  相同即没有新信息，调用方据此保持原 state 引用——与 sameWindows 同纪律。 */
+function samePeerHealth(
+  a: PeerChannelHealth | undefined,
+  b: PeerChannelHealth | undefined,
+): boolean {
+  if (a === undefined || b === undefined) {
+    return a === b;
+  }
+  return (
+    a.state === b.state &&
+    a.registryEntries === b.registryEntries &&
+    a.registryParseFail === b.registryParseFail &&
+    a.frameMalformed === b.frameMalformed &&
+    a.hookReportTotal === b.hookReportTotal &&
+    a.hookMatched === b.hookMatched
+  );
+}
+
 // ---- v1.44 送达回执：本机回显的 ack 状态（见文件头注）----
 
 /** 本机回显条目（StreamEntry 的 user 变体）。 */
@@ -3125,16 +3211,29 @@ function reduceFrame(state: AppState, frame: InboundFrame): AppState {
     case "windows": {
       // v1.43 本地窗口快照：按来源机器整体落表（网关每次给的都是该机器全部
       // 在线窗口，不与旧条目合并）。与现有内容逐项相等时返回原 state。
+      // v1.49：可选 peerChannelHealth 段随快照整体替换（最新值）——纯 UI 段
+      // 畸形整段丢弃按缺席（backends 同款，不拒帧）；缺席 = starting（网关
+      // 省键）/ 旧网关，侧栏不出健康徽标。
       const machine = frame.machine;
       const cur = state.windows[machine];
-      if (cur && cur.hookInstalled === frame.hookInstalled && sameWindows(cur.items, frame.items)) {
+      const health = peerHealthOk(frame.peerChannelHealth) ? frame.peerChannelHealth : undefined;
+      if (
+        cur &&
+        cur.hookInstalled === frame.hookInstalled &&
+        samePeerHealth(cur.peerChannelHealth, health) &&
+        sameWindows(cur.items, frame.items)
+      ) {
         return state;
       }
       return {
         ...state,
         windows: {
           ...state.windows,
-          [machine]: { hookInstalled: frame.hookInstalled, items: frame.items },
+          [machine]: {
+            hookInstalled: frame.hookInstalled,
+            peerChannelHealth: health,
+            items: frame.items,
+          },
         },
       };
     }

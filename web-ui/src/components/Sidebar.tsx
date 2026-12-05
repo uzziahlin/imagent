@@ -7,6 +7,7 @@ import {
   waitingForText,
   windowStatusText,
   type MachineWindows,
+  type PeerChannelHealthState,
   type WindowInfo,
   type WindowStatus,
 } from "../lib/protocol";
@@ -79,6 +80,22 @@ const WINDOW_DOT: Record<WindowStatus, string> = {
 const HOOK_HINT =
   "在电脑上运行 imagent peer hook install 后，每个窗口每一轮的结论会自动同步到对话里";
 
+/** v1.49 peer 通道健康徽标的文案与配色（Record 穷举四值——网关加新状态即编译
+ *  错，逼着同步这条映射）：ok 绿（emerald，随在线点）/ registry_parse_degraded
+ *  黄（amber，随等待）/ no_entries、hook_stale 红（rose，随危险色）。五态里的
+ *  starting（不可判定）网关侧省键——缺席即 starting 口径，不渲染徽标（与旧
+ *  网关无该段同形，不在常驻界面挂常灰噪音）。 */
+const PEER_HEALTH_BADGE: Record<PeerChannelHealthState, { text: string; cls: string }> = {
+  ok: { text: "正常", cls: "text-emerald-600 dark:text-emerald-300" },
+  registry_parse_degraded: { text: "注册表断链", cls: "text-amber-600 dark:text-amber-300" },
+  no_entries: { text: "注册表空断", cls: "text-rose-600 dark:text-rose-300" },
+  hook_stale: { text: "上报断链", cls: "text-rose-600 dark:text-rose-300" },
+};
+
+/** v1.49 健康徽标行的提示：讲清这行在说什么（对齐钩子状态行的 title 惯例）。 */
+const PEER_HEALTH_HINT =
+  "peer 通道健康：网关对注册表条目与钩子上报链路对账的结论；断链时窗口状态可能停止自动更新";
+
 /** v1.43 单个窗口行：整行是进入该窗口会话的按钮（状态点 + 窗口名 + 第二行状态
  *  文字）；星标是行按钮的**同级兄弟**，盖在行的右端，行内容右侧留出星标的位置。
  *  不把星标嵌进行按钮内部：<button> 的内容模型禁止交互型后代，嵌套属无效 HTML
@@ -144,7 +161,9 @@ function WindowRow({
 /** v1.43「本地窗口」区块（机器切换器之下、会话列表之上）：当前机器在线的本地
  *  Claude Code 窗口，每行一个。windows 为 undefined（从未收到过快照：旧网关 /
  *  未启用 peer 通道）时由调用方整块不渲染。相对时间用 useNow 按分钟刷新——
- *  tick 只重渲染本区块，不带动整个侧栏（会话列表）。 */
+ *  tick 只重渲染本区块，不带动整个侧栏（会话列表）。v1.49 起快照带可选
+ *  peerChannelHealth 段时，在钩子状态行下渲染 peer 通道健康徽标（断链显式
+ *  提示——网关侧 warn 用户看不见，只能从这里发现「看板瞎了」）。 */
 function WindowsSection({
   windows,
   onSelectWindow,
@@ -192,6 +211,18 @@ function WindowsSection({
       <div title={HOOK_HINT} className="px-2 pt-1 text-[11px] leading-4 text-ghost">
         结论自动上报：{windows.hookInstalled ? "已开启" : "未安装"}
       </div>
+      {/* v1.49 peer 通道健康徽标：最新一帧带该段才渲染（starting 态网关省键 /
+          旧网关无该段 → 缺席即不渲染，不占位置）；配色文案见 PEER_HEALTH_BADGE */}
+      {windows.peerChannelHealth && (
+        <div
+          title={PEER_HEALTH_HINT}
+          className={`px-2 pt-1 text-[11px] leading-4 ${
+            PEER_HEALTH_BADGE[windows.peerChannelHealth.state].cls
+          }`}
+        >
+          peer 通道：{PEER_HEALTH_BADGE[windows.peerChannelHealth.state].text}
+        </div>
+      )}
     </section>
   );
 }
@@ -228,6 +259,9 @@ function WindowsSection({
  *   （WindowsSection）——当前机器在线的本地 Claude Code 窗口，每行状态点 /
  *   窗口名 / 状态文字与关注星标；点行进入该窗口的会话，点星标关注或取消关注
  *   （两者都上抛给 App）。未收到过快照（windows 缺省）整块不渲染。
+ * - v1.49 peer 通道健康徽标：本地窗口区块钩子状态行之下，快照的可选
+ *   peerChannelHealth 段落表时显示通道对账结论（ok 绿 / registry_parse_degraded
+ *   黄 / no_entries、hook_stale 红）；starting 态网关省键 → 缺席即不渲染。
  *
  * 已知限制：会话内消息历史仅 SPA 内存保留，页面刷新后仅当前卡片由 sync
  * 重发恢复（text/user 回显不重放）。
