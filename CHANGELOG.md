@@ -2,6 +2,14 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.50.0] — 2026-12-05
+
+> I4 收官——健康断面走完「指标→判定→帧→看板」最后一公里：SPA 看板消费 peerChannelHealth 徽标（断链从"网关日志可见"升级为"用户看板直接可见"）+ 卡片 patch 失败聚合计数（持久故障期可观测）。
+
+### Added
+- **SPA 看板 peer 通道健康徽标**（web-ui）：消费 windows 帧加性可选段 `peerChannelHealth`——protocol.ts 类型与网关 serde 契约逐字对齐（state 四值 snake_case + 五指标 camelCase）；落表净化对齐 backends 先例（纯 UI 段畸形整段丢弃按缺席，**不拒帧**——窗口条目不受牵连）；Sidebar「本地窗口」区块新增徽标（正常 绿 / 注册表断链 黄 / 注册表空断、上报断链 红；starting 态网关省键 → 缺席即不渲染，不挂常灰噪音）；`Record` 穷举四值——网关加新状态即 TS 编译错强制同步。测试：parse 兼容/畸形段降级 + reducer 落表幂等 + 徽标四态/缺席渲染（+6 用例，web-ui 全量 1067 绿）
+- **卡片 patch 失败聚合计数 `imagent_card_patch_fail_total`**（core）：`dispatch_patch` 唯一失败出口单点布点（send_card 建卡失败、句柄丢失重发失败、update_card 失败的汇聚点——一次失败恰好 +1）；持久故障（平台 token 失效）期间卡片滞留「生成中」原仅逐条 warn 可见、兜底 `sweep_live_cards` 只在启动扫描跑，本计数补故障期聚合可观测信号（看增速）。测试：create_fail / 普通 update 失败两路径各恰好 +1 + 成功路径不变（+3 用例，重试抗全局计数器并行干扰）
+
 ## [1.49.0] — 2026-12-05
 
 > I4 批3——断链判定闭环 + 观测出口：peer 通道健康五态可从 windows 帧与 /health 消费，Claude Code 升级断链从"指标可见"升级为"看板显式 degraded"。
