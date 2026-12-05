@@ -2280,3 +2280,18 @@
 - iLink ↔ Claude Code 闭环网关：扫码登录 → 收私聊（文字+语音转写）→ 白名单鉴权 → `claude -p --allowedTools Read,Edit` → 捕获 session_id → 回传 → `--resume` 续接。
 - 四 crate：`core`（`Platform`/`Backend` trait + `Dispatcher` + `Auth` + session 路由）、`ilink`（登录/收发文本）、`claude`（CLI backend，stream-json 解析）、`store`（sessions/sync_buf/context_tokens/credentials）。
 - `/new` 命令；per-conv 串行；store 文件 0600 / 目录 0700。
+
+## [1.49.0] — 2026-12-05
+
+> I4 批3——断链判定闭环 + 观测出口：peer 通道健康五态可从 windows 帧与 /health 消费，Claude Code 升级断链从"指标可见"升级为"看板显式 degraded"。
+
+### Added
+- **peer 通道健康断面**（core/peer/health.rs）：批1/批2 指标闭环成判定——五态（ok / registry_parse_degraded / no_entries / hook_stale / starting）；benign 基线规避设计（entries 归零为主信号——网关自注册条目恒在场，归零≠没开窗口；parse_fail 突增仅区分形态；hook 对账走 TurnEnd-vs-matched 时序锚定 300s 窗）
+- **windows 帧 `peerChannelHealth` 加性可选段**（starting 态省键；旧 SPA 容忍未知字段零改动——方案C fp 先例同款）；**/health JSON `peerChannel` 段**（含 registryDir 供运维）
+- **降级口径**：断链 episode 一次性 warn（恢复后重新武装，防日志风暴）+ 看板显式 degraded，不静默空转
+- 断链阈值判定 ×12 单测（两形态触发/正常基线不触发/120 轮 benign 噪声不误报/瞬时归零自愈/warn 每 episode 一次/hook stale 触发与解除/优先级/帧投影收敛/serde 字面量钉死）
+
+### Changed
+- `spawn_metrics_server` 装配型函数 8 参数 `#[allow(clippy::too_many_arguments)]`（peerChannel 段接线引入，拆 struct 收益低于调用点成本——注释说明）
+
+## [1.48.1] — 2026-12-04
