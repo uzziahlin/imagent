@@ -1371,6 +1371,9 @@ async fn main() -> Result<()> {
                     http_token,
                     wecom_logged_in_hint,
                     webhook_listening,
+                    // I4 批3：/health peer 段的在场开关——peer server 实际起
+                    // 来才有（fail-open 启动失败不给假数据）。
+                    peer_server.is_some(),
                 );
             }
             if let Some(listener) = webhook_listener {

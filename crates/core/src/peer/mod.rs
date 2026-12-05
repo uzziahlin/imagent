@@ -45,6 +45,13 @@
 //!   上报处理、web 平台（`windows` 帧数据源）四处共用。
 //! - 钩子上报：Claude Code 的 Stop 钩子经 `imagent peer-hook` 客户端把本轮结论
 //!   作为 hook 帧（[`PeerFrame::Hook`]）写到本网关 socket，同样**不回写**。
+//!
+//! v1.49（I4 批3）健康断面：[`health`] 把批1/批2 指标闭环成断链判定
+//! （entries 归零为主、parse_fail 突增与 hook 对账为辅）+ 一次性 warn 降级
+//! 口径，windows 帧 `peerChannelHealth` 与运维 `/health` peer 段共用同一份
+//! 评估；本模块的 scan / apply_snapshot / set_hook_installed 是它的观测布点。
+
+pub mod health;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -696,6 +703,8 @@ impl PeerRegistry {
     pub fn scan(&self) -> Vec<PeerEntry> {
         let Ok(rd) = std::fs::read_dir(&self.dir) else {
             METRICS.peer_registry_entries.set(0);
+            // I4 批3：健康断面观测（归零 + 当前 parse_fail——断链判定锚点）。
+            health::observe_scan(0, METRICS.peer_registry_parse_fail.get(), Instant::now());
             return Vec::new();
         };
         let mut rows = Vec::new();
@@ -766,6 +775,12 @@ impl PeerRegistry {
             });
         }
         METRICS.peer_registry_entries.set(rows.len() as i64);
+        // I4 批3：健康断面观测（gauge 与 parse_fail 同源同刻喂给判定簿）。
+        health::observe_scan(
+            rows.len() as i64,
+            METRICS.peer_registry_parse_fail.get(),
+            Instant::now(),
+        );
         rows
     }
 
@@ -1293,6 +1308,9 @@ impl PeerState {
     /// 更新钩子安装态；返回是否发生变化（变化时轮询任务补推一帧 `windows`，
     /// 用户装完钩子不必等到下一次快照变化才看到 `hookInstalled` 翻转）。
     pub fn set_hook_installed(&self, installed: bool) -> bool {
+        // I4 批3：hook 断链判定的安装态门（值不变也是幂等透传——观测簿取
+        // 最近一次已知态）。
+        health::observe_hook_installed(installed);
         let mut inner = self.inner.lock();
         if inner.hook_installed == installed {
             return false;
@@ -1366,6 +1384,9 @@ impl PeerState {
                 && w.status == WindowStatus::Idle
                 && w.status_updated_at > prev.status_updated_at);
             if turn_end {
+                // I4 批3：hook 断链判定的时序锚点（push 与否都算——未关注窗口
+                // 的一轮结束也是真实一轮）。
+                health::observe_turn_end(now);
                 let push = inner.turn_end_push_allowed(&w.name, now);
                 events.push(WindowEvent {
                     name: w.name.clone(),

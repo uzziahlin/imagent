@@ -431,6 +431,17 @@ fn unix_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// I4 批3：windows 帧的 `peerChannelHealth` 投影。共享态在场（= peer server
+/// 在运行，看板场景必然满足）才评估；评估为 starting（不可判定——启动首扫
+/// 前的短暂窗口）时收敛为 None，帧省略键保持 v1.43 旧形态字节。评估是纯读
+/// （core METRICS + 观测簿），无 IO、不阻塞出站泵。
+fn peer_channel_frame_health(
+    state: Option<&Arc<PeerState>>,
+) -> Option<imagent_core::peer::health::PeerChannelHealth> {
+    state?;
+    imagent_core::peer::health::peer_channel_health(Instant::now()).to_frame()
+}
+
 /// sync responder：消费 client 转来的 sync 通道请求——`sync` 重发卡片缓存
 /// （card 帧，state 依 terminal，v1.1 起带本机 machine 字段——与首发帧同
 /// 形）；v1.42 `approvals_query` 回待审批快照（approvals 帧）；v1.43
@@ -512,7 +523,8 @@ fn handle_sync_request(
                 return;
             };
             let windows = state.windows();
-            match encode_windows_frame(machine_id, state.hook_installed(), &windows) {
+            let health = peer_channel_frame_health(Some(&state));
+            match encode_windows_frame(machine_id, state.hook_installed(), &windows, health) {
                 Ok(json) => {
                     if let Err(e) = outbound_tx.try_send(json) {
                         warn!(
@@ -2238,10 +2250,12 @@ impl Platform for WebPlatform {
     /// 但此时也不存在轮询任务，本钩子无人调）。帧带本机 machine（v1.1 出站
     /// 业务帧约定），E2E 会话活跃时随 `send_business` 逐 sid 加密。
     fn on_windows_changed(&self, windows: &[WindowInfo]) {
-        let hook_installed = lock_or_recover(&self.peer_state)
+        let peer_state = lock_or_recover(&self.peer_state);
+        let hook_installed = peer_state
             .as_ref()
             .is_some_and(|state| state.hook_installed());
-        match encode_windows_frame(&self.machine_id, hook_installed, windows) {
+        let health = peer_channel_frame_health(peer_state.as_ref());
+        match encode_windows_frame(&self.machine_id, hook_installed, windows, health) {
             Ok(json) => {
                 if let Err(e) = self.enqueue(json) {
                     warn!(

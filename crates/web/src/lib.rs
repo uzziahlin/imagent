@@ -205,6 +205,7 @@ pub use key::GatewayCredential;
 pub use platform::{AsrContext, WebPlatform};
 
 use crate::platform::ApprovalSnapshotItem;
+use imagent_core::peer::health::PeerChannelHealth;
 use imagent_core::peer::{WindowInfo, WindowStatus};
 use imagent_core::question::{encode_answer_text, parse_answer_entries, Question};
 use imagent_core::{
@@ -798,8 +799,12 @@ struct WindowItemFrame<'a> {
 }
 
 /// windows 快照帧（struct 序列化保持声明序：`v`、`type`、`machine`、
-/// `hookInstalled`、`items`）。`items` 为空时输出 `"items":[]`，**不省略键**
-/// ——空数组即「peer 通道已启用但当前没有在线窗口」的权威结论。
+/// `hookInstalled`、`peerChannelHealth`?、`items`）。`items` 为空时输出
+/// `"items":[]`，**不省略键**——空数组即「peer 通道已启用但当前没有在线
+/// 窗口」的权威结论。`peerChannelHealth` 是 I4 批3 的加性可选段（旧 SPA
+/// 容忍未知字段，方案C fp 先例同款；评估为 starting 时省略键）。`items`
+/// 空 + `state:"ok"` = 「没开窗口」；degraded 态 = 「看板瞎了」——两态从
+/// 此可区分，SPA 显式提示而非静默空白。
 #[derive(Serialize)]
 struct WindowsFrame<'a> {
     v: u8,
@@ -808,6 +813,8 @@ struct WindowsFrame<'a> {
     machine: &'a str,
     #[serde(rename = "hookInstalled")]
     hook_installed: bool,
+    #[serde(rename = "peerChannelHealth", skip_serializing_if = "Option::is_none")]
+    peer_channel_health: Option<PeerChannelHealth>,
     items: Vec<WindowItemFrame<'a>>,
 }
 
@@ -824,17 +831,21 @@ fn window_status_str(status: &WindowStatus) -> &'static str {
 
 /// windows 快照帧药化（`windows_query` 的应答、`window_watch` 后的重发、轮询
 /// 发现变化时的主动推送共用）。`windows` 须已按 core `sort_windows` 排好
-/// （`PeerState::windows()` 的产出即是）——帧字节可复现。
+/// （`PeerState::windows()` 的产出即是）——帧字节可复现。`health` 是 peer
+/// 通道健康断面的帧投影（core 评估 + `to_frame()` 收敛；None = 不可判定 /
+/// 调用方未接，帧保持 v1.43 旧形态字节）。
 pub(crate) fn encode_windows_frame(
     machine: &str,
     hook_installed: bool,
     windows: &[WindowInfo],
+    health: Option<PeerChannelHealth>,
 ) -> Result<String> {
     let frame = WindowsFrame {
         v: 1,
         kind: "windows",
         machine,
         hook_installed,
+        peer_channel_health: health,
         items: windows
             .iter()
             .map(|w| WindowItemFrame {
@@ -2298,13 +2309,14 @@ mod tests {
     /// `items` 空时输出 `[]` 不省略键；`status` 四值字面量。
     #[test]
     fn windows_frame_byte_level() {
-        // 空清单（peer 通道已启用但没有在线窗口）：键不省略。
+        // 空清单（peer 通道已启用但没有在线窗口）：键不省略。health = None
+        // 即 v1.43 旧形态字节（加性字段缺席）。
         assert_eq!(
-            encode_windows_frame("home-mac", true, &[]).unwrap(),
+            encode_windows_frame("home-mac", true, &[], None).unwrap(),
             r#"{"v":1,"type":"windows","machine":"home-mac","hookInstalled":true,"items":[]}"#
         );
         assert_eq!(
-            encode_windows_frame("home-mac", false, &[]).unwrap(),
+            encode_windows_frame("home-mac", false, &[], None).unwrap(),
             r#"{"v":1,"type":"windows","machine":"home-mac","hookInstalled":false,"items":[]}"#
         );
         let win = |name: &str, status: WindowStatus| WindowInfo {
@@ -2326,7 +2338,7 @@ mod tests {
         waiting.status_updated_at = Some(1_795_352_000_000);
         waiting.watched = true;
         assert_eq!(
-            encode_windows_frame("home-mac", true, &[idle, waiting]).unwrap(),
+            encode_windows_frame("home-mac", true, &[idle, waiting], None).unwrap(),
             r#"{"v":1,"type":"windows","machine":"home-mac","hookInstalled":true,"items":[{"name":"jormungandr-f8","status":"idle","cwd":"/Users/demo/work/api","startedAt":1795114000000,"statusUpdatedAt":1795351568790,"watched":false},{"name":"imagent-a7","status":"waiting","waitingFor":"dialog open","cwd":"/Users/demo/work/b","startedAt":1795115000000,"statusUpdatedAt":1795352000000,"watched":true}]}"#
         );
         // 可选字段为 None → 省略键；status 其余取值字面量。
@@ -2340,7 +2352,7 @@ mod tests {
             watched: false,
         };
         assert_eq!(
-            encode_windows_frame("m", false, &[bare]).unwrap(),
+            encode_windows_frame("m", false, &[bare], None).unwrap(),
             r#"{"v":1,"type":"windows","machine":"m","hookInstalled":false,"items":[{"name":"w","status":"busy","cwd":"/c","watched":false}]}"#
         );
         for (status, literal) in [
@@ -2349,12 +2361,43 @@ mod tests {
             (WindowStatus::Waiting, "waiting"),
             (WindowStatus::Unknown, "unknown"),
         ] {
-            let json = encode_windows_frame("m", false, &[win("w", status)]).unwrap();
+            let json = encode_windows_frame("m", false, &[win("w", status)], None).unwrap();
             assert!(
                 json.contains(&format!(r#""status":"{literal}""#)),
                 "{literal}：{json}"
             );
         }
+    }
+
+    /// I4 批3 peerChannelHealth 投影：加性可选段，键序在 hookInstalled 之后、
+    /// items 之前；Some 时内嵌驼峰对象（键序 = core 声明序）；to_frame 收敛
+    /// 后 starting 不会出现在帧里（None 即旧形态，既有字节级用例即回归钉）。
+    #[test]
+    fn windows_frame_peer_channel_health_projection() {
+        use imagent_core::peer::health::{PeerChannelHealth, PeerChannelHealthState};
+        let health = PeerChannelHealth {
+            state: PeerChannelHealthState::Ok,
+            registry_entries: 3,
+            registry_parse_fail: 142,
+            frame_malformed: 0,
+            hook_report_total: 57,
+            hook_matched: 12,
+        };
+        assert_eq!(
+            encode_windows_frame("home-mac", true, &[], Some(health.clone())).unwrap(),
+            r#"{"v":1,"type":"windows","machine":"home-mac","hookInstalled":true,"peerChannelHealth":{"state":"ok","registryEntries":3,"registryParseFail":142,"frameMalformed":0,"hookReportTotal":57,"hookMatched":12},"items":[]}"#
+        );
+        // degraded 态字面量原样透传（看板显式 degraded 的数据源）。
+        let degraded = PeerChannelHealth {
+            state: PeerChannelHealthState::RegistryParseDegraded,
+            ..health
+        };
+        let json = encode_windows_frame("m", false, &[], Some(degraded)).unwrap();
+        assert!(
+            json.contains(r#""peerChannelHealth":{"state":"registry_parse_degraded""#),
+            "{json}"
+        );
+        assert!(json.contains(r#""items":[]"#), "{json}");
     }
 
     /// v1.42 approvals 快照帧字节级（共享契约）：键名驼峰、声明序（v / type /
