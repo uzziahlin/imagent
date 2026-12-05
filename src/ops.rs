@@ -162,6 +162,18 @@ pub(crate) fn apply_agent_sandbox(
     plan
 }
 
+/// I4 批3：/health 的 peer 段（peer server 运行中才有——键缺席 = 未启用 /
+/// 启动失败）。核心值直接来自 core 的健康断面评估（纯读 METRICS + 观测簿，
+/// 与 windows 帧 `peerChannelHealth` 同一份判定）；`registryDir` 是给运维的
+/// 排查入口（Claude Code 注册表目录——条目文件名规则 / 条目形状的落点）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerChannelSegment {
+    #[serde(flatten)]
+    health: imagent_core::peer::health::PeerChannelHealth,
+    registry_dir: Option<String>,
+}
+
 /// `/health` 返回的 JSON 载荷。
 #[derive(Serialize)]
 struct Health {
@@ -181,6 +193,23 @@ struct Health {
     /// webhook_addr；`true` = 已 bind 且 serve 中；`false` = 配置了但未监听
     ///（[[webhook]] 表空 / 地址解析失败，启动日志有对应 warn）。
     webhook_listening: Option<bool>,
+    /// I4 批3：peer 通道健康断面。键缺席 = peer 未启用 / 启动失败（探针按
+    /// 「无数据」理解）；在场的 `state` 含 starting（启动首扫前的不可判定
+    /// 窗口——脚本需要原始值，不经帧层 to_frame 收敛）。
+    #[serde(rename = "peerChannel", skip_serializing_if = "Option::is_none")]
+    peer_channel: Option<PeerChannelSegment>,
+}
+
+/// peer 段构造（纯函数便于单测）。`running` = peer server 本次运行实际在跑
+///（main 装配：`peer_server.is_some()`——fail-open 启动失败不给假数据）。
+fn peer_channel_segment(running: bool) -> Option<PeerChannelSegment> {
+    if !running {
+        return None;
+    }
+    Some(PeerChannelSegment {
+        health: imagent_core::peer::health::peer_channel_health(Instant::now()),
+        registry_dir: imagent_core::peer::default_registry_dir().map(|p| p.display().to_string()),
+    })
 }
 
 /// 共享给 axum handler 的状态。
@@ -198,6 +227,8 @@ struct HttpState {
     token: Option<String>,
     /// P2-2（code-review v14）：webhook 监听三态（见 [`Health::webhook_listening`]）。
     webhook_listening: Option<bool>,
+    /// I4 批3：peer server 是否实际在跑（/health peer 段的在场开关）。
+    peer_channel_running: bool,
 }
 
 /// S7：读取可选的 HTTP Bearer 鉴权 token（`IMAGENT_HTTP_TOKEN`）。
@@ -245,6 +276,9 @@ fn bearer_authorized(headers: &axum::http::HeaderMap, token: Option<&str>) -> bo
     diff == 0
 }
 
+// 装配型函数：参数随 /health 段扩展线性增长（v1.48.1 peerChannel 段 +1 达 8），
+// 拆 params struct 的收益低于调用点改动成本——allow 并注释保留直读形态。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_metrics_server(
     listener: tokio::net::TcpListener,
     store: imagent_store::Store,
@@ -253,6 +287,8 @@ pub(crate) fn spawn_metrics_server(
     token: Option<String>,
     logged_in_hint: Option<bool>,
     webhook_listening: Option<bool>,
+    // I4 批3：peer server 是否实际在跑（/health peer 段的在场开关）。
+    peer_channel_running: bool,
 ) {
     // P2-2（code-review v14）：listener 由调用方 bind 好后传入（bind 提前 +
     // 失败可见性见调用点注释）。
@@ -267,6 +303,7 @@ pub(crate) fn spawn_metrics_server(
         token,
         logged_in_hint,
         webhook_listening,
+        peer_channel_running,
     };
     let app = Router::new()
         .route("/metrics", get(metrics_handler))
@@ -305,6 +342,7 @@ async fn health_handler(
                 outbox_pending: -1,
                 metrics_listening: true,
                 webhook_listening: st.webhook_listening,
+                peer_channel: None,
             }),
         );
     }
@@ -336,6 +374,7 @@ async fn health_handler(
         // P2-2（code-review v14）：能应答即 metrics 在监听；webhook 三态透传。
         metrics_listening: true,
         webhook_listening: st.webhook_listening,
+        peer_channel: peer_channel_segment(st.peer_channel_running),
     };
     (StatusCode::OK, Json(body))
 }
@@ -700,6 +739,51 @@ mod metrics_auth_tests {
     /// 进程级 env 在并行测试间共享，不宜 set_var 直接断言）。
     #[test]
     fn blank_env_token_means_unset() {}
+}
+
+/// I4 批3：/health 的 peer 段构造契约——未运行省键、运行中五核心值 +
+/// registryDir 齐全（entries gauge 置正 → 判定 ok；本测试二进制无 scan
+/// 布点、观测簿无 TurnEnd 锚点，全局态确定）。
+#[cfg(test)]
+mod peer_channel_segment_tests {
+    use super::*;
+
+    #[test]
+    fn absent_when_peer_not_running() {
+        assert!(
+            peer_channel_segment(false).is_none(),
+            "peer 未运行 → 键省略"
+        );
+    }
+
+    #[test]
+    fn shape_is_complete_when_running() {
+        let seg = peer_channel_segment(true).expect("运行中必有段");
+        // 键序按线上字节断言（to_value 的 Map 按键排序，测不出声明序）；
+        // flatten 后核心值打头、registryDir 收尾。**只断键存在与键序**——
+        // state/数值取决于进程级 METRICS 与观测簿，peer_hook 等同二进制测试
+        // 会并发 scan 改写全局 gauge，断具体值会引入偶发。
+        let json = serde_json::to_string(&seg).unwrap();
+        let mut pos = None;
+        for key in [
+            "state",
+            "registryEntries",
+            "registryParseFail",
+            "frameMalformed",
+            "hookReportTotal",
+            "hookMatched",
+            "registryDir",
+        ] {
+            let tag = format!(r#""{key}":"#);
+            let found = json
+                .find(&tag)
+                .unwrap_or_else(|| panic!("缺 {key}：{json}"));
+            if let Some(prev) = pos {
+                assert!(found > prev, "键序漂移：{key} 应在其前键之后：{json}");
+            }
+            pos = Some(found);
+        }
+    }
 }
 
 /// P2-1b（code-review v14）：SIGHUP 不可热载键快照对比单测——逐键变化被报出、
