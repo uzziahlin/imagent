@@ -651,6 +651,11 @@ async fn dispatch_patch(env: &PatchEnv, state: &Mutex<CardState>, terminal: Card
         Ok(()) => true,
         Err(e) => {
             warn!(target: "imagent::core", error = %e, "卡片更新失败");
+            // 失败聚合计数：此处为全部卡片发送/更新失败路径的唯一汇聚点（含
+            // create_fail 与句柄丢失重发失败），单点布点保证一次失败恰好 +1
+            // ——持久故障（平台 token 失效等）期间卡片滞留「生成中」仅有逐条
+            // warn 可见，本计数是聚合可观测信号（imagent_card_patch_fail_total）。
+            crate::metrics::METRICS.card_patch_fail.inc();
             false
         }
     };
@@ -881,6 +886,113 @@ mod tests {
         for ext in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
         }
+    }
+
+    /// create_fail 路径计数恰好 +1：无句柄直接 finalize（终态 send_card 失败
+    /// = create_fail 路径），失败出口单点计数一次。不 append_text——避免首帧
+    /// 与终态的调度竞态，会话恰好失败一次。全局计数器被同 binary 并行测试
+    /// 共享，精确断言偶发失配时整体重试——真实回归（布点重复 / 漏计）会稳定
+    /// 失败，不因此被掩盖（与 metrics.rs channel_depth_slot 同款策略）。
+    #[tokio::test]
+    async fn card_patch_fail_counts_once_on_create_fail() {
+        for _ in 0..100 {
+            let plat = Arc::new(FailingCardPlatform {
+                sent_text: StdMutex::new(Vec::new()),
+            });
+            let (store, db) = tmp_store("patch-fail-create").await;
+            let conv = ConvId("c1".into());
+            let mut s = CardSession::new(
+                store,
+                conv.clone(),
+                plat.clone(),
+                ReplyHint::None,
+                Default::default(),
+            );
+            let before = crate::metrics::METRICS.card_patch_fail.get();
+            s.finalize(Some("最终结论"), &[], CardTerminal::Done).await;
+            let counted = crate::metrics::METRICS.card_patch_fail.get() == before + 1;
+            rm_db(&db);
+            if counted {
+                return;
+            }
+        }
+        panic!("create_fail 失败计数恰好 +1 断言持续不成立（布点重复/漏计的回归，非并行干扰）");
+    }
+
+    /// 普通 patch 失败路径计数恰好 +1：首帧 send_card 成功（等登记落定后再取
+    /// 基线，差值只含终态）、终态 update_card 失败（非句柄丢失，不触发自愈）
+    /// ——出口单点计数一次。重试策略同上。
+    #[tokio::test]
+    async fn card_patch_fail_counts_once_on_update_fail() {
+        for _ in 0..100 {
+            let (store, db) = tmp_store("patch-fail-update").await;
+            let plat = Arc::new(RecordingCardPlatform {
+                name: "mock-rec",
+                update_fails: true,
+                updates: StdMutex::new(Vec::new()),
+                run_secs_seen: StdMutex::new(Vec::new()),
+            });
+            let conv = ConvId("c1".into());
+            let mut s = CardSession::new(
+                store.clone(),
+                conv.clone(),
+                plat.clone(),
+                ReplyHint::None,
+                Default::default(),
+            );
+            s.append_text("流式片段");
+            // 首帧 send_card 成功不计数；登记落定后再取基线。
+            wait_until(|| async { store.list_live_cards().await.is_ok_and(|r| r.len() == 1) })
+                .await;
+            let before = crate::metrics::METRICS.card_patch_fail.get();
+            s.finalize(Some("结论"), &[], CardTerminal::Done).await;
+            let counted = crate::metrics::METRICS.card_patch_fail.get() == before + 1;
+            rm_db(&db);
+            if counted {
+                return;
+            }
+        }
+        panic!("update_card 失败计数恰好 +1 断言持续不成立（布点重复/漏计的回归，非并行干扰）");
+    }
+
+    /// 成功路径不增计数：send_card/update_card 全成功的会话（首帧建卡 + 终态
+    /// 更新）应保持 `imagent_card_patch_fail_total` 不变。全局计数器被同 binary
+    /// 的并行测试共享（失败路径测试会写入），断言偶发失配时整体重试——真实
+    /// 回归会稳定失败，不因此被掩盖（与 metrics.rs channel_depth_slot 同款策略）。
+    #[tokio::test]
+    async fn card_patch_fail_counter_unchanged_on_success() {
+        for _ in 0..100 {
+            let (store, db) = tmp_store("patch-ok-counter").await;
+            let plat = Arc::new(RecordingCardPlatform {
+                name: "mock-rec",
+                update_fails: false,
+                updates: StdMutex::new(Vec::new()),
+                run_secs_seen: StdMutex::new(Vec::new()),
+            });
+            let conv = ConvId("c1".into());
+            let mut s = CardSession::new(
+                store.clone(),
+                conv.clone(),
+                plat.clone(),
+                ReplyHint::None,
+                Default::default(),
+            );
+            let before = crate::metrics::METRICS.card_patch_fail.get();
+            s.append_text("流式片段");
+            // 等首帧真正落发（send_card 成功登记）——终态走 update_card，
+            // 两条成功路径都真实发生。
+            wait_until(|| async { store.list_live_cards().await.is_ok_and(|r| r.len() == 1) })
+                .await;
+            s.finalize(Some("完成"), &[], CardTerminal::Done).await;
+            let rows = store.list_live_cards().await.expect("list");
+            let unchanged =
+                rows.is_empty() && crate::metrics::METRICS.card_patch_fail.get() == before;
+            rm_db(&db);
+            if unchanged {
+                return;
+            }
+        }
+        panic!("成功路径计数不变断言持续不成立（真实回归，非并行测试干扰）");
     }
 
     /// 卡片收发全记录的平台 mock：send_card 恒成功返回句柄；update_card 按开关

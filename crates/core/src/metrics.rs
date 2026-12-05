@@ -61,6 +61,12 @@ pub struct Metrics {
     /// （平台 send_card/update_card + live_cards 登记落库）。bucket 对齐时延类
     /// 建议分布（5ms～10s）。
     pub card_patch_seconds: Histogram,
+    /// 卡片 patch 失败数——card_session `dispatch_patch` 失败出口（send_card
+    /// 建卡失败、句柄丢失重发失败、update_card 失败的唯一汇聚点）每次 +1。
+    /// 持久故障（平台 token 失效）期间卡片滞留「生成中」仅逐条 warn 可见，
+    /// 兜底 `sweep_live_cards` 只在启动扫描跑——本计数（看增速）是故障期的
+    /// 聚合可观测信号。
+    pub card_patch_fail: IntCounter,
     /// T11：文本平台合帧 flush 的字节量（round::TextCoalescer::flush）。观察
     /// P2-11 合帧效果——delta 级 chunk（claude-acp）应聚成较大消息而非逐条
     /// 发送；bucket 对数分布（16B～64KB）。
@@ -170,6 +176,11 @@ impl Metrics {
                 vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
             )
             .expect("register card_patch_seconds"),
+            card_patch_fail: register_int_counter!(
+                "imagent_card_patch_fail_total",
+                "卡片 patch 失败数（dispatch_patch 失败出口：建卡/更新失败均计）"
+            )
+            .expect("register card_patch_fail"),
             text_flush_bytes: register_histogram!(
                 "imagent_text_flush_bytes",
                 "文本平台合帧 flush 的字节量（TextCoalescer::flush，观察合帧效果）",
@@ -295,6 +306,7 @@ mod tests {
         METRICS.agent_channel_depth.set(3);
         METRICS.agent_channel_depth.set(0);
         METRICS.card_patch_seconds.observe(0.05);
+        METRICS.card_patch_fail.inc();
         METRICS.text_flush_bytes.observe(256.0);
         // I4：peer 探测六指标——计数器观测一次，gauge 平衡，info gauge 子指标
         // 用完移除（全局 registry 共享，不留测试 label 残值）。
@@ -356,6 +368,10 @@ mod tests {
         assert!(
             out.contains("imagent_card_patch_seconds"),
             "missing card_patch_seconds: {out}"
+        );
+        assert!(
+            out.contains("imagent_card_patch_fail_total"),
+            "missing card_patch_fail: {out}"
         );
         assert!(
             out.contains("imagent_text_flush_bytes"),
