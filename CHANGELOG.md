@@ -2,6 +2,18 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.50.3] — 2026-12-06
+
+> 输入区体验批（闲时任务池 P1 A/B 部分）：键盘顶起留白修复 + 输入框加高；结构性重排方案另行决策。
+
+### Fixed
+
+- **键盘弹起时输入框被顶出、原位留白（间歇性）**：视口跟踪自 main.tsx 抽出为 lib/viewport.ts 并加固——原实现只监听 `resize`，而 iOS 聚焦底部输入框时先平移文档（scrollY>0）让输入框「入视」、键盘动画期 Safari 还会在处理器的 `scrollTo(0,0)` 之后再次自动平移、键盘已开着再点时高度不变根本没有 resize 事件——三个时序缺口叠加，滚动残留无人清理即留白。修复：`resize`/`scroll`/`focusin` 三触发 + 12 帧 rAF settle 压制窗（帧内检出 scrollY/offsetTop 残留即跨帧归零，新触发 cancel 旧窗不叠窗，帧尽即停）。测试 +6（jsdom 注入 fake visualViewport/rAF/scrollTo）。
+
+### Changed
+
+- **输入框加高**：自适应上限 164→260px（6→10 行）、默认 1→3 行；高度上限随键盘收缩 `min(260, visualViewport.height×0.4)`——键盘弹起时 ≈132px，消息区保留 60% 不被输入框吃光；桌面恒 260px。单行按钮布局（📷 🎤 输入框 发送 停止）本版未动，结构性重排（输入框独占整行 + 底部工具栏等）按池协议另行决策。测试 +2（rows=3 与 max-h 类钉）。
+
 ## [1.50.2] — 2026-12-06
 
 > 手机端回车换行（闲时任务池 P1）：触屏软键盘回车 = 输入框换行，发送只认「发送」按钮；桌面键位零变化。
