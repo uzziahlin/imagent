@@ -13,10 +13,11 @@ import {
 import { useVoiceRecorder } from "./useVoiceRecorder";
 
 /**
- * 输入区自适应高度上限：6 行（text-base 行高 24px × 6 + 上下 padding 20px =
- * 164px）。text-base（16px）：字号 <16px 时 iOS Safari 聚焦会自动放大整页。
+ * 输入区自适应高度上限：10 行（text-base 行高 24px × 10 + 上下 padding 20px =
+ * 260px，v1.50.3 从 6 行/164px 加高——长文输入少翻页）。text-base（16px）：
+ * 字号 <16px 时 iOS Safari 聚焦会自动放大整页。
  */
-const MAX_TEXTAREA_HEIGHT = 164;
+const MAX_TEXTAREA_HEIGHT = 260;
 
 /** 占位文案按连接态分流：ready 可用；connecting 过渡态；reconnecting/superseded
  *  明确告知断线（superseded 引导点上方「重新连接」）；e2eBlocked 引导看横幅。 */
@@ -129,6 +130,10 @@ const ASR_SEND_FAIL_TEXT = "语音识别请求发送失败，请重试";
  * （pointer: fine/none）回车发送 / Shift+Enter 换行 / 命令面板 v1.43 语义全部
  * 零变化。判定 mount 时探测一次（matchMedia 缺席按桌面计，同 isIosStandalone
  * 先例；iPad 触屏 coarse 按触屏规则走，属预期边界）。
+ * v1.50.3 输入框加高 + 键盘态上限：自适应上限 164→260px（6→10 行）、默认
+ * rows 1→3；高度上限随键盘收缩——min(260, vv.height×0.4)，键盘弹起时
+ * ≈132px，消息区保留 60%；视口跟踪加固（键盘顶起留白修复）在 lib/viewport.ts。
+ * 结构性重排走 blocked 决策，本版未动行布局。
  */
 export function Composer({
   status,
@@ -363,15 +368,22 @@ export function Composer({
   const paletteOpen = matches.length > 0;
   const selIdx = Math.min(sel, matches.length - 1);
 
-  // 内容变化即重算高度（发送清空后回缩到 1 行）。v1.42：切换会话后载入的
+  // 内容变化即重算高度（发送清空后回缩到默认 3 行）。v1.42：切换会话后载入的
   // 草稿同样改变 text，高度随之重算（两段草稿恰好同文时无需重算）。
+  // v1.50.3 键盘态上限：min(260, vv.height×0.4)——键盘弹起时（iPhone 键盘
+  // 可视高 ~330px）上限 ≈132px，0.4 的取舍是给消息区留 60% 不被输入框吃光；
+  // 桌面 vv.height 大，恒为 260。
   useLayoutEffect(() => {
     const el = taRef.current;
     if (!el) {
       return;
     }
+    const cap = Math.min(
+      MAX_TEXTAREA_HEIGHT,
+      Math.round((window.visualViewport?.height ?? 800) * 0.4),
+    );
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, cap)}px`;
   }, [text]);
 
   const submit = () => {
@@ -637,7 +649,10 @@ export function Composer({
             }}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
-            rows={1}
+            /* v1.50.3：默认 3 行起步（text-base 24px×3 + padding ≈92px，
+               无内容也占 3 行——自适应以 scrollHeight 计，空态兜底
+               clientHeight，不会塌到 0 高） */
+            rows={3}
             placeholder={
               e2eBlocked
                 ? E2E_BLOCKED_PLACEHOLDER
@@ -647,7 +662,7 @@ export function Composer({
             }
             disabled={disabled}
             aria-label="消息输入框"
-            className="max-h-[164px] min-h-[2.75rem] flex-1 resize-none overflow-y-auto rounded-xl border border-line-strong bg-surface px-3 py-2.5 text-base leading-6 text-ink outline-none transition-colors placeholder:text-ghost focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-line disabled:bg-panel2 disabled:opacity-60"
+            className="max-h-[260px] min-h-[2.75rem] flex-1 resize-none overflow-y-auto rounded-xl border border-line-strong bg-surface px-3 py-2.5 text-base leading-6 text-ink outline-none transition-colors placeholder:text-ghost focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-line disabled:bg-panel2 disabled:opacity-60"
           />
           <button
             onClick={submit}

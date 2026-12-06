@@ -12,6 +12,9 @@
 // 拦截（原生换行）、发送只认按钮；桌面键位零变化。jsdom 不执行默认动作
 // （fireEvent.keyDown 不插 \n），「拦截与否」经 createEvent.keyDown +
 // preventDefault spy 断言；换行的值用 fireEvent.change 模拟原生插入结果。
+// v1.50.3 输入框加高：rows 1→3、样式上限类 164→260。像素级自适应逻辑
+// （scrollHeight / 键盘态 cap）jsdom 无布局测不了，只钉属性与类——真实
+// 浏览器（含键盘态 0.4 上限）验证由主会话真机做。
 import {
   act,
   cleanup,
@@ -1595,6 +1598,25 @@ describe("Composer 桌面键位回归钉（v1.50.2：触屏分流零变化）", 
     expect(pdTouch).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
     expect(touch.ta.value).toBe("nihao");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.50.3 输入框加高：默认 rows 1→3、样式上限类 max-h 164→260px。像素级
+// 自适应（scrollHeight / 键盘态 cap = min(260, vv.height×0.4)）jsdom 无布局
+// 测不了——这里只钉 DOM 属性与类，真实浏览器（键盘态上限）验证由主会话真机做。
+// ---------------------------------------------------------------------------
+
+describe("Composer 输入框加高（v1.50.3）", () => {
+  it("rows=3：默认 3 行起步（无内容也占 3 行，空态不塌缩）", () => {
+    const { ta } = mount();
+    expect(ta.rows).toBe(3);
+  });
+
+  it("样式类含 max-h-[260px]（JS cap 上限 260 与之一致，实际每帧由 inline style 生效）", () => {
+    const { ta } = mount();
+    expect(ta.className).toContain("max-h-[260px]");
+    expect(ta.className).not.toContain("max-h-[164px]");
   });
 });
 
