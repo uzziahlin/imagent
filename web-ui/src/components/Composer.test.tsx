@@ -8,7 +8,20 @@
 // 用例间不经 localStorage 串草稿）；带 rerender 的用例须复用同一个 store 实例。
 // v1.43 完整命令名回车直接发送：面板打开时命令名已敲全（恰为高亮那条）的回车走
 // 发送而不是补全；前缀 / 高亮换条目 / Tab 的补全行为不变。
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+// v1.50.2 触屏回车=换行：pointer:coarse（matchMedia stub 注入）形态 Enter 一律不
+// 拦截（原生换行）、发送只认按钮；桌面键位零变化。jsdom 不执行默认动作
+// （fireEvent.keyDown 不插 \n），「拦截与否」经 createEvent.keyDown +
+// preventDefault spy 断言；换行的值用 fireEvent.change 模拟原生插入结果。
+import {
+  act,
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "./Composer";
 import type { AsrUiEvent, MediaPayload, ModelsInfo } from "../lib/protocol";
@@ -47,10 +60,42 @@ function mount(onSend = vi.fn(() => true), drafts = newDrafts()) {
 
 const type = (ta: HTMLTextAreaElement, v: string) => fireEvent.change(ta, { target: { value: v } });
 const key = (ta: HTMLTextAreaElement, k: string) => fireEvent.keyDown(ta, { key: k });
+/** v1.50.2 键位断言 helper：createEvent.keyDown + preventDefault spy。jsdom 不
+ *  执行默认动作（换行的 \n 不会自动进值），「拦截与否」只能断组件有没有调
+ *  preventDefault；返回该 spy（toHaveBeenCalledTimes 断言）。init 可注入
+ *  shiftKey / isComposing。 */
+const enterKeyDown = (ta: HTMLTextAreaElement, init: KeyboardEventInit = {}) => {
+  const ev = createEvent.keyDown(ta, { key: "Enter", ...init });
+  const pd = vi.spyOn(ev, "preventDefault");
+  fireEvent(ta, ev);
+  return pd;
+};
+/** 发送按钮（触屏用例：发送只认按钮）。 */
+const sendButton = () => screen.getByRole("button", { name: "发送" });
 /** 面板查询（null = 未弹）：返回 within 绑定的 scoped queries。 */
 const panel = () => {
   const el = screen.queryByRole("listbox", { name: "命令面板" });
   return el ? within(el) : null;
+};
+/** v1.50.2 触屏形态 stub：pointer:coarse 命中（手机/平板软键盘）。须在 mount
+ *  前注入——判定在组件挂载时惰性求值一次。其余查询（display-mode: standalone
+ *  等）按未命中计（isIosStandalone 的 UA 短路在 jsdom 默认 UA 下走不到
+ *  matchMedia）。delete 还原「缺席」= 桌面（v1.39.2 组先例同款）。 */
+const stubCoarsePointer = () => {
+  Object.defineProperty(window, "matchMedia", {
+    value: (query: string) => ({
+      matches: query.includes("pointer: coarse"),
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }),
+    configurable: true,
+    writable: true,
+  });
 };
 
 describe("Composer 命令面板（v1.7）", () => {
@@ -1403,6 +1448,153 @@ describe("Composer 草稿按会话隔离（v1.42）", () => {
     expect(drafts.text(KEY_A)).toBe("写一点");
     type(ta, "");
     expect(drafts.text(KEY_A)).toBe("");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.50.2 触屏（软键盘）回车=换行，发送只认按钮：pointer:coarse（stubCoarsePointer
+// 注入）形态下 Enter 一律不拦截（不 preventDefault 不发送不 fill），发送只认
+// 「发送」按钮；/stop 这类命令尾部换行经 submit() 的 text.trim() 剔除（协议零
+// 变化），含空白也让面板弹出条件（!/\s/.test(text)）自动失效。
+// ---------------------------------------------------------------------------
+
+describe("Composer 触屏回车=换行，发送只认按钮（v1.50.2）", () => {
+  afterEach(() => {
+    delete (window as { matchMedia?: unknown }).matchMedia;
+  });
+
+  it("① 触屏 + ready：Enter 不拦截（preventDefault 未调用）不发送；点发送键发出含换行文本", () => {
+    stubCoarsePointer();
+    const onSend = vi.fn(() => true);
+    const { ta } = mount(onSend);
+    type(ta, "第一行");
+    const pd = enterKeyDown(ta);
+    expect(pd).not.toHaveBeenCalled(); // 不拦截 = 原生换行不被打断
+    expect(onSend).not.toHaveBeenCalled(); // 绝不发送
+    expect(ta.value).toBe("第一行"); // 组件未改值（\n 由浏览器原生插入，jsdom 不模拟）
+    // 原生插入的结果用 change 模拟（对齐 jsdom 事实），再点发送
+    type(ta, "第一行\n第二行");
+    fireEvent.click(sendButton());
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("第一行\n第二行", undefined);
+  });
+
+  it("② 触屏长文本（6 行）发送：内部换行逐字保留", () => {
+    stubCoarsePointer();
+    const onSend = vi.fn(() => true);
+    const { ta } = mount(onSend);
+    const lines = ["一", "二", "三", "四", "五", "六"];
+    type(ta, lines.join("\n"));
+    fireEvent.click(sendButton());
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith(lines.join("\n"), undefined);
+    expect(ta.value).toBe(""); // 发送成功草稿清空（既有语义）
+  });
+
+  it("③ 触屏 + 面板：/stop 后 Enter 不发送不补全；/stop\\n 面板自动关，点发送 trim 成干净 /stop", () => {
+    stubCoarsePointer();
+    const onSend = vi.fn(() => true);
+    const { ta } = mount(onSend);
+    type(ta, "/stop");
+    expect(panel()).toBeTruthy();
+    const pd = enterKeyDown(ta);
+    expect(pd).not.toHaveBeenCalled(); // 不拦截
+    expect(onSend).not.toHaveBeenCalled(); // 不发送
+    expect(ta.value).toBe("/stop"); // 不 fill（没被补成 "/stop "）
+    type(ta, "/stop\n"); // 原生换行结果：含空白 → 面板弹出条件不再满足
+    expect(panel()).toBeNull();
+    fireEvent.click(sendButton());
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("/stop", undefined); // trim 兜住尾部换行
+  });
+
+  it("④ 触屏 + 面板：/pe 后 Enter 不补全不发送；点候选照旧 fill `/peers `（onSelect 同效）", () => {
+    stubCoarsePointer();
+    const onSend = vi.fn(() => true);
+    const { ta } = mount(onSend);
+    type(ta, "/pe");
+    expect(panel()).toBeTruthy();
+    const pd = enterKeyDown(ta);
+    expect(pd).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(ta.value).toBe("/pe");
+    fireEvent.click(
+      panel()!.getAllByRole("option").find((o) => o.textContent!.includes("/peers"))!,
+    );
+    expect(ta.value).toBe("/peers ");
+    expect(panel()).toBeNull(); // 含空白 → 参数态关闭（既有行为不变）
+  });
+
+  it("⑤ 占位分流：触屏不含「Enter 发送」、含发送按钮语义；桌面逐字原样", () => {
+    stubCoarsePointer();
+    const { ta } = mount();
+    expect(ta.placeholder).not.toContain("Enter 发送");
+    expect(ta.placeholder).toContain("点发送键发送");
+    cleanup(); // 换桌面形态再挂（delete matchMedia = jsdom 默认 = 桌面）
+    delete (window as { matchMedia?: unknown }).matchMedia;
+    const desktop = mount();
+    expect(desktop.ta.placeholder).toBe("发消息给 Mac…（Enter 发送，/ 唤起命令）");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.50.2 桌面键位回归钉（触屏分流不伤桌面）：jsdom 默认无 matchMedia = 桌面。
+// 「拦截与否」是行为面——enterKeyDown（createEvent + preventDefault spy）钉住
+// 桌面 Enter 必拦截、Shift+Enter 与组词 Enter 必不拦截。
+// ---------------------------------------------------------------------------
+
+describe("Composer 桌面键位回归钉（v1.50.2：触屏分流零变化）", () => {
+  afterEach(() => {
+    delete (window as { matchMedia?: unknown }).matchMedia;
+  });
+
+  it("⑥ 桌面：Enter 拦截 + 发送一次 + 输入清空；Shift+Enter 不拦截不发送（值不变）", () => {
+    const onSend = vi.fn(() => true);
+    const { ta } = mount(onSend);
+    type(ta, "你好");
+    const pd = enterKeyDown(ta);
+    expect(pd).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("你好", undefined);
+    expect(ta.value).toBe("");
+    type(ta, "你好");
+    const pdShift = enterKeyDown(ta, { shiftKey: true });
+    expect(pdShift).not.toHaveBeenCalled();
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(ta.value).toBe("你好");
+  });
+
+  it("⑦ 桌面面板键位钉：/pe + Enter 补全（拦截 + fill）；/stop + Enter 直接发送（v1.43 语义）", () => {
+    const onSend = vi.fn(() => true);
+    const { ta } = mount(onSend);
+    type(ta, "/pe");
+    const pd = enterKeyDown(ta);
+    expect(pd).toHaveBeenCalledTimes(1);
+    expect(ta.value).toBe("/peers ");
+    expect(onSend).not.toHaveBeenCalled();
+    type(ta, "/stop");
+    const pdSend = enterKeyDown(ta);
+    expect(pdSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("/stop", undefined);
+    expect(ta.value).toBe("");
+  });
+
+  it("⑧ 组词中 Enter（isComposing）：桌面与触屏都既不发送也不拦截（现状钉住）", () => {
+    const onSend = vi.fn(() => true);
+    const { ta } = mount(onSend); // 桌面（jsdom 默认，无 matchMedia）
+    type(ta, "nihao");
+    const pd = enterKeyDown(ta, { isComposing: true });
+    expect(pd).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(ta.value).toBe("nihao");
+    cleanup();
+    stubCoarsePointer();
+    const touch = mount(onSend); // 触屏（coarse）
+    type(touch.ta, "nihao");
+    const pdTouch = enterKeyDown(touch.ta, { isComposing: true });
+    expect(pdTouch).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(touch.ta.value).toBe("nihao");
   });
 });
 

@@ -27,6 +27,10 @@ const PLACEHOLDER: Record<ConnStatus, string> = {
   superseded: "已在其它窗口连接，重新连接后可发送",
 };
 
+/** v1.50.2 触屏形态的 ready 占位：软键盘回车=换行不发送，键位提示改指向发送
+ *  按钮（/ 唤起命令保留）；桌面文案原样沿用 PLACEHOLDER.ready。 */
+const PLACEHOLDER_TOUCH_READY = "发消息给 Mac…（点发送键发送，/ 唤起命令）";
+
 const E2E_BLOCKED_PLACEHOLDER = "加密连接未确认，暂不能发送（见上方提示）";
 
 /** v1.39 语音错误码 → 人话文案（行内 alert 展示；aborted 属主动终止语义，
@@ -115,6 +119,16 @@ const ASR_SEND_FAIL_TEXT = "语音识别请求发送失败，请重试";
  * v1.44 draftReload：App 在 Composer 之外改了当前会话的草稿（重发时连接未就绪，
  * 把文字放回输入框）后递增它，本组件据此从 store 重读——store 恒为最新值，
  * 输入框只是它的镜像。
+ * v1.50.2 触屏（软键盘）回车=换行：pointer:coarse（主指针为触摸，手机/平板）
+ * 形态下 Enter 一律不拦截——不 preventDefault、不 submit、不 fill，浏览器原生
+ * 往输入框插换行，发送只认「发送」按钮（软键盘没有 Shift+Enter；IME 组词中的
+ * Enter 原生提交组词，同样不碰）。面板打开时回车同样换行，候选条目用点击选
+ * （onSelect 同效；方向键/Esc/Tab 保留给外接硬键盘）。/stop 这类命令尾部带回车
+ * 时经 submit() 的 text.trim() 剔除，网关收到干净命令（协议零变化）。ready 占位
+ * 文案触屏形态改指向发送按钮（不再暗示回车发送），桌面键位提示原样。桌面
+ * （pointer: fine/none）回车发送 / Shift+Enter 换行 / 命令面板 v1.43 语义全部
+ * 零变化。判定 mount 时探测一次（matchMedia 缺席按桌面计，同 isIosStandalone
+ * 先例；iPad 触屏 coarse 按触屏规则走，属预期边界）。
  */
 export function Composer({
   status,
@@ -220,6 +234,15 @@ export function Composer({
    *  matchMedia/navigator.standalone/UA 注入）。v1.39.2 不再拦入口——仅作
    *  静默重试耗尽后兜底提示的条件（title 同步受限提示）。 */
   const [iosStandalone] = useState(isIosStandalone);
+  /** v1.50.2 触屏形态判定：mount 时探测一次（环境运行期不变；测试经 matchMedia
+   *  注入）。pointer:coarse = 主指针为触摸（手机/平板软键盘）——回车换行不发送，
+   *  发送只认按钮；桌面（fine/none）键位零变化。iPad 触屏（coarse）按触屏规则
+   *  走，属预期边界。matchMedia 缺席（旧环境/jsdom）按桌面计不抛错——typeof
+   *  防御（同 isIosStandalone 先例，本组件挂载时无条件求值）。 */
+  const [coarsePointer] = useState(
+    () =>
+      typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches,
+  );
   /** 语音错误提示（人话文案；4s 自动消退，对齐 App toast 节奏）。 */
   const [speechError, setSpeechError] = useState<string | null>(null);
   const speech = useSpeechRecognition({
@@ -376,6 +399,10 @@ export function Composer({
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    // v1.50.2 触屏（coarsePointer=true）：Enter 恒不进下面的拦截分支——不
+    // preventDefault（浏览器原生往输入框插 \n）、不 submit、不 fill；发送只认
+    // 「发送」按钮。面板的方向键/Esc/Tab 保留（iPad 外接硬键盘仍可导航），
+    // 候选条目在触屏上用点击选（onSelect 同效）。桌面分支行为零变化。
     if (paletteOpen) {
       if (e.key === "ArrowDown" || e.key === "ArrowUp") {
         e.preventDefault();
@@ -389,7 +416,8 @@ export function Composer({
       // 这种命令尤其误导。只敲了前缀、或用 ↑↓ 把高亮移到了别的条目，照旧补全；
       // 需要参数的命令（/to、/model）想要「补全 + 空格」：敲一个空格或按 Tab
       // （Tab 恒只补全）。
-      const enter = e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing;
+      const enter =
+        e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !coarsePointer;
       const typedExact = query !== null && query.trim() === matches[selIdx].name;
       if (e.key === "Tab" || (enter && !typedExact)) {
         e.preventDefault();
@@ -402,7 +430,8 @@ export function Composer({
         return;
       }
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+    // 触屏同样放行（触屏命令尾部换行经 submit() 的 text.trim() 剔除，协议零变化）
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !coarsePointer) {
       e.preventDefault();
       submit();
     }
@@ -609,7 +638,13 @@ export function Composer({
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             rows={1}
-            placeholder={e2eBlocked ? E2E_BLOCKED_PLACEHOLDER : PLACEHOLDER[status]}
+            placeholder={
+              e2eBlocked
+                ? E2E_BLOCKED_PLACEHOLDER
+                : coarsePointer && status === "ready"
+                  ? PLACEHOLDER_TOUCH_READY
+                  : PLACEHOLDER[status]
+            }
             disabled={disabled}
             aria-label="消息输入框"
             className="max-h-[164px] min-h-[2.75rem] flex-1 resize-none overflow-y-auto rounded-xl border border-line-strong bg-surface px-3 py-2.5 text-base leading-6 text-ink outline-none transition-colors placeholder:text-ghost focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-line disabled:bg-panel2 disabled:opacity-60"
