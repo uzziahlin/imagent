@@ -2,6 +2,14 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.50.2] — 2026-12-06
+
+> 手机端回车换行（闲时任务池 P1）：触屏软键盘回车 = 输入框换行，发送只认「发送」按钮；桌面键位零变化。
+
+### Added
+
+- **触屏回车换行**（web-ui Composer）：`pointer: coarse`（主指针为触摸——手机/平板软键盘；mount 时探测一次，matchMedia 缺席按桌面计）形态下 Enter 一律不拦截——不 preventDefault、不 submit、不 fill，浏览器原生往输入框插换行；软键盘没有 Shift+Enter，IME 组词中的 Enter 原生提交组词不受影响。发送只认「发送」按钮。命令面板打开时回车同样换行，候选条目点击选择（方向键/Esc/Tab 保留给外接硬键盘）；`/stop` 这类命令尾部带回车时经 `submit()` 既有的 `text.trim()` 剔除，网关收到干净命令（协议零变化）。触屏 ready 占位文案改「点发送键发送」（不再暗示回车发送），桌面文案原样。桌面（fine/none）回车发送、Shift+Enter 换行、命令面板 v1.43 完整命令名直发语义逐字节零变化。iPad 触屏（coarse）按触屏规则走（外接硬键盘的方向键/Tab 仍可操作面板）。测试 +8：触屏 5 条（createEvent + preventDefault spy 钉拦截面，jsdom 不执行默认动作）+ 桌面回归钉 3 条；vitest 1071 → 1079。
+
 ## [1.50.1] — 2026-12-06
 
 > 修复 iOS 驾驶舱语音输入第二次起静默失效（闲时任务池 P0）：AudioContext 全生命周期复用 + 0 采样分级反馈。
