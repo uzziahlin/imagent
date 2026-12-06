@@ -2,6 +2,15 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.50.1] — 2026-12-06
+
+> 修复 iOS 驾驶舱语音输入第二次起静默失效（闲时任务池 P0）：AudioContext 全生命周期复用 + 0 采样分级反馈。
+
+### Fixed
+
+- **语音输入第二次起静默失效（iOS Safari / 主屏 PWA）**：原实现每次录音新建 AudioContext、停止即 close——iOS WebKit 对 close 后新建的 context 停在 suspended 且 resume 只在同步于用户手势的调用下生效，原 resume 又发生在 `await getUserMedia` 之后（手势激活窗口已过，权限已授权后不再有新鲜手势），第二次起 context 进不了 running、采到 0 采样，且 0 采样被「空录音静默归位」吞掉，用户看不到任何提示。修复：① context 全生命周期复用（start 手势内同步建/复用并 resume，先于 `await gum`；停止/错误/竞态路径不再 close，仅 unmount 收尾 close，closed 重建兜底）；② worklet 模块注册 per-ctx 持久，复用会话跳过重复 `addModule`，ctx 重建时加载标记随实例复位；③ 0 采样分级——图已建立但 0 采样（⇔ 渲染量子从未跑过，可靠反常信号）改为 error 态 + onError 提示，图未建立被 stop（取消语义）保持静默归位。回归组：WebKit 第二次录音杀手用例、手势顺序钉（建 ctx → resume → gum）、错误后复用；vitest 1067 → 1071。Web Speech 降级路径（无 asr 能力网关）不受此修复影响，其连续会话限制为 WebKit 系统层已知问题（v1.39.1/1.39.2 缓解仍在）。
+- 注记：v1.50.0 发版漏 bump web-ui/package.json（停在 1.49.1），本版两处版本号一并对齐。
+
 ## [1.50.0] — 2026-12-05
 
 > I4 收官——健康断面走完「指标→判定→帧→看板」最后一公里：SPA 看板消费 peerChannelHealth 徽标（断链从"网关日志可见"升级为"用户看板直接可见"）+ 卡片 patch 失败聚合计数（持久故障期可观测）。
