@@ -16,22 +16,39 @@ import {
  * 16-bit PCM WAV 编码（lib/wav）→ b64 → onRecorded 交调用方发 asr_request。
  * 不走 MediaRecorder：容器/编码随平台漂移（iOS 出 mp4/aac），契约固定
  * WAV/PCM 免网关解码依赖——iOS 主屏 PWA 可用是本方案核心卖点。
+ *
+ * v1.50.1 修复 iOS 第二次录音静默失效（ctx 全生命周期复用 + 0 采样分级）：
+ * 原实现每次会话新建 AudioContext、停止即 close——iOS WebKit（Safari 与主屏
+ * PWA 同源内核）对 close 后新建的 context 停在 suspended，且 resume 只在
+ * 同步于用户手势的调用下生效；原 resume 又发生在 await gum 之后（手势激活
+ * 窗口已过），权限已授权后 gum 直接 resolve、不再提供新鲜手势 → context
+ * 进不了 running → 渲染量子不跑 → 0 采样。修复三点：
+ * ① ctxRef 持有唯一 context，start 同步段（await gum 之前）先建/复用并
+ *   fire-and-forget resume——建与 resume 都落在手势内；停止/错误/竞态路径
+ *   一律不 close，仅 unmount 收尾 close（复用时发现 closed 则重建兜底）。
+ * ② worklet 模块注册 per-ctx 持久，复用 ctx 的会话跳过重复 addModule。
+ * ③ 0 采样分级：图已建立（graphRef 非 null）但 0 采样 ⇔ 渲染量子从未跑过
+ *   ⇔ context 未 running（worklet 连静音帧都会以 length>0 的零值块上报，
+ *   0 采样是可靠反常信号）→ error 态 + onError("unknown") 让用户可见；
+ *   图未建立被 stop（gum 挂起中取消）保持静默归位 idle——取消语义非故障。
  * 设计约定（组件薄、hook 可测，对齐 useSpeechRecognition 先例）：
  * - 状态机 idle / recording / transcribing / error：recording = 采集中；
  *   transcribing = 已停止并完成编码/提交，等待网关 asr_result（归位由调用方
  *   经 reset() 驱动——hook 不感知网关）；error = 失败态（下一次 start 或
  *   reset 清除；UI 文案走 onError 回调由调用方映射）。
  * - 依赖全部注入可测：getUserMedia / AudioContext / AudioWorkletNode 工厂
- *   （缺省从浏览器全局探测；测试传 fake 直连）+ maxDurationMs（60s 契约上限，
- *   测试缩短注入）。
+ *   （缺省从浏览器全局探测；测试传 fake 直连；AudioContext 工厂仅首建时
+ *   调用，后续会话复用同一 context）+ maxDurationMs（60s 契约上限，测试
+ *   缩短注入）。
  * - 60s 上限自动截停：到点自动执行停止流程（编码 + onRecorded 照常——前
  *   60s 内容仍提交转写；60s@16k16bit ≈ 1.92MB，恒在网关 8MB 限内）。
  * - 错误归一 onError(kind)：mic-denied = 权限拒绝；no-device = 设备缺失/
- *   被占用；unknown = 其它（含环境无 getUserMedia、编码失败）。
- * - unmount 清理：stream track stop + context close + 节点断链 + 截停定时器
- *   清除；异步流（getUserMedia/addModule 竞态 unmount/stop）经会话号失效，
- *   迟到的资源在续体里自行释放。
- * - 回调经 cbsRef 转发（监听器闭包固定引用最新回调，无陈旧闭包）。
+ *   被占用；unknown = 其它（含环境无 getUserMedia、编码失败、0 采样反常）。
+ * - unmount 清理：stream track stop + 节点断链 + 截停定时器清除 + context
+ *   close（close 仅此一处，v1.50.1）；异步流（getUserMedia/addModule 竞态
+ *   unmount/stop）经会话号失效，迟到的资源在续体里自行释放（不含 close ctx）。
+ * - 依赖与回调经 depsRef 转发（start/stop/reset 的 useCallback 闭包恒取
+ *   最新值，调用方传入的函数身份变化不触发重绑，无陈旧闭包）。
  */
 
 export type VoiceRecorderStatus = "idle" | "recording" | "transcribing" | "error";
@@ -47,14 +64,16 @@ export interface UseVoiceRecorderDeps {
    *  环境不支持，start 即 onError("unknown")）。 */
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
   /** AudioContext 工厂（缺省 new AudioContext({sampleRate:16000})——iOS
-   *  忽略该选项时建立 48k，由重采样兜底）。 */
+   *  忽略该选项时建立 48k，由重采样兜底）。仅首次（或复用时发现 closed）
+   *  调用——context 全生命周期复用（v1.50.1），后续会话不再新建。 */
   createAudioContext?: () => AudioContext;
   /** AudioWorkletNode 工厂（缺省全局 AudioWorkletNode 构造；addModule 或
    *  构造失败自动 fallback ScriptProcessor）。 */
   createWorkletNode?: (ctx: AudioContext) => AudioWorkletNode;
   /** 录音上限（毫秒；缺省 60_000 = 网关契约，超长自动截停）。 */
   maxDurationMs?: number;
-  /** 编码完成回调（stop / 60s 截停各触发一次；空录音——0 采样——不触发）。 */
+  /** 编码完成回调（stop / 60s 截停各触发一次；0 采样不触发——图已建立却
+   *  0 采样属反常，改落 onError("unknown")，见头注释 v1.50.1）。 */
   onRecorded?: (audio: RecordedAudio) => void;
   /** 错误回调（状态机同时落 error 态；aborted 无此概念——主动 stop 非错误）。 */
   onError?: (kind: VoiceRecorderErrorKind) => void;
@@ -114,10 +133,10 @@ function classifyGumError(e: unknown): VoiceRecorderErrorKind {
   return "unknown";
 }
 
-/** 录音图句柄（清理共用：断链 + track stop + context close）。 */
+/** 录音图句柄（清理共用：节点断链 + track stop；ctx 生命周期归 ctxRef 管
+ *  ——不随图释放，v1.50.1）。 */
 interface RecorderGraph {
   stream: MediaStream;
-  ctx: AudioContext;
   source: MediaStreamAudioSourceNode;
   node: AudioNode;
 }
@@ -141,6 +160,13 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
   const sessionRef = useRef(0);
   /** 当前录音图（null = 无活动录音；清理共用）。 */
   const graphRef = useRef<RecorderGraph | null>(null);
+  /** 全生命周期唯一的 AudioContext（v1.50.1）：start 复用、仅 unmount close
+   *  ——iOS WebKit 下 close 后新建的 context 停在 suspended 且手势外 resume
+   *  无效，「每次会话新建 + 停止即 close」是第二次录音静默失效的根因。 */
+  const ctxRef = useRef<AudioContext | null>(null);
+  /** 当前 ctx 的 worklet 模块加载标记（模块注册 per-ctx 持久——复用 ctx 的
+   *  会话跳过重复 addModule；addModule 失败不置位，下轮自动重试）。 */
+  const workletReadyRef = useRef(false);
   /** 60s 截停定时器。 */
   const maxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** PCM 分块累积（环形：总量超容量时从头丢弃最旧块）。 */
@@ -156,8 +182,9 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
     }
   }, []);
 
-  /** 释放录音图：节点断链 + 全部 track stop + context close（异步，吞错——
-   *  close 对已关 context 抛错无害）。幂等（graphRef 置空后 no-op）。 */
+  /** 释放录音图：节点断链 + 全部 track stop。ctx 不在此 close——全生命周期
+   *  复用（iOS WebKit：close 后新建的 context 停在 suspended 且手势外
+   *  resume 无效，v1.50.1），close 仅发生在 unmount。幂等（null no-op）。 */
   const releaseGraph = useCallback((graph: RecorderGraph | null) => {
     if (!graph) {
       return;
@@ -175,9 +202,6 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
         // 同上，收尾路径吞掉
       }
     }
-    void graph.ctx.close().catch(() => {
-      // 已关闭/挂起中的 context close 失败无害
-    });
   }, []);
 
   /** PCM 块入环形缓冲：容量 = 源采样率 × maxDurationMs（start 时设定），
@@ -208,10 +232,41 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
     [setVoiceStatus],
   );
 
+  /** 取（或建）全生命周期唯一的 AudioContext：ref 已存且未 closed → 复用；
+   *  否则经工厂新建并记录源采样率（rateRef）。必须在 start() 同步段（await
+   *  gum 之前）调用——iOS WebKit 对 close 后新建的 context 停在 suspended
+   *  且 resume 只在同步于用户手势的调用下生效，错过手势窗口 context 就再也
+   *  进不了 running（v1.50.1 修复点，见头注释）。新建失败（个别实现构造抛
+   *  NotSupportedError 等）→ fail("unknown") 且不发起 gum，返回 null。 */
+  const ensureCtx = useCallback((): AudioContext | null => {
+    const prev = ctxRef.current;
+    if (prev && prev.state !== "closed") {
+      return prev; // 复用（含上一轮取消/报错后的 context）
+    }
+    try {
+      const createCtx = depsRef.current.createAudioContext ?? defaultCreateAudioContext;
+      const ctx = createCtx();
+      ctxRef.current = ctx;
+      rateRef.current = ctx.sampleRate;
+      // worklet 模块注册 per-ctx：ctx 是新建的，加载标记必须随实例复位——
+      // 否则复用标记跳过 addModule 会在新 ctx 上构造 AudioWorkletNode 失败，
+      // 静默降级 ScriptProcessor（StrictMode 重挂载 / closed 重建路径）
+      workletReadyRef.current = false;
+      return ctx;
+    } catch {
+      fail("unknown");
+      return null;
+    }
+  }, [fail]);
+
   /** 停止流程（手动 stop 与 60s 截停共用）：断图失效异步流 → transcribing →
-   *  同步编码（重采样 + WAV + b64）→ onRecorded。空录音（0 采样）静默归位
-   *  ——提交空 WAV 只会换回网关 asr_invalid，白耗一次转写。编码失败落
-   *  error 态（onError unknown）。 */
+   *  同步编码（重采样 + WAV + b64）→ onRecorded。0 采样分级（v1.50.1）：
+   *  图已建立（graph 非 null）但 0 采样 ⇔ 渲染量子从未跑过 ⇔ context 未
+   *  running（worklet 连静音帧都会以 length>0 的零值块上报——0 采样是可靠
+   *  反常信号）→ error + onError("unknown") 让用户可见，不再静默吞掉；图
+   *  未建立（gum 挂起/竞态中被 stop）= 用户取消语义，保持静默归位 idle。
+   *  两种情况都不提交空 WAV（网关只会回 asr_invalid，白耗一次转写）。编码
+   *  失败落 error 态（onError unknown）。 */
   const finishRecording = useCallback(() => {
     clearMaxTimer();
     const graph = graphRef.current;
@@ -224,7 +279,13 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
     totalSamplesRef.current = 0;
     releaseGraph(graph);
     if (total === 0) {
-      setVoiceStatus("idle");
+      if (graph) {
+        // 图已建立但渲染量子从未跑（context 未 running）——反常，给用户反馈
+        setVoiceStatus("error");
+        depsRef.current.onError?.("unknown");
+      } else {
+        setVoiceStatus("idle"); // mic 未开被 stop：取消语义，静默归位
+      }
       return;
     }
     setVoiceStatus("transcribing");
@@ -255,52 +316,52 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
       fail("unknown"); // 环境无 getUserMedia（极旧浏览器）
       return;
     }
+    // 手势内同步取 ctx + fire-and-forget resume：必须先于 await gum——iOS
+    // WebKit 手势激活窗口一过 resume 即无效，权限已授权后 gum 直接 resolve
+    // 不提供新鲜手势（v1.50.1 修复点）。resume 失败不阻塞图建立，由 0 采样
+    // 分级反馈兜底（见 finishRecording）。
+    const ctx = ensureCtx();
+    if (!ctx) {
+      return; // 构造失败：ensureCtx 内已 fail("unknown")
+    }
+    if (ctx.state !== "running") {
+      void ctx.resume().catch(() => {});
+    }
     setVoiceStatus("recording"); // 权限弹窗期间即视为录音态（失败回滚 error）
     const run = async () => {
       let opened: RecorderGraph | null = null;
       try {
         const stream = await gum({ audio: true });
         if (sessionRef.current !== session) {
-          // 竞态：gum 等待期间 unmount/stop 已失效本会话——迟到资源自释放
+          // 竞态：gum 等待期间 unmount/stop 已失效本会话——迟到 stream 自
+          // 释放（ctx 全生命周期复用，不 close）
           for (const track of stream.getTracks()) {
             track.stop();
           }
           return;
         }
-        const createCtx = depsRef.current.createAudioContext ?? defaultCreateAudioContext;
-        const ctx = createCtx();
-        // iOS 须在用户手势内 resume（start 由 🎤 点击触发天然满足；部分
-        // 环境初建即 suspended——弹窗耗时可能失焦，resume 兜底）
-        if (ctx.state === "suspended") {
-          await ctx.resume();
-        }
-        if (sessionRef.current !== session) {
-          // 竞态：resume 等待期间会话已失效——迟到资源自释放
-          for (const track of stream.getTracks()) {
-            track.stop();
-          }
-          void ctx.close().catch(() => {});
-          return;
-        }
-        rateRef.current = ctx.sampleRate;
         const source = ctx.createMediaStreamSource(stream);
         let node: AudioNode;
         let isScriptProcessor = false;
         try {
-          // 主路径：AudioWorklet（现代浏览器含 iOS Safari 14.1+）
-          const url = URL.createObjectURL(
-            new Blob([PCM_CAPTURE_WORKLET_SRC], { type: "application/javascript" }),
-          );
-          try {
-            await ctx.audioWorklet.addModule(url);
-            node = (depsRef.current.createWorkletNode ?? ((c: AudioContext) =>
-              new AudioWorkletNode(c, PCM_CAPTURE_WORKLET_NAME)))(ctx);
-            (node as AudioWorkletNode).port.onmessage = (ev: MessageEvent) => {
-              pushChunk(ev.data as Float32Array);
-            };
-          } finally {
-            URL.revokeObjectURL(url); // addModule resolve/reject 后模块已加载/失败，URL 可回收
+          // 主路径：AudioWorklet（现代浏览器含 iOS Safari 14.1+）；模块注册
+          // per-ctx 持久，复用 ctx 的会话已加载过 → 跳过重复 addModule
+          if (!workletReadyRef.current) {
+            const url = URL.createObjectURL(
+              new Blob([PCM_CAPTURE_WORKLET_SRC], { type: "application/javascript" }),
+            );
+            try {
+              await ctx.audioWorklet.addModule(url);
+            } finally {
+              URL.revokeObjectURL(url); // addModule resolve/reject 后模块已加载/失败，URL 可回收
+            }
+            workletReadyRef.current = true;
           }
+          node = (depsRef.current.createWorkletNode ?? ((c: AudioContext) =>
+            new AudioWorkletNode(c, PCM_CAPTURE_WORKLET_NAME)))(ctx);
+          (node as AudioWorkletNode).port.onmessage = (ev: MessageEvent) => {
+            pushChunk(ev.data as Float32Array);
+          };
         } catch {
           // fallback：ScriptProcessor（jsdom / 旧环境；须连 destination 才被
           // 音频线程拉取，输出不写 buffer = 静音不出声）
@@ -311,7 +372,15 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
           node = sp;
           isScriptProcessor = true;
         }
-        opened = { stream, ctx, source, node };
+        if (sessionRef.current !== session) {
+          // 竞态：addModule 等待期间会话已失效——迟到 stream 自释放，不塞
+          // graphRef（unmount 已收尾；node 未 connect 由 GC 回收）
+          for (const track of stream.getTracks()) {
+            track.stop();
+          }
+          return;
+        }
+        opened = { stream, source, node };
         graphRef.current = opened;
         source.connect(node);
         if (isScriptProcessor) {
@@ -326,7 +395,8 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
         }, depsRef.current.maxDurationMs ?? 60_000);
       } catch (e) {
         // 失败清理：已建资源就地释放（opened 已入 graphRef 的场景不会到这里
-        // ——入 ref 前抛错；releaseGraph 幂等双保险）
+        // ——入 ref 后到回调之间全同步；releaseGraph 幂等双保险）。ctx 不在
+        // 此列——全生命周期复用，错误后下一轮 start 直接复用（v1.50.1）。
         releaseGraph(opened);
         if (sessionRef.current !== session) {
           return; // 会话已失效（unmount 已收尾，不再回调）
@@ -335,7 +405,7 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
       }
     };
     void run();
-  }, [fail, finishRecording, pushChunk, releaseGraph, setVoiceStatus]);
+  }, [ensureCtx, fail, finishRecording, pushChunk, releaseGraph, setVoiceStatus]);
 
   /** 用户主动停止（60s 截停自动调用 finishRecording 同路径）。 */
   const stop = useCallback(() => {
@@ -353,8 +423,9 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
     }
   }, [setVoiceStatus]);
 
-  // unmount 清理：定时器清除 + 会话号失效 + 录音图释放（track stop +
-  // context close + 节点断链）。不回调 onError/onRecorded（卸载后无意义）。
+  // unmount 清理：定时器清除 + 会话号失效 + 录音图释放（track stop + 节点
+  // 断链）+ context close——close 是 ctx 全生命周期唯一的释放点（停止/错误/
+  // 竞态路径一律复用，v1.50.1）。不回调 onError/onRecorded（卸载后无意义）。
   useEffect(
     () => () => {
       sessionRef.current += 1;
@@ -364,6 +435,13 @@ export function useVoiceRecorder(deps: UseVoiceRecorderDeps = {}) {
       }
       releaseGraph(graphRef.current);
       graphRef.current = null;
+      const ctx = ctxRef.current;
+      ctxRef.current = null;
+      if (ctx) {
+        void ctx.close().catch(() => {
+          // 已关闭/挂起中的 context close 失败无害
+        });
+      }
     },
     [releaseGraph],
   );

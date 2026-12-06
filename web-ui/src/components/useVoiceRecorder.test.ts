@@ -1,7 +1,10 @@
 // v1.40 useVoiceRecorder 状态机单测：依赖全部注入（getUserMedia /
 // AudioContext / AudioWorkletNode 工厂 fake 直连），覆盖 worklet 主路径采
 // PCM → 停止编码（48k→16k 重采样 + WAV b64）、60s 截停注入、ScriptProcessor
-// fallback、权限拒绝/设备缺失归一、空录音静默、unmount 清理与迟到竞态。
+// fallback、权限拒绝/设备缺失归一、0 采样分级、unmount 清理与迟到竞态。
+// v1.50.1 新增 ctx 全生命周期复用回归组：WebKit 第二次录音杀手用例（close
+// 后新建 context 停在 suspended 且 resume 无效 → 复用则两轮都成）、手势
+// 顺序钉（建 ctx + resume 必须同步先于 await gum）、错误后复用。
 import { act, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WAV_HEADER_BYTES } from "../lib/wav";
@@ -77,13 +80,15 @@ interface Harness {
 }
 
 /** 标准挂载：worklet 主路径 + 可注入 sampleRate / maxDurationMs / addModule
- *  行为。start 后须 await act(async () => {}) flush 异步链（gum/addModule
- *  立即 resolve，无真实 timer 参与）。 */
+ *  行为 / AudioContext 工厂（v1.50.1 复用测试注入多实例工厂）。start 后须
+ *  await act(async () => {}) flush 异步链（gum/addModule 立即 resolve，无
+ *  真实 timer 参与）。 */
 function mount(opts?: {
   sampleRate?: number;
   maxDurationMs?: number;
   addModule?: ReturnType<typeof vi.fn>;
   gum?: ReturnType<typeof vi.fn>;
+  createAudioContext?: () => AudioContext;
 }): Harness {
   const { stream, track } = makeStream();
   const gum = opts?.gum ?? vi.fn(async () => stream);
@@ -96,7 +101,8 @@ function mount(opts?: {
   const { result, unmount } = renderHook(() =>
     useVoiceRecorder({
       getUserMedia: gum as unknown as (c: MediaStreamConstraints) => Promise<MediaStream>,
-      createAudioContext: () => ctx as unknown as AudioContext,
+      createAudioContext:
+        opts?.createAudioContext ?? (() => ctx as unknown as AudioContext),
       createWorkletNode: (c) => new FakeWorkletNode(c, "pcm-capture") as unknown as AudioWorkletNode,
       maxDurationMs: opts?.maxDurationMs,
       onRecorded,
@@ -142,9 +148,10 @@ describe("useVoiceRecorder 状态机（v1.40）", () => {
     expect(v.getUint16(22, true)).toBe(1);
     expect(v.getUint16(34, true)).toBe(16);
     expect(v.getUint32(40, true)).toBe(3200);
-    // 停止清理：track stop + ctx close + 节点断链；worklet 不连 destination
+    // 停止清理：track stop + 节点断链；worklet 不连 destination。ctx 不 close
+    //（v1.50.1：全生命周期复用，close 仅 unmount）
     expect(h.track.stop).toHaveBeenCalledTimes(1);
-    expect(h.ctx.close).toHaveBeenCalledTimes(1);
+    expect(h.ctx.close).not.toHaveBeenCalled();
     expect(node.disconnect).toHaveBeenCalledTimes(1);
     expect(node.connect).not.toHaveBeenCalled();
     // reset 归位（调用方在 asr_result 到达后驱动）
@@ -253,14 +260,36 @@ describe("useVoiceRecorder 状态机（v1.40）", () => {
     expect(h.result.current.status).toBe("error");
   });
 
-  it("0 采样静默归位（不提交空 WAV）：stop 即 idle，onRecorded 不触发", async () => {
+  it("0 采样分级 a（v1.50.1）：图已建立但 0 采样 = context 未 running 反常 → error 态 + onError(unknown)，onRecorded 不触发", async () => {
     const h = mount({ sampleRate: 16000 });
     act(() => h.result.current.start());
     await flush();
-    act(() => h.result.current.stop());
+    expect(workletNodes).toHaveLength(1); // 图已建立（worklet 已挂上）
+    act(() => h.result.current.stop()); // 渲染量子从未跑（未投块）→ 0 采样
+    expect(h.result.current.status).toBe("error");
+    expect(h.onError).toHaveBeenCalledWith("unknown");
+    expect(h.onRecorded).not.toHaveBeenCalled();
+  });
+
+  it("0 采样分级 b：gum 挂起中被 stop（mic 未开，图未建立）→ 静默归位 idle，取消语义非故障", async () => {
+    let resolveGum!: (s: MediaStream) => void;
+    const { stream, track } = makeStream();
+    const gum = vi.fn(
+      () =>
+        new Promise<MediaStream>((res) => {
+          resolveGum = res;
+        }),
+    );
+    const h = mount({ gum: gum as unknown as Harness["gum"] });
+    act(() => h.result.current.start());
+    expect(h.result.current.status).toBe("recording"); // 权限弹窗期间即录音态
+    act(() => h.result.current.stop()); // 图未建立即停
     expect(h.result.current.status).toBe("idle");
     expect(h.onRecorded).not.toHaveBeenCalled();
     expect(h.onError).not.toHaveBeenCalled();
+    resolveGum(stream); // 迟到 resolve：会话已失效，track 自释放（不 close ctx）
+    await flush();
+    expect(track.stop).toHaveBeenCalledTimes(1);
   });
 
   it("recording 中重复 start 幂等（gum 只调一次）；transcribing 期间 start 被忽略", async () => {
@@ -286,6 +315,7 @@ describe("useVoiceRecorder 状态机（v1.40）", () => {
       act(() => workletNodes[0].port.onmessage?.({ data: new Float32Array(1600).fill(0.1) }));
       h.unmount();
       expect(h.track.stop).toHaveBeenCalledTimes(1);
+      // ctx.close 仅 unmount 调用（v1.50.1：录音/停止期间一律复用不 close）
       expect(h.ctx.close).toHaveBeenCalledTimes(1);
       expect(node.disconnect).toHaveBeenCalledTimes(1);
       // 截停定时器已清除：推进过截停点不触发 onRecorded（卸载后回调无意义）
@@ -315,5 +345,106 @@ describe("useVoiceRecorder 状态机（v1.40）", () => {
     expect(track.stop).toHaveBeenCalledTimes(1); // 竞态自释放
     expect(h.onRecorded).not.toHaveBeenCalled();
     expect(h.onError).not.toHaveBeenCalled();
+  });
+
+  // ---------------------------------------------------------------------------
+  // v1.50.1 ctx 全生命周期复用回归组：旧实现（每次会话新建 ctx + 停止即
+  // close）在本组必红——WebKit 形态下第二次会话的新 context 停在 suspended
+  // 且 resume 无效，渲染量子不跑 → 0 采样。
+  // ---------------------------------------------------------------------------
+
+  it("v1.50.1 WebKit 第二次录音回归（杀手用例）：第 2 个新建 context 恒 suspended 且 resume 无效 → 复用同一 ctx 两轮都成，工厂/addModule 各只调 1 次", async () => {
+    // 模拟 iOS WebKit 会话行为：第 1 个 context 正常 running；第 2 个及以后
+    // 新建的恒 suspended、resume resolve 但 state 不变（手势窗口已过）。
+    const ctxs: FakeCtx[] = [];
+    const factory = vi.fn(() => {
+      const c = new FakeCtx({ sampleRate: 48000 });
+      if (ctxs.length > 0) {
+        c.state = "suspended";
+        c.resume = vi.fn(async () => {}); // 无效恢复：state 恒 suspended
+      }
+      ctxs.push(c);
+      return c as unknown as AudioContext;
+    });
+    const h = mount({ createAudioContext: factory });
+    // 投块模拟真实 worklet：渲染量子只在 context running 时被音频线程驱动
+    // ——suspended 的 context 下投块不生效（0 采样）。
+    const feed = () => {
+      if (ctxs[ctxs.length - 1].state !== "running") {
+        return;
+      }
+      const node = workletNodes[workletNodes.length - 1];
+      act(() => node.port.onmessage?.({ data: new Float32Array(1600).fill(0.1) }));
+    };
+    // 第一轮：新建 ctx（running）→ 正常录音；停止不 close（复用前提）
+    act(() => h.result.current.start());
+    await flush();
+    feed();
+    act(() => h.result.current.stop());
+    expect(h.onRecorded).toHaveBeenCalledTimes(1);
+    expect(h.onError).not.toHaveBeenCalled();
+    expect(ctxs[0].close).not.toHaveBeenCalled();
+    act(() => h.result.current.reset());
+    // 第二轮：复用同一 ctx（工厂不重调、addModule 不重复——模块 per-ctx 持
+    // 久）→ 照常录上；旧实现此处新建 suspended ctx → 0 采样 → 必红
+    act(() => h.result.current.start());
+    await flush();
+    expect(factory).toHaveBeenCalledTimes(1);
+    expect(ctxs[0].audioWorklet.addModule).toHaveBeenCalledTimes(1);
+    feed();
+    act(() => h.result.current.stop());
+    expect(h.onRecorded).toHaveBeenCalledTimes(2);
+    expect(h.onError).not.toHaveBeenCalled();
+    expect(ctxs).toHaveLength(1); // 全程只有一个 context 实例
+  });
+
+  it("v1.50.1 手势顺序钉：start 同步段先建 ctx + resume，后才发起 gum（不 flush microtask 即成立）", () => {
+    const events: string[] = [];
+    const { stream } = makeStream();
+    const gum = vi.fn(async () => {
+      events.push("gum");
+      return stream;
+    }) as unknown as Harness["gum"];
+    const factory = vi.fn(() => {
+      events.push("ctx");
+      const c = new FakeCtx({ sampleRate: 16000 });
+      c.state = "suspended"; // 走 resume 路径（fire-and-forget，但调用是同步的）
+      c.resume = vi.fn(async () => {
+        events.push("resume");
+      });
+      return c as unknown as AudioContext;
+    });
+    const h = mount({ createAudioContext: factory, gum });
+    act(() => h.result.current.start()); // 同步返回，不 flush microtask
+    // 顺序不变量：建 ctx → 手势内同步 resume → await gum（钉住 iOS WebKit
+    // 手势激活窗口内的关键序列）
+    expect(events).toEqual(["ctx", "resume", "gum"]);
+    expect(h.result.current.status).toBe("recording");
+  });
+
+  it("v1.50.1 错误后复用：gum 拒绝落 error，reset 后第二次 start 复用同一 ctx（工厂不重调、未 close），正常录音成功", async () => {
+    const ctx = new FakeCtx({ sampleRate: 16000 });
+    const factory = vi.fn(() => ctx as unknown as AudioContext);
+    const { stream } = makeStream();
+    const gum = vi.fn<() => Promise<MediaStream>>()
+      .mockRejectedValueOnce(Object.assign(new Error("denied"), { name: "NotAllowedError" }))
+      .mockResolvedValue(stream);
+    const h = mount({
+      createAudioContext: factory,
+      gum: gum as unknown as Harness["gum"],
+    });
+    act(() => h.result.current.start());
+    await flush();
+    expect(h.result.current.status).toBe("error");
+    expect(h.onError).toHaveBeenCalledWith("mic-denied");
+    expect(ctx.close).not.toHaveBeenCalled(); // 错误路径不回收 ctx
+    act(() => h.result.current.reset());
+    act(() => h.result.current.start());
+    await flush();
+    expect(factory).toHaveBeenCalledTimes(1); // 复用，未重建
+    act(() => workletNodes[0].port.onmessage?.({ data: new Float32Array(1600).fill(0.1) }));
+    act(() => h.result.current.stop());
+    expect(h.onRecorded).toHaveBeenCalledTimes(1);
+    expect(ctx.close).not.toHaveBeenCalled();
   });
 });
