@@ -1620,3 +1620,61 @@ describe("Composer 输入框加高（v1.50.3）", () => {
   });
 });
 
+// ---------------------------------------------------------------------------
+// v1.50.4 底部工具栏两行布局：上行 textarea 独占整行（flex-1→w-full），下行
+// 工具栏行（role=toolbar：📷 🎤 靠左，发送 ml-auto 停止靠右）——v1.50.3
+// blocked 决策的落点（390px 视口单行五元素挤压，输入框仅 134px）。jsdom 无
+// 布局，这里钉 DOM 结构（父子关系与顺序）+ 两行下行为不回归（发送 / 面板
+// 浮出）；像素级效果由主会话真机验证。
+// ---------------------------------------------------------------------------
+
+describe("Composer 底部工具栏布局（v1.50.4）", () => {
+  afterEach(() => {
+    delete (window as { SpeechRecognition?: unknown }).SpeechRecognition;
+  });
+
+  it("① 结构钉：textarea 独占上行（与发送不同父容器）；工具栏行恰含 📷🎤发送停止且顺序正确", () => {
+    // 🎤 仅在 Web Speech 可用环境渲染——注入最小 stub 让工具栏凑齐四个按钮
+    Object.defineProperty(window, "SpeechRecognition", {
+      value: class {},
+      configurable: true,
+      writable: true,
+    });
+    mount();
+    const ta = screen.getByLabelText("消息输入框") as HTMLTextAreaElement;
+    const toolbar = screen.getByRole("toolbar", { name: "输入工具栏" });
+    const send = screen.getByRole("button", { name: "发送" });
+    // 上行：textarea 与发送不同父容器（textarea 的父是 relative 容器，工具栏
+    // 行是它的兄弟；面板 bottom-full 锚在该 relative 容器上，两行不影响浮出）
+    expect(ta.parentElement).not.toBe(send.parentElement);
+    expect(send.parentElement).toBe(toolbar);
+    expect(ta.parentElement!.contains(toolbar)).toBe(true);
+    // 工具栏行恰好四个按钮且有序：📷 → 🎤 → 发送 → 停止（发送 ml-auto 靠右）
+    const names = within(toolbar)
+      .getAllByRole("button")
+      .map((b) => b.getAttribute("aria-label") ?? b.textContent);
+    expect(names).toEqual(["添加图片", "开始语音输入", "发送", "停止"]);
+    // 隐藏 file input（非按钮）同在工具栏行内
+    expect(within(toolbar).getByLabelText("选择图片")).toBeTruthy();
+    // 类改钉：textarea flex-1 → w-full（独占整行的实现落点）
+    expect(ta.className).toContain("w-full");
+    expect(ta.className).not.toContain("flex-1");
+  });
+
+  it("② 行为不回归：工具栏行内点发送照常发送（onSend 一次 + 草稿清空）；/ 后命令面板仍浮出", () => {
+    const onSend = vi.fn(() => true);
+    const { ta, drafts } = mount(onSend);
+    const toolbar = screen.getByRole("toolbar", { name: "输入工具栏" });
+    type(ta, "两行下发送");
+    fireEvent.click(within(toolbar).getByRole("button", { name: "发送" }));
+    expect(onSend).toHaveBeenCalledTimes(1);
+    expect(onSend).toHaveBeenCalledWith("两行下发送", undefined);
+    expect(ta.value).toBe("");
+    expect(drafts.text(KEY_A)).toBe(""); // v1.42 草稿清空语义不回归
+    // 面板锚 relative 容器 bottom-full：两行布局下仍浮出（listbox 存在）
+    type(ta, "/");
+    expect(panel()).toBeTruthy();
+    expect(screen.getByRole("listbox", { name: "命令面板" })).toBeTruthy();
+  });
+});
+

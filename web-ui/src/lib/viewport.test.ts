@@ -11,7 +11,7 @@
 // document focusin 监听器——trackViewportHeight 是 app 生命周期单例，不解绑）；
 // rAF/cAF 用 vi.stubGlobal 注入手动泵帧的 fake（压制窗是单链，按入队顺序泵）。
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { trackViewportHeight } from "./viewport";
+import { isCoarsePointer, trackViewportHeight } from "./viewport";
 
 /** fake visualViewport：height/scale/offsetTop 测试内可改；事件监听捕获后
  *  直驱（fire）；removeEventListener 仅形状完整（实现为 app 生命周期不解绑）。 */
@@ -196,5 +196,37 @@ describe("viewport 视口跟踪（v1.50.3）", () => {
     vv.height = 300;
     vv.fire("resize");
     expect(vvh()).toBe("300px");
+  });
+});
+
+// v1.50.4 共享探测 isCoarsePointer（Composer 触屏判定 / MessageList 空态键位
+// 提示的同源分流依据）。jsdom 无 matchMedia——defineProperty 注入 stub 钉 true、
+// delete 还原「缺席」钉 false（按桌面计的兜底语义）。
+describe("viewport isCoarsePointer（v1.50.4）", () => {
+  afterEach(() => {
+    delete (window as { matchMedia?: unknown }).matchMedia;
+  });
+
+  it("pointer: coarse 命中 → true", () => {
+    Object.defineProperty(window, "matchMedia", {
+      value: (query: string) => ({
+        matches: query.includes("pointer: coarse"),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }),
+      configurable: true,
+      writable: true,
+    });
+    expect(isCoarsePointer()).toBe(true);
+  });
+
+  it("matchMedia 缺席（旧环境/jsdom）→ false（按桌面计，不抛错）", () => {
+    delete (window as { matchMedia?: unknown }).matchMedia;
+    expect(isCoarsePointer()).toBe(false);
   });
 });

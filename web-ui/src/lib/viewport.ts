@@ -75,3 +75,12 @@ export function trackViewportHeight(): void {
   document.addEventListener("focusin", trigger);
   update();
 }
+
+/** 主指针为触摸（手机/平板软键盘）判定：pointer:coarse。matchMedia 缺席
+ *  （旧环境/jsdom）按桌面计——调用方据此分流键位提示文案。 */
+export function isCoarsePointer(): boolean {
+  return (
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(pointer: coarse)").matches
+  );
+}

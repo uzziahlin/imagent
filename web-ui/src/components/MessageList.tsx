@@ -1,5 +1,6 @@
 import { memo, useEffect, useRef, useState, type ReactNode, type UIEvent } from "react";
 import type { StreamEntry } from "../lib/protocol";
+import { isCoarsePointer } from "../lib/viewport";
 import { CardView } from "./CardView";
 import { CopyButton } from "./CopyButton";
 import { MarkdownText } from "./MarkdownText";
@@ -222,7 +223,14 @@ export function MessageList({
           {entries.length === 0 && (
             <div className="pt-16 text-center text-sm text-ghost">
               <p>向你的 Mac 发送第一条消息</p>
-              <p className="mt-1 text-xs">Enter 发送 · Shift+Enter 换行</p>
+              {/* v1.50.4 键位提示按指针形态分流（每次渲染内联求值，开销可忽略；
+                  测试经 matchMedia 注入控制）：触屏软键盘回车=换行、发送只认
+                  按钮（Composer v1.50.2 同源语义）；桌面原文案保留 */}
+              <p className="mt-1 text-xs">
+                {isCoarsePointer()
+                  ? "回车键换行 · 点发送键发送"
+                  : "Enter 发送 · Shift+Enter 换行"}
+              </p>
               {emptyHint !== undefined ? (
                 <p className="mx-auto mt-6 max-w-xs whitespace-pre-wrap break-words leading-relaxed">
                   {emptyHint}

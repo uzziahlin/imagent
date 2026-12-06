@@ -178,3 +178,43 @@ describe("MessageList 用户气泡的送达状态（v1.44）", () => {
     expect(wrapOf(container).outerHTML).toBe(BASELINE_HTML);
   });
 });
+
+// ---------------------------------------------------------------------------
+// v1.50.4 空态键位提示按指针形态分流：触屏（pointer:coarse）软键盘回车=换行、
+// 发送只认按钮（Composer v1.50.2 同源语义），提示改「回车键换行 · 点发送键
+// 发送」；桌面原文案逐字节保留。isCoarsePointer 每次渲染内联求值——测试经
+// matchMedia 注入控制分流（delete 还原缺席 = jsdom 默认 = 桌面）。
+// ---------------------------------------------------------------------------
+
+describe("MessageList 空态键位提示分流（v1.50.4）", () => {
+  afterEach(() => {
+    delete (window as { matchMedia?: unknown }).matchMedia;
+  });
+
+  it("触屏（pointer: coarse）：第二行提示改「回车键换行 · 点发送键发送」，第一行不动", () => {
+    Object.defineProperty(window, "matchMedia", {
+      value: (query: string) => ({
+        matches: query.includes("pointer: coarse"),
+        media: query,
+        onchange: null,
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+        dispatchEvent: vi.fn(),
+      }),
+      configurable: true,
+      writable: true,
+    });
+    render(<MessageList entries={[]} />);
+    expect(screen.getByText("回车键换行 · 点发送键发送")).toBeTruthy();
+    expect(screen.queryByText("Enter 发送 · Shift+Enter 换行")).toBeNull();
+    expect(screen.getByText("向你的 Mac 发送第一条消息")).toBeTruthy();
+  });
+
+  it("桌面（matchMedia 缺席，jsdom 默认）：原文案「Enter 发送 · Shift+Enter 换行」逐字节保留", () => {
+    render(<MessageList entries={[]} />);
+    expect(screen.getByText("Enter 发送 · Shift+Enter 换行")).toBeTruthy();
+    expect(screen.queryByText("回车键换行 · 点发送键发送")).toBeNull();
+  });
+});

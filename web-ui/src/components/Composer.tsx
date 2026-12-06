@@ -4,6 +4,7 @@ import type { AsrUiEvent, MediaPayload, ModelsInfo } from "../lib/protocol";
 import { compressImage } from "../lib/imageCompress";
 import { currentModelText, filterCommands, modelChips, type SlashCommand } from "../lib/commands";
 import type { DraftStore } from "../lib/drafts";
+import { isCoarsePointer } from "../lib/viewport";
 import {
   getSpeechRecognitionCtor,
   isIosStandalone,
@@ -133,7 +134,13 @@ const ASR_SEND_FAIL_TEXT = "语音识别请求发送失败，请重试";
  * v1.50.3 输入框加高 + 键盘态上限：自适应上限 164→260px（6→10 行）、默认
  * rows 1→3；高度上限随键盘收缩——min(260, vv.height×0.4)，键盘弹起时
  * ≈132px，消息区保留 60%；视口跟踪加固（键盘顶起留白修复）在 lib/viewport.ts。
- * 结构性重排走 blocked 决策，本版未动行布局。
+ * v1.50.4 两行布局（v1.50.3 blocked 决策的用户拍板落点）：390px 视口下单行
+ * 五元素挤压（📷47 + 🎤47 + 输入框134 + 发送52 + 停止54 + 间距32 + 页边24），
+ * 输入框宽度仅 134px。改为上行 textarea 独占整行（flex-1→w-full），下行
+ * 工具栏行（role=toolbar：📷 🎤 靠左、发送 ml-auto 停止靠右）——标准 IM
+ * 形态，桌面 max-w-3xl 限制下同样受益（输入框更宽）。命令面板（absolute
+ * bottom-full）与待发图片预览锚在 relative 容器上，两行后仍浮于输入框上方；
+ * 自适应高度逻辑零改动。
  */
 export function Composer({
   status,
@@ -239,15 +246,13 @@ export function Composer({
    *  matchMedia/navigator.standalone/UA 注入）。v1.39.2 不再拦入口——仅作
    *  静默重试耗尽后兜底提示的条件（title 同步受限提示）。 */
   const [iosStandalone] = useState(isIosStandalone);
-  /** v1.50.2 触屏形态判定：mount 时探测一次（环境运行期不变；测试经 matchMedia
-   *  注入）。pointer:coarse = 主指针为触摸（手机/平板软键盘）——回车换行不发送，
-   *  发送只认按钮；桌面（fine/none）键位零变化。iPad 触屏（coarse）按触屏规则
-   *  走，属预期边界。matchMedia 缺席（旧环境/jsdom）按桌面计不抛错——typeof
-   *  防御（同 isIosStandalone 先例，本组件挂载时无条件求值）。 */
-  const [coarsePointer] = useState(
-    () =>
-      typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches,
-  );
+  /** v1.50.2 触屏形态判定：mount 时惰性探测一次（语义不变，v1.50.4 抽到
+   *  lib/viewport 的 isCoarsePointer 共享——MessageList 空态键位提示同源分流；
+   *  测试经 matchMedia 注入）。pointer:coarse = 主指针为触摸（手机/平板软键盘）
+   *  ——回车换行不发送，发送只认按钮；桌面（fine/none）键位零变化。iPad 触屏
+   *  （coarse）按触屏规则走，属预期边界。matchMedia 缺席（旧环境/jsdom）按
+   *  桌面计不抛错（typeof 防御在探测函数内）。 */
+  const [coarsePointer] = useState(isCoarsePointer);
   /** 语音错误提示（人话文案；4s 自动消退，对齐 App toast 节奏）。 */
   const [speechError, setSpeechError] = useState<string | null>(null);
   const speech = useSpeechRecognition({
@@ -554,7 +559,40 @@ export function Composer({
           </div>
         )}
 
-        <div className="flex items-end gap-2">
+        {/* v1.50.4 两行布局上行：textarea 独占整行（flex-1→w-full）——390px
+            视口下单行五元素挤压，输入框宽度仅 134px；桌面 max-w-3xl 下同样受益 */}
+        <textarea
+          ref={taRef}
+          value={text}
+          onChange={(e) => {
+            const v = e.target.value;
+            writeText(v);
+            setSel(0);
+            // 清掉 / 前缀（或清空输入）即解除 Esc 关闭态，下次输入 / 重新弹
+            if (!v.startsWith("/")) {
+              setDismissed(false);
+            }
+          }}
+          onKeyDown={onKeyDown}
+          onPaste={onPaste}
+          /* v1.50.3：默认 3 行起步（text-base 24px×3 + padding ≈92px，
+             无内容也占 3 行——自适应以 scrollHeight 计，空态兜底
+             clientHeight，不会塌到 0 高） */
+          rows={3}
+          placeholder={
+            e2eBlocked
+              ? E2E_BLOCKED_PLACEHOLDER
+              : coarsePointer && status === "ready"
+                ? PLACEHOLDER_TOUCH_READY
+                : PLACEHOLDER[status]
+          }
+          disabled={disabled}
+          aria-label="消息输入框"
+          className="max-h-[260px] min-h-[2.75rem] w-full resize-none overflow-y-auto rounded-xl border border-line-strong bg-surface px-3 py-2.5 text-base leading-6 text-ink outline-none transition-colors placeholder:text-ghost focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-line disabled:bg-panel2 disabled:opacity-60"
+        />
+        {/* v1.50.4 下行工具栏行：📷 🎤 靠左，发送（ml-auto）停止靠右——
+            面板/预览锚在上方 relative 容器，浮出位置不受两行影响 */}
+        <div role="toolbar" aria-label="输入工具栏" className="mt-2 flex items-center gap-2">
           {/* v1.7 图片附件入口（accept=image/*；隐藏 file input 由按钮触发） */}
           <input
             ref={fileRef}
@@ -635,39 +673,10 @@ export function Composer({
               )}
             </button>
           )}
-          <textarea
-            ref={taRef}
-            value={text}
-            onChange={(e) => {
-              const v = e.target.value;
-              writeText(v);
-              setSel(0);
-              // 清掉 / 前缀（或清空输入）即解除 Esc 关闭态，下次输入 / 重新弹
-              if (!v.startsWith("/")) {
-                setDismissed(false);
-              }
-            }}
-            onKeyDown={onKeyDown}
-            onPaste={onPaste}
-            /* v1.50.3：默认 3 行起步（text-base 24px×3 + padding ≈92px，
-               无内容也占 3 行——自适应以 scrollHeight 计，空态兜底
-               clientHeight，不会塌到 0 高） */
-            rows={3}
-            placeholder={
-              e2eBlocked
-                ? E2E_BLOCKED_PLACEHOLDER
-                : coarsePointer && status === "ready"
-                  ? PLACEHOLDER_TOUCH_READY
-                  : PLACEHOLDER[status]
-            }
-            disabled={disabled}
-            aria-label="消息输入框"
-            className="max-h-[260px] min-h-[2.75rem] flex-1 resize-none overflow-y-auto rounded-xl border border-line-strong bg-surface px-3 py-2.5 text-base leading-6 text-ink outline-none transition-colors placeholder:text-ghost focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-line disabled:bg-panel2 disabled:opacity-60"
-          />
           <button
             onClick={submit}
             disabled={disabled || (!text.trim() && !media)}
-            className="press h-11 shrink-0 rounded-xl bg-emerald-600 px-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-40 md:px-4"
+            className="press ml-auto h-11 shrink-0 rounded-xl bg-emerald-600 px-3 text-sm font-semibold text-white transition-colors hover:bg-emerald-500 active:bg-emerald-700 disabled:opacity-40 md:px-4"
           >
             发送
           </button>
