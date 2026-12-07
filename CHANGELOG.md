@@ -2,6 +2,18 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.51.0] — 2026-12-07
+
+> gemini ACP 审批闭环（批 1）：四后端全闭环 + ACP 泛化 N 后端闭环——gemini 经 `agent="acp"` 装配获得与 claude-acp 同款 FullLoop；真机探针五点全通（gemini 0.42.0）。
+
+### Added
+- **gemini 经 `agent="acp"` 装配的审批闭环**：env 消毒白名单增补 `GEMINI_API_KEY`/`GOOGLE_API_KEY`（与 gemini headless 路径凭据清单同源，键集改动需两侧同步）；**Ask 档 IM 审批放行恒选 AllowOnce**——gemini 的权限选项序把 allow_always（"Allow for this session"）排首位（真机实测），沿用「取首个 Allow\*」会把每一次 IM 批准静默升级为会话级自动放权；无 AllowOnce 选项时 Cancelled fail-closed（宁可作废单次放行，不越权放权）。Allow/Off 自动放行档行为不变
+- **`acp_command` 启动护栏**：argv 按 token 精确判定 `yolo`/`--yolo`/`-s`/`--sandbox`（含 `--approval-mode=yolo` 与 `--sandbox=<非false>` 连写形态，绝不子串匹配防 `--resume` 类误伤）——对齐 gemini headless never_yolo 语义 + 规避上游 bug #30398（sandbox 下 stdin 被当 piped prompt 吞掉，initialize 永不应答）
+- 测试：gemini 形态审批往返（mock transport，选项序 allow_always 在前 + 断言应答 allow_once）+ env 白名单 + 护栏拒绝/放行组 + 能力矩阵钉住（+7 用例，workspace 1562 绿）；真机探针五点（initialize/new/load/request_permission 回环/resume）gemini 0.42.0 全通——版本下限 0.42.0 记录在案
+
+### Changed
+- 能力矩阵固定文案补 gemini-acp FullLoop 口径（headless 维持「仅原生 --approval-mode」）；示例旗标 `--experimental-acp` → `--acp`（上游 2026-03 改名后已废弃，config doc/校验文案/模板/测试夹具四处同步）
+
 ## [1.50.4] — 2026-12-07
 
 > 输入区两行布局（闲时任务池任务 3 方案 1，用户拍板落点）：输入框独占整行，宽度不再被按钮挤占。

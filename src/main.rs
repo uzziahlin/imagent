@@ -1780,9 +1780,91 @@ async fn main() -> Result<()> {
 /// 后端时随 warn 输出）。提取为函数供单测钉住——**codex-app 是 FullLoop 闭环
 /// 后端，不得进入「无原生 approval」清单**（批 2 起：它有完整的 server-request
 /// 审批闭环，只是无 backend_permission_mode 透传点，审批档走构造缺省
-/// on-request）；exec 版 codex 维持原表述。
+/// on-request）；exec 版 codex 维持原表述。本批（gemini ACP）：gemini
+/// headless 行维持「仅原生」口径，FullLoop 口径单独给到 agent="acp" 泛化
+/// 装配（`--experimental-acp` 已废弃，示例统一用 `--acp`）。
 fn permission_capability_matrix_line() -> &'static str {
-    "能力矩阵：claude-cli/claude-acp=IM 审批闭环；gemini=仅原生 --approval-mode（由 allowed_tools 收敛）；codex=无原生 approval 档（exec 模式）；codex-app=FullLoop 闭环（审批档构造缺省 on-request，无 backend_permission_mode 透传点）"
+    "能力矩阵：claude-cli/claude-acp=IM 审批闭环；gemini=仅原生 --approval-mode（由 allowed_tools 收敛）；gemini 经 agent=\"acp\" 装配（acp_command=\"gemini --acp\"）=FullLoop 闭环（Ask 档恒选 AllowOnce，绝不静默会话级放权）；codex=无原生 approval 档（exec 模式）；codex-app=FullLoop 闭环（审批档构造缺省 on-request，无 backend_permission_mode 透传点）"
+}
+
+/// 本批（gemini ACP）：`acp_command` 的 yolo/sandbox 启动护栏。
+///
+/// agent = "acp" 的审批闭环靠 ACP `session/request_permission` 走 IM 审批，
+/// acp_command 里混入下列旗标会让闭环失效或连接哑掉，启动期 fail-fast（错误
+/// 文案给出正确示例）：
+/// - `yolo`（`--approval-mode yolo` / `--yolo` / 连写 `--approval-mode=yolo`）：
+///   全自动放权，IM 审批形同虚设——对齐 gemini headless 路径的 never_yolo
+///   语义（crates/gemini/src/backend.rs pick_approval）；
+/// - `-s` / `--sandbox`（含连写 `--sandbox=<非 false>`）：sandbox 档下 ACP
+///   stdin 被当 prompt 吞掉（gemini-cli 上游 bug #30398），连接建立即失聪。
+///
+/// 判定按 **argv token 精确匹配**（引号成对修剪后比对），不做子串匹配——防
+/// `--resume` 等无辜 token 被误伤。JSON spec 形态（SDK `AcpAgent::from_str`
+/// 的 spec 分支）取 command/args 字段同规则判定；解析失败不在此拦截（交由
+/// SDK 建连期报错）。覆盖面为 config 层（泛化装配 acp_command）；env 覆盖
+/// `IMAGENT_ACP_COMMAND` 与 claude-acp 默认命令不经此处。
+fn validate_acp_command(command: &str) -> Result<()> {
+    let tokens = if command.trim_start().starts_with('{') {
+        match serde_json::from_str::<serde_json::Value>(command) {
+            Ok(spec) => {
+                let mut t = Vec::new();
+                if let Some(c) = spec.get("command").and_then(|v| v.as_str()) {
+                    t.extend(acp_command_tokens(c));
+                }
+                if let Some(args) = spec.get("args").and_then(|v| v.as_array()) {
+                    t.extend(
+                        args.iter()
+                            .filter_map(|a| a.as_str())
+                            .flat_map(acp_command_tokens),
+                    );
+                }
+                t
+            }
+            // 非 JSON spec（错配进 JSON 分支的串）交 SDK 建连期报错，不越权拦截。
+            Err(_) => Vec::new(),
+        }
+    } else {
+        acp_command_tokens(command)
+    };
+    if let Some(bad) = tokens.iter().find(|t| forbidden_acp_token(t)) {
+        anyhow::bail!(
+            "acp_command 含 yolo/sandbox 旗标（{bad}）：agent = \"acp\" 走 IM 审批闭环，\
+             yolo 全自动放权会让审批形同虚设，sandbox 档下 ACP stdin 被当 prompt \
+             吞掉（gemini-cli 上游 bug #30398）。正确示例：acp_command = \"gemini --acp\""
+        );
+    }
+    Ok(())
+}
+
+/// 护栏判读用的 argv token 切分：按空白切分 + 成对引号修剪。不做完整 shell
+/// 解析（main 层无 shell_words 依赖）——精确 token 匹配下，引号形态只影响
+/// 边缘漏报/误报，不引入子串误伤。
+fn acp_command_tokens(command: &str) -> Vec<String> {
+    command
+        .split_whitespace()
+        .map(|t| {
+            for q in ['"', '\''] {
+                if t.starts_with(q) && t.ends_with(q) && t.len() >= 2 {
+                    return t[1..t.len() - 1].to_string();
+                }
+            }
+            t.to_string()
+        })
+        .collect()
+}
+
+/// 危险 token 判定：精确匹配（含 `--flag=value` 连写形态），绝不子串匹配。
+fn forbidden_acp_token(token: &str) -> bool {
+    match token {
+        "yolo" | "--yolo" | "-s" | "--sandbox" => true,
+        t => match t.split_once('=') {
+            Some((flag, value)) => {
+                (matches!(flag, "--approval-mode" | "--approval_mode") && value == "yolo")
+                    || (flag == "--sandbox" && value != "false")
+            }
+            None => false,
+        },
+    }
 }
 
 /// 按 `config.agent` 选择 Backend。
@@ -1856,10 +1938,13 @@ fn build_backend(
             let command = config.acp_command.clone().ok_or_else(|| {
                 anyhow!(
                     "agent = \"acp\" 需要配置 acp_command（启动目标 ACP agent 的命令，\
-                     如 acp_command = \"opencode-acp\" 或 \"gemini --experimental-acp\"，\
+                     如 acp_command = \"opencode-acp\" 或 \"gemini --acp\"，\
                      以目标 agent 的 ACP 接入文档为准）"
                 )
             })?;
+            // 本批（gemini ACP）：yolo/sandbox 启动护栏——fail-fast 于装配期，
+            // 不带病建连（见 validate_acp_command doc）。
+            validate_acp_command(&command)?;
             Ok((
                 Arc::new(
                     imagent_claude::AcpBackend::with_permission_mode_shared(perm_mode)
@@ -2239,6 +2324,72 @@ fn capability_matrix_line_excludes_codex_app_from_no_native_approval() {
         line.contains("on-request"),
         "codex-app 段说明构造缺省审批档: {line}"
     );
+}
+
+/// 本批（gemini ACP）能力矩阵钉住：headless gemini 维持「仅原生」口径，
+/// FullLoop 口径单独给到 agent="acp" 泛化装配；废弃别名 --experimental-acp
+/// 不再进矩阵文案。
+#[test]
+fn capability_matrix_line_pins_gemini_acp_full_loop() {
+    let line = permission_capability_matrix_line();
+    assert!(
+        line.contains("gemini=仅原生 --approval-mode"),
+        "headless gemini 维持 native-only 口径: {line}"
+    );
+    assert!(
+        line.contains("gemini 经 agent=\"acp\" 装配（acp_command=\"gemini --acp\"）=FullLoop 闭环"),
+        "gemini-acp 泛化装配 FullLoop 口径: {line}"
+    );
+    assert!(
+        !line.contains("--experimental-acp"),
+        "废弃别名不得进矩阵文案: {line}"
+    );
+}
+
+/// 本批（gemini ACP）：acp_command yolo/sandbox 启动护栏——危险形态一律拒绝
+/// 且错误文案给出正确示例（gemini --acp）。
+#[test]
+fn acp_command_guard_rejects_yolo_and_sandbox() {
+    let bad = [
+        "gemini --acp --approval-mode yolo",
+        "gemini --acp --yolo",
+        "gemini --acp --approval-mode=yolo",
+        "gemini --acp -s",
+        "gemini --acp --sandbox",
+        "gemini --acp --sandbox=docker",
+        // JSON spec 形态（SDK from_str spec 分支）对 command/args 同规则判定。
+        r#"{"command":"gemini","args":["--acp","-s"]}"#,
+        // 引号成对形态不构成逃逸。
+        "gemini --acp --approval-mode \"yolo\"",
+    ];
+    for cmd in bad {
+        let err = validate_acp_command(cmd).expect_err(cmd);
+        assert!(
+            err.to_string().contains("gemini --acp"),
+            "错误文案应给正确示例: {err}"
+        );
+    }
+}
+
+/// 护栏不误伤：--resume、路径含 yolo 字样、npx -y 等良性 token 精确判定后
+/// 放行（子串不命中即通过）。
+#[test]
+fn acp_command_guard_passes_benign_commands() {
+    let ok = [
+        "gemini --acp",
+        "gemini --acp --resume",
+        // token 判定口径：/opt/my-yolo-tools 是路径不是旗标。
+        "agent --acp --resume /opt/my-yolo-tools/ws",
+        "opencode-acp",
+        // 显式关闭 sandbox 放行。
+        "gemini --acp --sandbox=false",
+        // 连写前缀不精确匹配：--sandboxed-* 类自定义 token 不误伤。
+        "gemini --acp --sandboxed-custom",
+        r#"{"command":"npx","args":["-y","claude-agent-acp"]}"#,
+    ];
+    for cmd in ok {
+        validate_acp_command(cmd).unwrap_or_else(|e| panic!("{cmd} 应通过: {e}"));
+    }
 }
 
 /// B2（deploy 合流）CLI 单测：`service print` 参数位解析——缺省可解析（格式

@@ -386,16 +386,18 @@ impl AcpBackend {
     /// 修法：命令前导 `/usr/bin/env -i NAME=value …`——`env` 作为被 exec 程序
     /// （SDK `from_str` 走 shell_words::split 后直接 exec argv），`-i` 清空环境
     /// 后仅注入白名单（对齐 CLI 路径 [`imagent_core::backend_common::ALWAYS_PASSTHROUGH_ENV`]
-    /// 以及 claude 凭据两键）。值含空白/引号/元字符时跳过该键（赋值经 shell_words
-    /// 再切分会破形；白名单键的常规值——路径/键/locale——均无此类字符）。
+    /// 以及凭据键——claude 三键 + gemini 两键）。值含空白/引号/元字符时跳过
+    /// 该键（赋值经 shell_words 再切分会破形；白名单键的常规值——路径/键/
+    /// locale——均无此类字符）。
     /// 自定义 `IMAGENT_ACP_COMMAND` / config `acp_command` 同样经此消毒（需要
     /// 额外 env 的场景可在命令里自带 `env NAME=value` 前缀）。
     fn sanitized_agent_command(&self, model: Option<String>) -> String {
         let base = self.agent_command();
         let mut assignments: Vec<String> = Vec::new();
         // v1.18 迭代：基础运行时白名单与值校验改用 core 共享定义（与 CLI 路径
-        // spawn_cli_backend 同一事实来源，防单边漂移）；凭据类 key 仍是 claude
-        // 特有声明。
+        // spawn_cli_backend 同一事实来源，防单边漂移）；凭据类 key = claude 三键
+        // + gemini 两键（本批 gemini ACP：gemini 经 agent = "acp" 泛化装配时，
+        // ACP 子进程即 gemini CLI，需 Google 凭据认证）。
         let safe = imagent_core::agent_process::env_value_safe;
         for key in imagent_core::agent_process::AGENT_RUNTIME_ENV
             .iter()
@@ -407,6 +409,12 @@ impl AcpBackend {
                 "ANTHROPIC_API_KEY",
                 "ANTHROPIC_BASE_URL",
                 "ANTHROPIC_AUTH_TOKEN",
+                // gemini（Google）凭据：与 gemini headless 路径的凭据透传清单
+                // 同源（crates/gemini/src/backend.rs spawn_cli_backend 仅透传
+                // 这两键）——两处键集改动需保持一致（headless 路径零改动，
+                // 泛化 acp 装配面在此回填）。
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
             ])
         {
             match std::env::var(key) {
@@ -1387,7 +1395,8 @@ fn truncate_chars(s: &str, n: usize) -> String {
 /// - `Deny` → 选一个 reject 类选项；若无则 Cancelled。
 /// - `Ask` / `AutoClaude`（IM 审批闭环）→ B3：经注入的 [`ImPermissionHook`] 把审批
 ///   卡发进 IM、等待 y/n（超时 deny，由 hook 内部的 permission_ask_timeout 兜底），
-///   按结果选 allow/reject 类选项；hook 未注入（独立使用）时 fail-closed 拒绝。
+///   放行恒选 AllowOnce 选项（[`ask_allow_outcome`]，绝不自动选中 always/save
+///   语义）、拒绝选 reject 类选项；hook 未注入（独立使用）时 fail-closed 拒绝。
 async fn permission_outcome(
     request: &RequestPermissionRequest,
     conv: &str,
@@ -1444,7 +1453,11 @@ async fn permission_outcome(
             })
             .await;
             if reply.allow {
-                allow_outcome(&request.options)
+                // 本批（gemini ACP）：IM 审批放行恒选 AllowOnce 选项——gemini 的
+                // 选项序把 allow_always 排首位（见 ask_allow_outcome），沿用
+                // allow_outcome 的「取首个 Allow\*」会把单次批准静默升级为
+                // 会话级自动放权。
+                ask_allow_outcome(&request.options)
             } else {
                 // 用户拒绝 / 超时 deny（hook 内部已收敛 pending 与询问卡）。
                 reject_outcome(&request.options)
@@ -1480,6 +1493,37 @@ fn allow_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
         })
         .map(|id| RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)))
         .unwrap_or(RequestPermissionOutcome::Cancelled)
+}
+
+/// Ask 档（经 [`ImPermissionHook`] 的 IM 审批闭环）用户放行时的选项选取：
+/// **恒选 AllowOnce**。
+///
+/// 陷阱依据（本批 gemini ACP 取证）：gemini 的权限选项序把 allow_always
+/// （"Allow for this session"）排首位、allow_once 排最后（gemini-cli
+/// acpUtils.ts），而 [`allow_outcome`] 的语义是「取首个 Allow\*」——Ask 档
+/// 直接复用会让**每一次** IM 批准都静默升级为会话级自动放权。故本函数按
+/// [`PermissionOptionKind`] 精确判定：只认 AllowOnce；allow_always/always+save
+/// 语义的选项**绝不自动选中**（ACP 档无 settings 持久化面，`reply.always`
+/// 亦不映射——若要支持「始终允许」是显式的产品决策，不是选项序带来的副作用）。
+/// options 无 AllowOnce（未知 agent）时 Cancelled fail-closed 兜底：宁可作废
+/// 单次放行，不越权放权。Allow/Off 自动放行档不走此处（仍经
+/// [`allow_outcome`] 取首个 Allow\*，行为不变）。
+fn ask_allow_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
+    match options
+        .iter()
+        .find(|o| matches!(o.kind, PermissionOptionKind::AllowOnce))
+    {
+        Some(o) => {
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(o.option_id.clone()))
+        }
+        None => {
+            warn!(
+                target: "claude-acp",
+                "Ask 档放行但 options 无 AllowOnce 选项（always/save 语义绝不自动选中），Cancelled fail-closed 兜底"
+            );
+            RequestPermissionOutcome::Cancelled
+        }
+    }
 }
 
 /// 在权限选项中找一个目标 kind 的选项：`allow=true` 找 Allow*，否则找 Reject*。
@@ -2107,6 +2151,184 @@ mod tests {
                 assert_eq!(sel.option_id.0.as_ref(), "reject", "hook 拒绝应选 reject")
             }
             _ => panic!("hook deny 应选中 reject 选项"),
+        }
+    }
+
+    /// 本批（gemini ACP）：gemini 形态选项序（allow_always 首位、allow_once
+    /// 末位，acpUtils.ts 取证）下，Ask 档 IM 审批放行**恒选 AllowOnce**——
+    /// 绝不沿用「取首个 Allow\*」静默选中首位的会话级放权选项。
+    #[tokio::test]
+    async fn permission_outcome_ask_allow_selects_allow_once_in_gemini_order() {
+        let request = dummy_perm_request(vec![
+            perm_option("allow_always", PermissionOptionKind::AllowAlways),
+            perm_option("allow_once", PermissionOptionKind::AllowOnce),
+            perm_option("reject", PermissionOptionKind::RejectOnce),
+        ]);
+        let mode = RwLock::new(PermissionMode::Ask);
+        let hook: ImPermissionHook = Arc::new(|_| {
+            Box::pin(async move {
+                PermissionReply {
+                    allow: true,
+                    always: false,
+                    message: None,
+                    raw_text: None,
+                    cancelled: false,
+                    answers: None,
+                }
+            })
+        });
+        match permission_outcome(&request, "c", &mode, Some(&hook)).await {
+            RequestPermissionOutcome::Selected(sel) => assert_eq!(
+                sel.option_id.0.as_ref(),
+                "allow_once",
+                "Ask 档放行应选 allow_once（gemini 选项序陷阱）"
+            ),
+            other => panic!("应选中 allow_once 选项: {other:?}"),
+        }
+    }
+
+    /// Ask 档放行但 options 无 AllowOnce（未知 agent）：Cancelled fail-closed，
+    /// 绝不退选 AllowAlways——always/save 语义在 Ask 档绝不自动选中。
+    #[tokio::test]
+    async fn permission_outcome_ask_allow_without_allow_once_cancels() {
+        let request = dummy_perm_request(vec![
+            perm_option("allow_always", PermissionOptionKind::AllowAlways),
+            perm_option("reject", PermissionOptionKind::RejectOnce),
+        ]);
+        let mode = RwLock::new(PermissionMode::Ask);
+        let hook: ImPermissionHook = Arc::new(|_| {
+            Box::pin(async move {
+                PermissionReply {
+                    allow: true,
+                    always: false,
+                    message: None,
+                    raw_text: None,
+                    cancelled: false,
+                    answers: None,
+                }
+            })
+        });
+        assert!(matches!(
+            permission_outcome(&request, "c", &mode, Some(&hook)).await,
+            RequestPermissionOutcome::Cancelled
+        ));
+    }
+
+    /// 本批（gemini ACP）：mock agent 审批往返——请求按 gemini 选项序给出
+    /// （allow_always 首位），Ask 档 + IM 审批放行应答 **allow_once** 的
+    /// optionId（全链路：on_receive_request → permission_outcome → respond）。
+    #[tokio::test]
+    async fn permission_roundtrip_gemini_order_selects_allow_once() {
+        let (agent_side, client_side) = Channel::duplex();
+        let sid = "gemini-s1".to_string();
+        let sid_for_new = sid.clone();
+        let outcome_seen: Arc<std::sync::Mutex<Option<RequestPermissionOutcome>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let outcome_cell = outcome_seen.clone();
+        tokio::spawn(async move {
+            let _ = Agent
+                .builder()
+                .name("mock-gemini-acp")
+                .on_receive_request(
+                    async move |req: InitializeRequest, responder, _cx: ConnectionTo<_>| {
+                        responder.respond(
+                            InitializeResponse::new(req.protocol_version)
+                                .agent_capabilities(AgentCapabilities::new()),
+                        )
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: NewSessionRequest, responder, _cx: ConnectionTo<_>| {
+                        responder.respond(NewSessionResponse::new(sid_for_new.clone()))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .on_receive_request(
+                    async move |_req: PromptRequest, responder, cx: ConnectionTo<_>| {
+                        let sid_req = sid.clone();
+                        let cell = outcome_cell.clone();
+                        // gemini 选项序：allow_always 在前、allow_once 在后。
+                        let options = vec![
+                            perm_option("allow_always", PermissionOptionKind::AllowAlways),
+                            perm_option("allow_once", PermissionOptionKind::AllowOnce),
+                            perm_option("reject_once", PermissionOptionKind::RejectOnce),
+                        ];
+                        let mut tc =
+                            ToolCallUpdate::new("tc-gemini", ToolCallUpdateFields::default());
+                        tc.fields.title = Some("Bash rm -rf /tmp/x".into());
+                        let sent =
+                            cx.send_request(RequestPermissionRequest::new(sid_req, tc, options));
+                        // 后台等审批响应并记录（不能内联 await：堵死 dispatch
+                        // loop 会路由不进客户端响应，见 permission_wait 测试）。
+                        cx.spawn(async move {
+                            let resp: RequestPermissionResponse = sent.block_task().await?;
+                            *cell.lock().unwrap() = Some(resp.outcome);
+                            Ok(())
+                        })?;
+                        responder.respond(PromptResponse::new(StopReason::EndTurn))
+                    },
+                    agent_client_protocol::on_receive_request!(),
+                )
+                .connect_to(agent_side)
+                .await;
+        });
+
+        // IM 审批放行（即刻应答）。
+        let hook: ImPermissionHook = Arc::new(|_| {
+            Box::pin(async move {
+                PermissionReply {
+                    allow: true,
+                    always: false,
+                    message: None,
+                    raw_text: None,
+                    cancelled: false,
+                    answers: None,
+                }
+            })
+        });
+        let backend = AcpBackend::with_permission_mode(PermissionMode::Ask);
+        backend.set_im_permission_hook(Some(hook));
+        let chan = std::sync::Mutex::new(Some(client_side));
+        let backend = backend.with_mock_factory(Arc::new(move || {
+            chan.lock()
+                .unwrap()
+                .take()
+                .expect("mock 通道只建连一次（同 conv 复用长驻连接）")
+        }));
+        let workdir = std::env::temp_dir();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<AgentChunk>(64);
+        backend
+            .run(
+                run_ctx("conv-gemini", &workdir, {
+                    let (sx, rx) = tokio::sync::mpsc::channel(1);
+                    drop(sx);
+                    rx
+                }),
+                "hi",
+                None,
+                tx,
+            )
+            .await
+            .expect("run 应成功");
+        // 等审批响应经 spawn 任务记录（run 已完成，连接长驻）。
+        for _ in 0..250 {
+            if outcome_seen.lock().unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // 先 bind 再 match：MutexGuard 临时值不能活到 match 结束（借用悬垂）。
+        let outcome = outcome_seen.lock().unwrap().take();
+        match outcome {
+            Some(RequestPermissionOutcome::Selected(sel)) => {
+                assert_eq!(
+                    sel.option_id.0.as_ref(),
+                    "allow_once",
+                    "Ask 档审批放行应答 allow_once（绝不误选首位的 allow_always）"
+                );
+            }
+            other => panic!("审批响应应选中 allow_once 选项: {other:?}"),
         }
     }
 
@@ -2748,6 +2970,67 @@ mod tests {
         assert!(cmd5.ends_with("opencode-acp --flag"), "{cmd5}");
         assert!(!cmd5.contains("from-env"), "{cmd5}");
         std::env::remove_var("IMAGENT_ACP_COMMAND");
+    }
+
+    /// 本批（gemini ACP）：env 白名单覆盖 Google 凭据两键（与 crates/gemini/
+    /// src/backend.rs 的凭据透传清单同源）——gemini 经泛化 acp 装配时子进程
+    /// 可认证；无关 env 仍被剥（S-2 隔离语义不变）；claude 三键不受影响。
+    #[test]
+    #[serial_test::serial]
+    fn sanitized_agent_command_whitelists_gemini_credentials() {
+        std::env::remove_var("IMAGENT_ACP_COMMAND");
+        // 先存后清再设：env 进程全局（serial 互斥同文件其余 env 测试），结束恢复
+        // 原值，不污染宿主机既有凭据态。
+        const KEYS: [&str; 6] = [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_AUTH_TOKEN",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "IMAGENT_ACP_TEST_UNRELATED_SECRET",
+        ];
+        let saved: Vec<(&str, String)> = KEYS
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+            .collect();
+        for k in KEYS {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("ANTHROPIC_API_KEY", "test-anthropic-key");
+        std::env::set_var("ANTHROPIC_BASE_URL", "https://api.test.local");
+        std::env::set_var("ANTHROPIC_AUTH_TOKEN", "test-auth-token");
+        std::env::set_var("GEMINI_API_KEY", "test-gemini-key");
+        std::env::set_var("GOOGLE_API_KEY", "test-google-key");
+        std::env::set_var("IMAGENT_ACP_TEST_UNRELATED_SECRET", "must-not-leak");
+
+        let cmd = AcpBackend::new().sanitized_agent_command(None);
+        assert!(cmd.starts_with("/usr/bin/env -i "), "{cmd}");
+        // gemini（Google）两键存活。
+        assert!(cmd.contains("GEMINI_API_KEY=test-gemini-key"), "{cmd}");
+        assert!(cmd.contains("GOOGLE_API_KEY=test-google-key"), "{cmd}");
+        // claude 三键不受影响。
+        assert!(
+            cmd.contains("ANTHROPIC_API_KEY=test-anthropic-key"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("ANTHROPIC_BASE_URL=https://api.test.local"),
+            "{cmd}"
+        );
+        assert!(
+            cmd.contains("ANTHROPIC_AUTH_TOKEN=test-auth-token"),
+            "{cmd}"
+        );
+        // 白名单之外的 env 仍被物理切断。
+        assert!(!cmd.contains("IMAGENT_ACP_TEST_UNRELATED_SECRET"), "{cmd}");
+
+        // 恢复宿主机原值。
+        for k in KEYS {
+            std::env::remove_var(k);
+        }
+        for (k, v) in saved {
+            std::env::set_var(k, v);
+        }
     }
 
     // ------------------------------------------------------------------

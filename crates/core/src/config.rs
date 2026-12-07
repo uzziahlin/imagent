@@ -634,8 +634,8 @@ pub struct Config {
     /// 风格拆分、支持参数，也接受 `IMAGENT_ACP_COMMAND` 的 JSON spec 形态）。
     /// - `agent = "acp"` 时**必填**（缺失/空白拒绝启动——无 claude 默认命令可
     ///   兜底），接入任意 ACP agent，如 `acp_command = "opencode-acp"` 或
-    ///   `acp_command = "gemini --experimental-acp"`（**以目标 agent 的 ACP 接入
-    ///   文档为准**）；
+    ///   `acp_command = "gemini --acp"`（`--experimental-acp` 为 gemini 的废弃
+    ///   别名；**以目标 agent 的 ACP 接入文档为准**）；
     /// - `agent = "claude-acp"` 时可选：覆盖默认命令，优先级 = 本字段 >
     ///   环境变量 `IMAGENT_ACP_COMMAND` > 默认 `claude-agent-acp`。
     ///   泛化装配无 ~/.claude 存储假设（不做幽灵会话预检、/resume 无本机段、
@@ -1345,7 +1345,7 @@ impl Config {
         if cfg.agent == "acp" && cfg.acp_command.is_none() {
             return Err(CoreError::Config(
                 "agent = \"acp\" 需要配置 acp_command（启动目标 ACP agent 的命令，\
-                 如 acp_command = \"opencode-acp\" 或 \"gemini --experimental-acp\"，\
+                 如 acp_command = \"opencode-acp\" 或 \"gemini --acp\"，\
                  以目标 agent 的 ACP 接入文档为准）"
                     .into(),
             ));
@@ -1596,7 +1596,7 @@ permission_mode = "auto"    # 缺省=auto：claude-cli=透传 claude 原生 auto
 # acp_max_connections = 8      # ACP 并发连接上限（仅 agent="claude-acp"/"acp"）
 # acp_idle_recycle_secs = 600  # ACP 连接空闲回收（秒；仅 agent="claude-acp"/"acp"）
 # acp_command = "opencode-acp" # agent="acp" 必填：启动目标 ACP agent 的命令（如 "opencode-acp" /
-#                              #   "gemini --experimental-acp"，以目标 agent 的 ACP 接入文档为准；claude-acp 可选覆盖默认命令）
+#                              #   "gemini --acp"，以目标 agent 的 ACP 接入文档为准；claude-acp 可选覆盖默认命令）
 # feishu_asr_enabled = true     # 飞书语音转文字（需后台申请语音识别权限；失败回退提示，仅 feishu）
 # feishu_group_context_messages = 10  # 群消息触发轮次时拉本群最近 N 条消息前置注入 prompt（需 im:message 读权限，fail-soft）；默认10，0=关闭，上限50
 # feishu_bitable_app_token = "bascnXXX"  # 飞书多维表格数据面：app_token + table_id 齐备才启用（仅 feishu + claude-cli）；agent 获得 bitable_list_fields/bitable_append_row 工具可向该表写行——建议专用表，需审批把 mcp__imagent__bitable_append_row 加进 approval_tools
@@ -1919,14 +1919,11 @@ acp_command = "   "
             "acp_ok",
             r#"default_workdir = "/tmp/ws"
 agent = "acp"
-acp_command = "  gemini --experimental-acp  "
+acp_command = "  gemini --acp  "
 "#,
         );
         let cfg = Config::load(&ok).expect("agent=acp + acp_command 应通过");
-        assert_eq!(
-            cfg.acp_command.as_deref(),
-            Some("gemini --experimental-acp")
-        );
+        assert_eq!(cfg.acp_command.as_deref(), Some("gemini --acp"));
         cleanup(&ok);
         let claude_acp = tmp_path(
             "acp_claude",
