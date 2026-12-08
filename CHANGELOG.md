@@ -2,6 +2,17 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.52.0] — 2026-12-08
+
+> dalek 三链升级批（RUSTSEC-2026-0620 还债）：curve25519-dalek 5.1.0 + ed25519/x25519-dalek 3.0.0——编译零适配，audit ignore 2→1。
+
+### Changed
+- **dalek 三链收敛 curve25519-dalek 5.1.0**（含 RUSTSEC-2026-0620 修复）：ed25519-dalek / x25519-dalek 版本 req "2"→"3"，`signature` 3.0 兼容确认——`SigningKey::from_bytes`/`Signature::from_bytes`/`Signer`/`Verifier`/`StaticSecret::from`/`diffie_hellman` 全部原样编译通过，源码零改动；relay/web 定向回归（relay_e2e 44 + web_loopback 25 + e2e/client/key 系）+ workspace 1586 测试全绿
+- **audit ignore 2→1**：ci.yml 摘 `--ignore RUSTSEC-2026-0620`，留痕改写"已解除"+ 复查条件（依赖树中 curve25519-dalek 回退 <5.1 时加回）；0387（crypto-bigint，等 jwt-simple 0.15 上游迁移 p256 0.14）仍留痕
+
+### Security
+- lock 卫生顺车：serde_json 1.0.157（清 RUSTSEC-2026-0649/0650/0659）+ pin-project-lite 0.2.19（清 yanked 版本）
+
 ## [1.51.0] — 2026-12-07
 
 > gemini ACP 审批闭环（批 1）：四后端全闭环 + ACP 泛化 N 后端闭环——gemini 经 `agent="acp"` 装配获得与 claude-acp 同款 FullLoop；真机探针五点全通（gemini 0.42.0）。

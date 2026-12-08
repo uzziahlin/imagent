@@ -7,7 +7,7 @@ exclude = ["fuzz"]  # cargo-fuzz 独立 crate（需 nightly，E-7）
 members = ["crates/store", "crates/core", "crates/claude", "crates/codex", "crates/gemini", "crates/ilink", "crates/wecom", "crates/feishu", "crates/relay", "crates/web", "crates/localterm"]
 
 [workspace.package]
-version = "1.51.0"
+version = "1.52.0"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -91,11 +91,11 @@ openssl = { version = "0.10", features = ["vendored"] }
 # 网关 ed25519 挑战应答认证（协议 v1.3）：relay 侧验签（只存公钥）+ 网关侧
 # 签名（私钥 seed 落 ~/.imagent/web-gateway-key，0600）。纯 Rust 实现，无 C 依赖，
 # 不影响 relay 的 openssl vendored 链。
-ed25519-dalek = "2"
+ed25519-dalek = "3"
 # E2E 中继盲化（协议 v1.4，crates/web）：浏览器↔网关业务帧 XChaCha20-Poly1305，
 # 会话密钥 X25519 + HKDF-SHA256。x25519-dalek 的 StaticSecret（网关静态密钥）
-# 需 static_secrets feature；2.x 与 ed25519-dalek 2.x 共用 curve25519-dalek 4。
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+# 需 static_secrets feature；3.x 与 ed25519-dalek 3.x 共用 curve25519-dalek 5。
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 chacha20poly1305 = "0.10"
 hkdf = "0.13"
 # Web Push 服务端（协议 v1.10，crates/relay）：VAPID ES256 签名 + RFC8291
