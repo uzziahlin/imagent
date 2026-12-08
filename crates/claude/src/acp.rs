@@ -931,6 +931,7 @@ impl LongLivedAcp {
                                         terminal: true,
                                         usage,
                                         stop_reason,
+                                        background_incomplete: None,
                                     }));
                                 }
                                 Err(e) => {

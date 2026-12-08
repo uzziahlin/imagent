@@ -31,6 +31,7 @@ impl Backend for EchoBackend {
             final_text: prompt.to_string(),
             terminal: true,
             usage: None,
+            background_incomplete: None,
         })
     }
 

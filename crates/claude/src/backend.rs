@@ -887,7 +887,19 @@ pub(crate) fn claude_parse(line: &str) -> CliEvent {
         }
     }
     match parse_line(line) {
-        ParsedEvent::BgTasksChanged { active } => CliEvent::BgTasksChanged { active },
+        ParsedEvent::BgTasksChanged { active, session_id } => {
+            match session_id.filter(|s| !s.is_empty()) {
+                Some(s) => CliEvent::Multi(vec![
+                    CliEvent::Session(s),
+                    CliEvent::BgTasksChanged { active },
+                ]),
+                None => CliEvent::BgTasksChanged { active },
+            }
+        }
+        ParsedEvent::BgTaskHint { session_id } => match session_id.filter(|s| !s.is_empty()) {
+            Some(s) => CliEvent::Multi(vec![CliEvent::Session(s), CliEvent::BgTaskHint]),
+            None => CliEvent::BgTaskHint,
+        },
         ParsedEvent::Result {
             text,
             is_error,
@@ -1513,5 +1525,153 @@ mod tests {
         );
         let normal = r#"{"type":"result","is_error":false,"num_turns":1,"stop_reason":"end_turn","result":"ok","session_id":"s1"}"#;
         assert!(matches!(claude_parse(normal), CliEvent::Final { .. }));
+    }
+
+    /// 后台任务事件经 claude_parse 适配为 CliEvent（含 session_id 同步保留）。
+    #[test]
+    fn claude_parse_bg_task_hint_and_snapshot() {
+        // 无 session_id → 裸 BgTaskHint。
+        assert!(matches!(
+            claude_parse(r#"{"type":"system","subtype":"task_started","is_backgrounded":true}"#),
+            CliEvent::BgTaskHint
+        ));
+        // 带 session_id → Multi([Session, BgTaskHint])。
+        match claude_parse(
+            r#"{"type":"system","subtype":"task_started","is_backgrounded":true,"session_id":"sid-1"}"#,
+        ) {
+            CliEvent::Multi(evs) => {
+                assert_eq!(evs.len(), 2);
+                assert!(matches!(&evs[0], CliEvent::Session(s) if s == "sid-1"));
+                assert!(matches!(&evs[1], CliEvent::BgTaskHint));
+            }
+            other => panic!("应为 Multi([Session, BgTaskHint]): {other:?}"),
+        }
+        // task_updated 转后台。
+        assert!(matches!(
+            claude_parse(
+                r#"{"type":"system","subtype":"task_updated","patch":{"is_backgrounded":true}}"#
+            ),
+            CliEvent::BgTaskHint
+        ));
+        // 前台 / awaited 任务不产 BgTaskHint。
+        assert!(matches!(
+            claude_parse(
+                r#"{"type":"system","subtype":"task_started","is_backgrounded":false,"session_id":"sid-fg"}"#
+            ),
+            CliEvent::Session(ref s) if s == "sid-fg"
+        ));
+        assert!(matches!(
+            claude_parse(
+                r#"{"type":"system","subtype":"task_started","is_backgrounded":true,"awaited":true}"#
+            ),
+            CliEvent::Skip
+        ));
+        // background_tasks_changed 合法快照（带/不带 session_id）。
+        assert!(matches!(
+            claude_parse(
+                r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"1"}]}"#
+            ),
+            CliEvent::BgTasksChanged { active: 1 }
+        ));
+        match claude_parse(
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"session_id":"sid-snap"}"#,
+        ) {
+            CliEvent::Multi(evs) => {
+                assert_eq!(evs.len(), 2);
+                assert!(matches!(&evs[0], CliEvent::Session(s) if s == "sid-snap"));
+                assert!(matches!(&evs[1], CliEvent::BgTasksChanged { active: 0 }));
+            }
+            other => panic!("应为 Multi([Session, BgTasksChanged(0)]): {other:?}"),
+        }
+        // 缺 tasks 的畸形快照不产 BgTasksChanged。
+        assert!(matches!(
+            claude_parse(r#"{"type":"system","subtype":"background_tasks_changed"}"#),
+            CliEvent::Skip
+        ));
+    }
+
+    /// 真实 stream-json 串联回归 A（晚到快照 350ms）：走真实 `claude_parse` + 公开
+    /// `spawn_cli_backend`（生产默认 5s 窗口）+ `ControlIo` 双工子进程，验证主轮 result
+    /// 之后 350ms 内不提前关闭 stdin，晚到 `background_tasks_changed` 与后续通知轮文本
+    /// 完整保留且无重复、无告警。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_stream_json_late_snapshot_keeps_stdin_open_and_preserves_bg_result() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(concat!(
+            "IFS= read -r _init; ",
+            "exec 3<&0; ",
+            r#"printf '%s\n' '{"type":"system","subtype":"task_started","task_id":"t1","is_backgrounded":true,"session_id":"s-e2e"}'; "#,
+            r#"printf '%s\n' '{"type":"result","result":"主回复：任务已启动","is_error":false,"stop_reason":"end_turn","num_turns":1,"session_id":"s-e2e"}'; "#,
+            r#"(IFS= read -r _eof <&3; printf '%s\n' '{"type":"result","result":"stdin closed prematurely","is_error":true,"stop_reason":"end_turn","num_turns":1,"session_id":"s-e2e"}'; kill -TERM $$ 2>/dev/null) & "#,
+            "watcher=$!; ",
+            "sleep 0.35; ",
+            "kill -KILL $watcher 2>/dev/null; ",
+            "wait $watcher 2>/dev/null; ",
+            "exec 3<&-; ",
+            r#"printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t1"}]}'; "#,
+            r#"printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"后台任务结果：全部通过"}]},"session_id":"s-e2e"}'; "#,
+            r#"printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'; "#,
+            r#"printf '%s\n' '{"type":"result","result":"后台任务结果：全部通过","is_error":false,"origin":{"kind":"task-notification"},"stop_reason":"end_turn","num_turns":1,"session_id":"s-e2e"}'; "#,
+            "cat >/dev/null",
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let control = imagent_core::backend_common::ControlIo {
+            sock: "/nonexistent/permission.sock".into(),
+            conv_id: "test-claude-e2e".into(),
+            ask_timeout: std::time::Duration::from_secs(2),
+            initial_stdin_message: sdk_user_message("ping"),
+        };
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            spawn_cli_backend(
+                cmd,
+                claude_parse,
+                tx,
+                NAME,
+                &[],
+                Some(control),
+                Vec::new(),
+                None,
+            ),
+        )
+        .await
+        .expect("应在 10s 内完成")
+        .expect("真实 stream-json 串联不应报错");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(outcome.session_id.0, "s-e2e");
+        assert_eq!(
+            outcome.final_text,
+            "主回复：任务已启动\n\n后台任务结果：全部通过"
+        );
+    }
+
+    /// 真实 stream-json 串联回归 B（后台活跃时子进程 exit 23）：走真实 `claude_parse` +
+    /// 公开 `spawn_cli_backend`，验证主回复完整保留且准确上报 `ExitedWhileActive`。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn claude_stream_json_exit_23_while_bg_active_preserves_main_and_reports_issue() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(concat!(
+            r#"printf '%s\n' '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"t1"}],"session_id":"s-23"}'; "#,
+            r#"printf '%s\n' '{"type":"result","result":"主回复保留","is_error":false,"stop_reason":"end_turn","num_turns":1,"session_id":"s-23"}'; "#,
+            "exit 23",
+        ));
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            spawn_cli_backend(cmd, claude_parse, tx, NAME, &[], None, Vec::new(), None),
+        )
+        .await
+        .expect("应在 5s 内完成")
+        .expect("主回复已收到应返回 Ok");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.session_id.0, "s-23");
+        assert_eq!(outcome.final_text, "主回复保留");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(imagent_core::BackgroundTaskIssue::ExitedWhileActive)
+        );
     }
 }

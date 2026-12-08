@@ -12,7 +12,9 @@ use tokio::io::{AsyncWriteExt, BufReader};
 
 use crate::error::{CoreError, Result};
 use crate::lineio::read_line_capped;
-use crate::types::{AgentChunk, RunOutcome, SessionId, TodoItem, TodoStatus, UsageStats};
+use crate::types::{
+    AgentChunk, BackgroundTaskIssue, RunOutcome, SessionId, TodoItem, TodoStatus, UsageStats,
+};
 
 /// 三 CLI backend 的 stdout 行解析统一事件。各 backend 的适配闭包把自己的
 /// `ParsedEvent` 映射到它。
@@ -59,6 +61,11 @@ pub enum CliEvent {
     },
     /// background_tasks_changed：当前活跃后台任务数（真机校准 2026-08-31）。
     BgTasksChanged { active: usize },
+    /// 明确的后台任务启动/转后台信号（如 claude `system/task_started` 且
+    /// `is_backgrounded == true && awaited != true`，或 `system/task_updated` 且
+    /// `patch.is_backgrounded == true`）。收到该信号而尚未收到此后权威快照
+    /// `BgTasksChanged` 时，主轮 Final 不得立即停读或关 stdin。
+    BgTaskHint,
     /// 终止 + 错误（claude `result` is_error / codex TurnFailed / gemini Error）。
     Error {
         text: String,
@@ -598,8 +605,343 @@ fn control_response_line(
     format!("{resp}\n")
 }
 
+/// 收到明确后台启动信号但权威快照尚未确认时，主轮 Final 后的有界等待窗口。
+const BG_UNCONFIRMED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// 活跃后台任务快照清零（active == 0）后，等待最后一轮通知轮 result 或 EOF 的
+/// 有界收尾窗口（期间收到通知轮实质进展事件会刷新该窗口）。
+const BG_POST_ZERO_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[derive(Debug, Clone, Copy)]
+struct BgWaitPolicy {
+    unconfirmed_wait: std::time::Duration,
+    post_zero_wait: std::time::Duration,
+}
+
+impl Default for BgWaitPolicy {
+    fn default() -> Self {
+        Self {
+            unconfirmed_wait: BG_UNCONFIRMED_WAIT,
+            post_zero_wait: BG_POST_ZERO_WAIT,
+        }
+    }
+}
+
+/// 后台子任务的权威快照三态：区隔「从未确认」与「已确认无活跃任务」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BgSnapshotState {
+    /// 未收到后台启动信号，或权威快照已确认活跃数为 0。
+    Idle,
+    /// 已收到明确后台启动/转后台信号，但尚未收到此后的权威快照确认。
+    Unconfirmed,
+    /// 权威快照已确认存在 `n > 0` 个活跃后台任务。
+    Active(usize),
+}
+
+/// 主轮 Final 后读循环的有界等待阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BgWaitPhase {
+    /// 无短超时窗（普通读循环或已确认 Active，由 dispatch 看门狗兜底）。
+    None,
+    /// 收到 BgTaskHint + 主轮 Final，有界等待权威快照到达。
+    UnconfirmedSnapshot { deadline: tokio::time::Instant },
+    /// 权威快照刚清零，有界等待最后一轮通知轮 result 或自然 EOF。
+    PostZeroDrain { deadline: tokio::time::Instant },
+}
+
+/// stdout 读循环退出原因（用于评估后台收尾状态与诊断日志）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LoopExit {
+    TerminalBreak,
+    Eof,
+    ReadError,
+    BgWaitTimeout,
+}
+
+impl LoopExit {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::TerminalBreak => "terminal_break",
+            Self::Eof => "eof",
+            Self::ReadError => "read_error",
+            Self::BgWaitTimeout => "bg_wait_timeout",
+        }
+    }
+}
+
+/// `BgTaskTracker::on_final` 的读循环决策。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FinalAction {
+    Break,
+    KeepReading,
+}
+
+/// 后台子任务追踪纯状态机（无 IO，可独立单测）。
+#[derive(Debug)]
+struct BgTaskTracker {
+    state: BgSnapshotState,
+    wait_phase: BgWaitPhase,
+    main_final_seen: bool,
+    bg_notification_final_seen: bool,
+    post_zero_activity: bool,
+    last_result_kind: &'static str,
+    policy: BgWaitPolicy,
+}
+
+impl BgTaskTracker {
+    fn new(policy: BgWaitPolicy) -> Self {
+        Self {
+            state: BgSnapshotState::Idle,
+            wait_phase: BgWaitPhase::None,
+            main_final_seen: false,
+            bg_notification_final_seen: false,
+            post_zero_activity: false,
+            last_result_kind: "none",
+            policy,
+        }
+    }
+
+    fn main_final_seen(&self) -> bool {
+        self.main_final_seen
+    }
+
+    fn last_result_kind(&self) -> &'static str {
+        self.last_result_kind
+    }
+
+    fn state_str(&self) -> &'static str {
+        match self.state {
+            BgSnapshotState::Idle => "idle",
+            BgSnapshotState::Unconfirmed => "unconfirmed",
+            BgSnapshotState::Active(_) => "active",
+        }
+    }
+
+    fn active_count(&self) -> usize {
+        match self.state {
+            BgSnapshotState::Active(n) => n,
+            BgSnapshotState::Idle | BgSnapshotState::Unconfirmed => 0,
+        }
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        match self.wait_phase {
+            BgWaitPhase::None => None,
+            BgWaitPhase::UnconfirmedSnapshot { deadline }
+            | BgWaitPhase::PostZeroDrain { deadline } => Some(deadline),
+        }
+    }
+
+    /// 收到明确后台启动/转后台信号。返回是否需发空 Thought 喂狗。
+    fn on_bg_hint(&mut self, now: tokio::time::Instant) -> bool {
+        match self.state {
+            BgSnapshotState::Idle => {
+                self.state = BgSnapshotState::Unconfirmed;
+                self.bg_notification_final_seen = false;
+                self.post_zero_activity = false;
+                if self.main_final_seen {
+                    self.wait_phase = BgWaitPhase::UnconfirmedSnapshot {
+                        deadline: now + self.policy.unconfirmed_wait,
+                    };
+                    true
+                } else {
+                    false
+                }
+            }
+            BgSnapshotState::Unconfirmed => {
+                if self.main_final_seen {
+                    if matches!(self.wait_phase, BgWaitPhase::UnconfirmedSnapshot { .. }) {
+                        self.wait_phase = BgWaitPhase::UnconfirmedSnapshot {
+                            deadline: now + self.policy.unconfirmed_wait,
+                        };
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            // Active 不降级回 Unconfirmed；仅主轮结束后返回 true 喂狗。
+            BgSnapshotState::Active(_) => self.main_final_seen,
+        }
+    }
+
+    /// 收到权威快照 `background_tasks_changed`。
+    fn on_bg_tasks_changed(&mut self, active: usize, now: tokio::time::Instant) {
+        let prev = self.state;
+        if active > 0 {
+            self.state = BgSnapshotState::Active(active);
+            self.post_zero_activity = false;
+            if prev != BgSnapshotState::Active(active) {
+                self.bg_notification_final_seen = false;
+            }
+            if self.main_final_seen {
+                // 取消短等待窗，回归 dispatch 看门狗等待后台完成。
+                self.wait_phase = BgWaitPhase::None;
+            }
+        } else {
+            self.state = BgSnapshotState::Idle;
+            // 仅从 Active / Unconfirmed 清零才开启收尾窗；重复 0 快照保持原 deadline，绝不续命。
+            if self.main_final_seen && !matches!(prev, BgSnapshotState::Idle) {
+                self.post_zero_activity = false;
+                self.wait_phase = BgWaitPhase::PostZeroDrain {
+                    deadline: now + self.policy.post_zero_wait,
+                };
+            }
+        }
+    }
+
+    /// 收到 `Final`（主轮或后台通知轮）。
+    fn on_final(&mut self, is_task_notification: bool, now: tokio::time::Instant) -> FinalAction {
+        self.last_result_kind = if is_task_notification {
+            "task-notification"
+        } else {
+            "main"
+        };
+        if !is_task_notification {
+            self.main_final_seen = true;
+            match self.state {
+                BgSnapshotState::Idle => {
+                    self.wait_phase = BgWaitPhase::None;
+                    FinalAction::Break
+                }
+                BgSnapshotState::Unconfirmed => {
+                    self.wait_phase = BgWaitPhase::UnconfirmedSnapshot {
+                        deadline: now + self.policy.unconfirmed_wait,
+                    };
+                    FinalAction::KeepReading
+                }
+                BgSnapshotState::Active(_) => {
+                    self.wait_phase = BgWaitPhase::None;
+                    FinalAction::KeepReading
+                }
+            }
+        } else if !self.main_final_seen {
+            // 主轮尚未结束就先收到通知轮 result：绝不提前截断主轮。
+            FinalAction::KeepReading
+        } else {
+            self.bg_notification_final_seen = true;
+            self.post_zero_activity = false;
+            match self.state {
+                BgSnapshotState::Idle => {
+                    self.wait_phase = BgWaitPhase::None;
+                    FinalAction::Break
+                }
+                BgSnapshotState::Unconfirmed => {
+                    self.wait_phase = BgWaitPhase::UnconfirmedSnapshot {
+                        deadline: now + self.policy.unconfirmed_wait,
+                    };
+                    FinalAction::KeepReading
+                }
+                BgSnapshotState::Active(_) => {
+                    self.wait_phase = BgWaitPhase::None;
+                    FinalAction::KeepReading
+                }
+            }
+        }
+    }
+
+    /// 通知轮实质进展事件处理完毕后刷新 `PostZeroDrain` 收尾窗。
+    fn on_progress_event(&mut self, now: tokio::time::Instant) {
+        if matches!(self.wait_phase, BgWaitPhase::PostZeroDrain { .. }) {
+            self.post_zero_activity = true;
+            self.wait_phase = BgWaitPhase::PostZeroDrain {
+                deadline: now + self.policy.post_zero_wait,
+            };
+        }
+    }
+
+    /// 在主回复完成（`reached_terminal && error_text.is_none() && !final_text.is_empty()`）
+    /// 的收尾路径上评估后台子任务是否存在未完成或状态未确认。
+    fn evaluate_issue(
+        &self,
+        loop_exit: LoopExit,
+        status: &std::io::Result<std::process::ExitStatus>,
+        killed_on_shutdown: bool,
+    ) -> Option<BackgroundTaskIssue> {
+        let status_ok = status.as_ref().is_ok_and(|s| s.success());
+        match loop_exit {
+            LoopExit::TerminalBreak => None,
+            LoopExit::BgWaitTimeout => match self.wait_phase {
+                BgWaitPhase::UnconfirmedSnapshot { .. } => {
+                    Some(BackgroundTaskIssue::UnconfirmedTimeout)
+                }
+                BgWaitPhase::PostZeroDrain { .. } => {
+                    if self.bg_notification_final_seen
+                        && !self.post_zero_activity
+                        && !killed_on_shutdown
+                        && status_ok
+                    {
+                        None
+                    } else {
+                        Some(BackgroundTaskIssue::PostZeroTimeout)
+                    }
+                }
+                BgWaitPhase::None => None,
+            },
+            LoopExit::Eof | LoopExit::ReadError => match self.state {
+                BgSnapshotState::Active(_) => Some(BackgroundTaskIssue::ExitedWhileActive),
+                BgSnapshotState::Unconfirmed => Some(BackgroundTaskIssue::ExitedWhileUnconfirmed),
+                BgSnapshotState::Idle => {
+                    if matches!(self.wait_phase, BgWaitPhase::PostZeroDrain { .. }) {
+                        if loop_exit == LoopExit::ReadError
+                            || killed_on_shutdown
+                            || !status_ok
+                            || self.post_zero_activity
+                        {
+                            Some(BackgroundTaskIssue::PostZeroAbnormalExit)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// 诊断日志辅助：Unix 下提取子进程终止信号，非 Unix 恒 None。
+fn exit_signal(status: &std::io::Result<std::process::ExitStatus>) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        status.as_ref().ok().and_then(|s| s.signal())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = status;
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_cli_backend(
+    cmd: tokio::process::Command,
+    parse: impl FnMut(&str) -> CliEvent,
+    chunks: tokio::sync::mpsc::Sender<AgentChunk>,
+    backend_name: &'static str,
+    passthrough_env: &[&str],
+    control: Option<ControlIo>,
+    initial_todos: Vec<TodoItem>,
+    steer: Option<tokio::sync::mpsc::Receiver<String>>,
+) -> Result<RunOutcome> {
+    spawn_cli_backend_with_bg_policy(
+        cmd,
+        parse,
+        chunks,
+        backend_name,
+        passthrough_env,
+        control,
+        initial_todos,
+        steer,
+        BgWaitPolicy::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn spawn_cli_backend_with_bg_policy(
     mut cmd: tokio::process::Command,
     mut parse: impl FnMut(&str) -> CliEvent,
     chunks: tokio::sync::mpsc::Sender<AgentChunk>,
@@ -608,6 +950,7 @@ pub async fn spawn_cli_backend(
     control: Option<ControlIo>,
     initial_todos: Vec<TodoItem>,
     steer: Option<tokio::sync::mpsc::Receiver<String>>,
+    bg_policy: BgWaitPolicy,
 ) -> Result<RunOutcome> {
     if control.is_some() {
         // 控制通道：stdin 必须保持打开（control_response 回写 + SDK 式 prompt
@@ -772,8 +1115,13 @@ pub async fn spawn_cli_backend(
     // claude 跑完一轮**不退出**（stream-input 等 stdin 下一条），外层会永远等
     // 下一行 stdout。终态置位后跳出外层。
     let mut terminal_seen = false;
-    // 活跃后台任务计数（background_tasks_changed 权威快照）。
-    let mut bg_active: usize = 0;
+    // 后台子任务追踪状态机（三态 + 有界等待窗，纯逻辑可单测）。
+    let mut bg_tracker = BgTaskTracker::new(bg_policy);
+    // stdout 读循环退出原因（评估后台收尾状态用）。
+    let mut loop_exit = LoopExit::Eof;
+    // 通知轮（origin.kind == task-notification）自 Final 之后是否发过独立 Text /
+    // TextDelta——其 Final 到达时决定是否需要把 result 文本兜底追加（防丢）且不重复。
+    let mut notif_turn_had_text = false;
     // Task* 工具族的待办累积状态机（claude 2.x 的 TodoWrite 后继）。TaskList
     // 预热（2026-09-01）：会话既有任务快照（sessions.task_todos）作初值——
     // 跨轮 TaskUpdate 按真实 id 匹配、卡片开局即显示遗留任务；空种子（新会话/
@@ -788,9 +1136,38 @@ pub async fn spawn_cli_backend(
     }
 
     loop {
-        let line = match read_line_capped(&mut reader, MAX_STDOUT_LINE_BYTES).await {
+        // read_line_capped 非 cancel-safe：仅在 timeout_at 超时即立刻 break 退出
+        // 读循环且不再继续读 reader 时安全使用。
+        let read_res = match bg_tracker.deadline() {
+            Some(deadline) => {
+                // 前置截止检查：当子进程高频无停顿吐出 Skip 噪声行导致 BufReader
+                // 持续立即可读时，tokio::time::timeout_at 会先 poll 内部 future 并
+                // 拿到 Ready，可能绕过超时边界；此处先比对时钟确保等待窗严格有界。
+                if tokio::time::Instant::now() >= deadline {
+                    loop_exit = LoopExit::BgWaitTimeout;
+                    break;
+                }
+                match tokio::time::timeout_at(
+                    deadline,
+                    read_line_capped(&mut reader, MAX_STDOUT_LINE_BYTES),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        loop_exit = LoopExit::BgWaitTimeout;
+                        break;
+                    }
+                }
+            }
+            None => read_line_capped(&mut reader, MAX_STDOUT_LINE_BYTES).await,
+        };
+        let line = match read_res {
             Ok(Some(l)) => l,
-            Ok(None) => break,
+            Ok(None) => {
+                loop_exit = LoopExit::Eof;
+                break;
+            }
             // B1：read_line_capped 的 Err 有两种语义——
             // - ErrorKind::InvalidInput：单行超 MAX_STDOUT_LINE_BYTES（无 \n 的超长
             //   输出，S-5 防僵尸行 OOM）→ 可跳过语义（T20 起该函数已把整行消费
@@ -814,6 +1191,7 @@ pub async fn spawn_cli_backend(
                     "stdout 读取 IO 错误，终止读取循环"
                 );
                 read_err = Some(e.to_string());
+                loop_exit = LoopExit::ReadError;
                 break;
             }
         };
@@ -906,14 +1284,20 @@ pub async fn spawn_cli_backend(
                         // 控制响应经专职写入 task 落 stdin（v1.17 重构：stdin 由
                         // writer task 独占，读循环只投递）。
                         let _ = ctrl_tx.send(line).await;
+                        // 审批处理完毕后再刷新收尾窗，使审批耗时不消耗 PostZeroDrain 窗口。
+                        bg_tracker.on_progress_event(tokio::time::Instant::now());
                     }
                     None => {
                         tracing::warn!(target: "imagent::backend", backend = backend_name,
                             "收到 control_request 但未启用控制通道（claude_permission_channel=control 才应答）");
+                        bg_tracker.on_progress_event(tokio::time::Instant::now());
                     }
                 },
                 CliEvent::Text(t) => {
                     if !t.is_empty() {
+                        if bg_tracker.main_final_seen() {
+                            notif_turn_had_text = true;
+                        }
                         let _ = chunks.send(AgentChunk::Text(t.clone())).await;
                         // B9：多条完整 agent_message 按序拼接（\n\n 分隔）。原先
                         // 「最后一次赋值胜出」会丢多消息 turn 的前几条内容。终止事件
@@ -923,6 +1307,7 @@ pub async fn spawn_cli_backend(
                         // (code-review v14) P3-b：累积改经 [`push_text_capped`]
                         //（16MB 总量帽，OOM 兜底）。
                         push_text_capped(&mut final_text, "\n\n", &t, &mut final_truncated);
+                        bg_tracker.on_progress_event(tokio::time::Instant::now());
                     }
                 }
                 // T20（gemini delta 碎化修复）：增量片段——流式 chunk 照推（卡片
@@ -930,9 +1315,13 @@ pub async fn spawn_cli_backend(
                 // 的 AgentMessageChunk 累积语义（agent_text.push_str 无分隔）对齐。
                 CliEvent::TextDelta(t) => {
                     if !t.is_empty() {
+                        if bg_tracker.main_final_seen() {
+                            notif_turn_had_text = true;
+                        }
                         let _ = chunks.send(AgentChunk::Text(t.clone())).await;
                         // (code-review v14) P3-b：同上，经 [`push_text_capped`] 累积。
                         push_text_capped(&mut final_text, "", &t, &mut final_truncated);
+                        bg_tracker.on_progress_event(tokio::time::Instant::now());
                     }
                 }
                 // W2-1：思考过程——仅推 chunk（卡片折叠展示），不进 final_text
@@ -940,11 +1329,13 @@ pub async fn spawn_cli_backend(
                 CliEvent::Thought(t) => {
                     if !t.is_empty() {
                         let _ = chunks.send(AgentChunk::Thought(t)).await;
+                        bg_tracker.on_progress_event(tokio::time::Instant::now());
                     }
                 }
                 // W2-2：任务清单——全量替换语义，仅推 chunk。
                 CliEvent::TodoList { items } => {
                     let _ = chunks.send(AgentChunk::TodoList { items }).await;
+                    bg_tracker.on_progress_event(tokio::time::Instant::now());
                 }
                 CliEvent::ToolUse {
                     ref tool,
@@ -978,6 +1369,7 @@ pub async fn spawn_cli_backend(
                         let _ = chunks.send(AgentChunk::Media { path }).await;
                     }
                     let _ = chunks.send(AgentChunk::ToolUse { tool, input, id }).await;
+                    bg_tracker.on_progress_event(tokio::time::Instant::now());
                 }
                 CliEvent::ToolUse {
                     tool,
@@ -995,6 +1387,7 @@ pub async fn spawn_cli_backend(
                         let _ = chunks.send(AgentChunk::Media { path }).await;
                     }
                     let _ = chunks.send(AgentChunk::ToolUse { tool, input, id }).await;
+                    bg_tracker.on_progress_event(tokio::time::Instant::now());
                 }
                 CliEvent::ToolResult {
                     ref output, ref id, ..
@@ -1012,14 +1405,21 @@ pub async fn spawn_cli_backend(
                     let _ = chunks
                         .send(AgentChunk::ToolResult { tool, output, id })
                         .await;
+                    bg_tracker.on_progress_event(tokio::time::Instant::now());
                 }
                 CliEvent::ToolResult { tool, output, id } => {
                     let _ = chunks
                         .send(AgentChunk::ToolResult { tool, output, id })
                         .await;
+                    bg_tracker.on_progress_event(tokio::time::Instant::now());
+                }
+                CliEvent::BgTaskHint => {
+                    if bg_tracker.on_bg_hint(tokio::time::Instant::now()) {
+                        let _ = chunks.send(AgentChunk::Thought(String::new())).await;
+                    }
                 }
                 CliEvent::BgTasksChanged { active } => {
-                    bg_active = active;
+                    bg_tracker.on_bg_tasks_changed(active, tokio::time::Instant::now());
                     // 空闲看门狗 keepalive（真机校准 2026-08-31 自查）：background_
                     // tasks_changed 事件本身证明进程活着——空 Thought chunk 喂狗
                     //（不进正文/卡片，仅重置 dispatch 层的 idle 计时）。
@@ -1036,32 +1436,49 @@ pub async fn spawn_cli_backend(
                         }
                         session_id = s;
                     }
-                    // P0-1（v1.17 审计）：后台任务完成通知轮（origin.kind=
-                    // task-notification）的 result **不覆盖** final_text——该轮
-                    // 的续写内容已经由前面的 Text chunk 按 B9 语义追加进正文，
-                    // 整体覆盖会把主答案冲掉（裸通知文本成为最终回复）。主轮的
-                    // Final 保持权威整体覆盖语义（claude result 是该轮完整文本）。
-                    if origin_kind.as_deref() != Some("task-notification") {
+                    let is_task_notification = origin_kind.as_deref() == Some("task-notification");
+                    if !is_task_notification {
+                        // 主轮 Final 保持权威整体覆盖语义（claude result 是该轮完整文本）。
                         final_text = text;
                         // (code-review v14) P3-b：整体覆盖重置截断标志——覆盖后
-                        // 累积容量恢复（bg_active>0 时 Final 后仍有通知 Text 追加，
+                        // 累积容量恢复（后台任务活跃时 Final 后仍有通知 Text 追加，
                         // 此前置位会让后续追加被误吞）。
                         final_truncated = false;
-                    }
-                    reached_terminal = true; // N8：标记由终止事件产出（非中间 Text 后 EOF）
-                                             // 真机校准（2026-08-31）：活跃后台任务未清零时不终止——
-                                             // CLI 会在同一 stdout 推送每个任务的完成通知轮。
-                    if bg_active > 0 {
-                        tracing::info!(target: "imagent::backend",
-                            active = bg_active,
-                            "Final 到达但有活跃后台任务，继续等完成通知");
-                        // 空闲看门狗 keepalive：dispatch 层以「连续无 chunk」判挂死
-                        //（默认 1200s），等后台完成期间可能超——用空 Thought chunk
-                        // 喂狗（不进正文，卡片无感知）。
-                        let _ = chunks.send(AgentChunk::Thought(String::new())).await;
+                        notif_turn_had_text = false;
+                        reached_terminal = true; // N8：标记主回复由终止事件产出
                     } else {
-                        terminal_seen = true;
-                        break;
+                        // P0-1（v1.17 审计）：后台任务完成通知轮（origin.kind=
+                        // task-notification）的 result 不覆盖 final_text。若该通知轮
+                        // 未发独立 assistant text、内容只在 result.result 里，按 B9 追加
+                        // 保留并推流；若已由前面 Text 追加过，不再重复追加。
+                        if !notif_turn_had_text && !text.is_empty() {
+                            push_text_capped(&mut final_text, "\n\n", &text, &mut final_truncated);
+                            let _ = chunks.send(AgentChunk::Text(text)).await;
+                        }
+                        notif_turn_had_text = false;
+                    }
+                    // 真机校准（2026-08-31）：有活跃或待确认后台任务时不终止——
+                    // 保持 stdin 打开，继续在同一 stdout 接收权威快照与完成通知轮。
+                    match bg_tracker.on_final(is_task_notification, tokio::time::Instant::now()) {
+                        FinalAction::Break => {
+                            terminal_seen = true;
+                            loop_exit = LoopExit::TerminalBreak;
+                            break;
+                        }
+                        FinalAction::KeepReading => {
+                            tracing::info!(
+                                target: "imagent::backend",
+                                backend = backend_name,
+                                result_kind = bg_tracker.last_result_kind(),
+                                bg_state = bg_tracker.state_str(),
+                                bg_active = bg_tracker.active_count(),
+                                "Final 到达但后台任务仍活跃或待确认，继续等待完成通知"
+                            );
+                            // 空闲看门狗 keepalive：dispatch 层以「连续无 chunk」判挂死
+                            //（默认 1200s），等后台完成期间可能超——用空 Thought chunk
+                            // 喂狗（不进正文，卡片无感知）。
+                            let _ = chunks.send(AgentChunk::Thought(String::new())).await;
+                        }
                     }
                 }
                 CliEvent::Error { text, session } => {
@@ -1073,6 +1490,7 @@ pub async fn spawn_cli_backend(
                     }
                     error_text = Some(text);
                     terminal_seen = true;
+                    loop_exit = LoopExit::TerminalBreak;
                     break;
                 }
                 CliEvent::Terminal { session } => {
@@ -1084,6 +1502,7 @@ pub async fn spawn_cli_backend(
                     }
                     reached_terminal = true;
                     terminal_seen = true;
+                    loop_exit = LoopExit::TerminalBreak;
                     break;
                 }
                 // B10：非致命 error 事件——不中断流（保留「可能瞬时重连」考量），
@@ -1119,14 +1538,25 @@ pub async fn spawn_cli_backend(
     // 下 stdin 保持打开时，claude 跑完一轮**不退出**（流式会话等下一条消息）——
     // 终态事件已收到即无需再等它：先关 stdin（EOF 后 claude 自行退出），再带
     // 超时 wait，超时则 kill（kill_on_drop/进程组守卫兜底收尾孙进程）。
-    tracing::debug!(target: "imagent::backend",
-        final_len = final_text.len(), terminal = reached_terminal,
-        err = error_text.is_some(), read_err = read_err.is_some(),
-        "stdout 读取循环退出（进入 wait 阶段）");
-    // 真机校准（2026-08-31 简化）：读循环在活跃后台任务清零后才 break——
-    // 后台期间读循环活着（stdin 未关、stdout 在读），CLI 原生推送每个任务的
-    // 完成通知轮（origin: task-notification 的 result，实测）。break 后关
-    // stdin、进程应自然退出；5s 兜底后 kill。
+    // 诊断日志严守隐私纪律：仅记录结构化状态字段，不记录正文。
+    tracing::debug!(
+        target: "imagent::backend",
+        backend = backend_name,
+        final_len = final_text.len(),
+        terminal = reached_terminal,
+        err = error_text.is_some(),
+        read_err = read_err.is_some(),
+        result_kind = bg_tracker.last_result_kind(),
+        bg_state = bg_tracker.state_str(),
+        bg_active = bg_tracker.active_count(),
+        close_reason = loop_exit.as_str(),
+        "stdout 读取循环退出（进入 wait 阶段）"
+    );
+    // 真机校准（2026-08-31 简化）：读循环在活跃后台任务清零且收尾后才 break——
+    // 后台期间（含 UnconfirmedSnapshot / Active / PostZeroDrain）读循环活着
+    // （stdin 未关、stdout 在读），CLI 原生推送权威快照与每个任务的完成通知轮。
+    // 读循环退出后才关 stdin、进程应自然退出；5s 兜底后 kill。
+    let mut killed_on_shutdown = false;
     let status: std::result::Result<std::process::ExitStatus, std::io::Error> = if control.is_some()
     {
         // 读循环退出：关 ctrl 通道 → stdin writer task 退出并 drop stdin（EOF）。
@@ -1153,8 +1583,16 @@ pub async fn spawn_cli_backend(
         match tokio::time::timeout(std::time::Duration::from_secs(5), child.wait()).await {
             Ok(res) => res,
             Err(_) => {
-                tracing::warn!(target: "imagent::backend",
-                    "control 通道 claude 终态后 5s 未退出，kill 兜底");
+                killed_on_shutdown = true;
+                tracing::warn!(
+                    target: "imagent::backend",
+                    backend = backend_name,
+                    result_kind = bg_tracker.last_result_kind(),
+                    bg_state = bg_tracker.state_str(),
+                    bg_active = bg_tracker.active_count(),
+                    close_reason = loop_exit.as_str(),
+                    "control 通道 claude 终态后 5s 未退出，kill 兜底"
+                );
                 #[cfg(unix)]
                 {
                     // 组杀（孙进程持 stderr 管道会使 stderr await 挂起——只杀直接
@@ -1174,8 +1612,16 @@ pub async fn spawn_cli_backend(
         match tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await {
             Ok(res) => res,
             Err(_) => {
-                tracing::warn!(target: "imagent::backend",
-                    "非 control 通道 CLI 输出结束后 10s 未退出，kill 兜底");
+                killed_on_shutdown = true;
+                tracing::warn!(
+                    target: "imagent::backend",
+                    backend = backend_name,
+                    result_kind = bg_tracker.last_result_kind(),
+                    bg_state = bg_tracker.state_str(),
+                    bg_active = bg_tracker.active_count(),
+                    close_reason = loop_exit.as_str(),
+                    "非 control 通道 CLI 输出结束后 10s 未退出，kill 兜底"
+                );
                 #[cfg(unix)]
                 if let Some(g) = group_guard.as_mut() {
                     g.killpg();
@@ -1256,6 +1702,26 @@ pub async fn spawn_cli_backend(
         }
     }
 
+    let background_incomplete = if reached_terminal {
+        bg_tracker.evaluate_issue(loop_exit, &status, killed_on_shutdown)
+    } else {
+        None
+    };
+    if let Some(issue) = background_incomplete {
+        tracing::warn!(
+            target: "imagent::backend",
+            backend = backend_name,
+            result_kind = bg_tracker.last_result_kind(),
+            bg_state = bg_tracker.state_str(),
+            bg_active = bg_tracker.active_count(),
+            close_reason = issue.as_str(),
+            exit_code = status.as_ref().ok().and_then(|s| s.code()),
+            signal = exit_signal(&status),
+            killed = killed_on_shutdown,
+            "主回复已完成，但后台任务未完成或状态未确认"
+        );
+    }
+
     let _ = chunks.send(AgentChunk::Final(final_text.clone())).await;
     Ok(RunOutcome {
         session_id: SessionId(session_id),
@@ -1265,6 +1731,7 @@ pub async fn spawn_cli_backend(
         // CLI 后端的终止原因在 result 事件里无对应字段（is_error 走 Err 路径），
         // 恒 None；ACP 后端由 PromptResponse.stopReason 填充。
         stop_reason: None,
+        background_incomplete,
     })
 }
 
@@ -2475,6 +2942,762 @@ mod control_response_question_tests {
         assert_eq!(
             control_response_line("r", &choice, QUESTION_TOOL, &auq),
             choice_line
+        );
+    }
+}
+
+/// 后台子任务快照三态追踪、有界收尾与异常提示回归测试。
+#[cfg(test)]
+mod bg_task_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn test_control_io() -> ControlIo {
+        ControlIo {
+            sock: "/nonexistent/permission.sock".into(),
+            conv_id: "test-bg-conv".into(),
+            ask_timeout: Duration::from_secs(2),
+            initial_stdin_message: "{\"type\":\"user\"}\n".into(),
+        }
+    }
+
+    fn test_parse(line: &str) -> CliEvent {
+        let s = line.trim_end();
+        if let Some(rest) = s.strip_prefix("MAIN:") {
+            CliEvent::Final {
+                text: rest.to_string(),
+                session: None,
+                origin_kind: None,
+            }
+        } else if let Some(rest) = s.strip_prefix("NOTIF_FINAL:") {
+            CliEvent::Final {
+                text: rest.to_string(),
+                session: None,
+                origin_kind: Some("task-notification".into()),
+            }
+        } else if let Some(rest) = s.strip_prefix("TEXT:") {
+            CliEvent::Text(rest.to_string())
+        } else if let Some(rest) = s.strip_prefix("SESSION:") {
+            CliEvent::Session(rest.to_string())
+        } else if let Some(rest) = s.strip_prefix("BG:") {
+            let active = rest.parse::<usize>().unwrap_or(0);
+            CliEvent::BgTasksChanged { active }
+        } else if s == "HINT" {
+            CliEvent::BgTaskHint
+        } else if s == "EARLY_EOF" {
+            CliEvent::Error {
+                text: "stdin closed prematurely before late snapshot arrived".into(),
+                session: None,
+            }
+        } else {
+            CliEvent::Skip
+        }
+    }
+
+    /// [1] 活跃快照晚于主轮 result：收到 BgTaskHint 后主轮 Final 不得提前关闭 stdin，
+    /// 晚到的 BgTasksChanged(1) 与后续完成通知均完整收到且无告警。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_late_snapshot_after_main_final_keeps_stdin_open_and_receives_result() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        // 先消费初始 stdin 行并复制 stdin 到 fd 3（POSIX 非交互式 sh 会把后台任务
+        // 的 fd 0 自动指向 /dev/null，必须经显式 <&3 监控真实 stdin 管道）；发 HINT +
+        // MAIN 后监控 250ms 内 stdin 是否被提前关闭（若提前 EOF 则打 EARLY_EOF 使
+        // run 失败）；250ms 后发晚到快照 BG:1、通知文本、BG:0 与通知轮 Final，最后等
+        // 宿主关 stdin 退出。
+        cmd.arg("-c").arg(
+            "IFS= read -r _init; \
+             exec 3<&0; \
+             printf 'HINT\\nMAIN:主回复\\n'; \
+             (IFS= read -r _eof <&3; printf 'EARLY_EOF\\n'; kill -TERM $$ 2>/dev/null) & \
+             watcher=$!; \
+             sleep 0.25; \
+             kill -KILL $watcher 2>/dev/null; \
+             wait $watcher 2>/dev/null; \
+             exec 3<&-; \
+             printf 'BG:1\\n'; \
+             sleep 0.05; \
+             printf 'TEXT:后台结果\\nBG:0\\nNOTIF_FINAL:后台摘要\\n'; \
+             cat >/dev/null",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(1200),
+            post_zero_wait: Duration::from_millis(500),
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                policy,
+            ),
+        )
+        .await
+        .expect("应在 5s 内完成")
+        .expect("晚到快照期间不得提前关闭 stdin 或报错");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(outcome.final_text, "主回复\n\n后台结果");
+    }
+
+    /// [2] 仅发通知轮 result（无前置独立 assistant text）时，通知结果追加进 final_text
+    /// 且推流，不丢失也不覆盖主回复；若有前置 Text 则不重复追加。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_notification_final_only_text_is_preserved_without_overwriting_main() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "printf 'BG:1\\nMAIN:主回复内容\\nTEXT:任务1流文本\\nNOTIF_FINAL:任务1简短摘要\\nBG:0\\nNOTIF_FINAL:仅在result里的任务2结论\\n'",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let outcome = spawn_cli_backend_with_bg_policy(
+            cmd,
+            test_parse,
+            tx,
+            "test-bg",
+            &[],
+            None,
+            Vec::new(),
+            None,
+            BgWaitPolicy {
+                unconfirmed_wait: Duration::from_millis(300),
+                post_zero_wait: Duration::from_millis(300),
+            },
+        )
+        .await
+        .expect("run 应成功");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(
+            outcome.final_text,
+            "主回复内容\n\n任务1流文本\n\n仅在result里的任务2结论"
+        );
+        let mut streamed_texts = Vec::new();
+        while let Ok(c) = rx.try_recv() {
+            if let AgentChunk::Text(t) = c {
+                streamed_texts.push(t);
+            }
+        }
+        assert_eq!(
+            streamed_texts,
+            vec![
+                "任务1流文本".to_string(),
+                "仅在result里的任务2结论".to_string(),
+            ]
+        );
+    }
+
+    /// [3] 没有后台任务，或只有前台子任务（无 BgTaskHint）：主轮 Final 后立刻关闭
+    /// stdin 并收尾，零额外等待（远小于 5s unconfirmed_wait）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_bg_or_foreground_subtask_has_zero_extra_wait() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        // 模拟前台 task_started 被解析为 Session，随后主轮 Final，再阻塞等 stdin EOF。
+        cmd.arg("-c")
+            .arg("IFS= read -r _init; printf 'SESSION:s-fg\\nMAIN:快速主回复\\n'; cat >/dev/null");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_secs(5),
+            post_zero_wait: Duration::from_secs(5),
+        };
+        let started = std::time::Instant::now();
+        let outcome = spawn_cli_backend_with_bg_policy(
+            cmd,
+            test_parse,
+            tx,
+            "test-bg",
+            &[],
+            Some(test_control_io()),
+            Vec::new(),
+            None,
+            policy,
+        )
+        .await
+        .expect("run 应成功");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "无后台任务/仅前台子任务不得额外等待: {:?}",
+            started.elapsed()
+        );
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(outcome.session_id.0, "s-fg");
+        assert_eq!(outcome.final_text, "快速主回复");
+    }
+
+    /// [4] 活跃数清零后，最后一个通知轮 result 晚到：在 PostZeroDrain 窗内完整接收。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_post_zero_late_notification_result_is_received() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "IFS= read -r _init; \
+             printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'; \
+             sleep 0.2; \
+             printf 'TEXT:晚到后台通知\\nNOTIF_FINAL:晚到摘要\\n'; \
+             cat >/dev/null",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(500),
+            post_zero_wait: Duration::from_millis(1200),
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                policy,
+            ),
+        )
+        .await
+        .expect("应在 5s 内完成")
+        .expect("run 应成功");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(outcome.final_text, "主回复\n\n晚到后台通知");
+    }
+
+    /// [5] 活跃数清零后始终无后续事件且子进程不主动退出：有界超时收尾，保留主回复并
+    /// 报告 PostZeroTimeout。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_post_zero_timeout_without_followup_reports_issue() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("IFS= read -r _init; printf 'BG:1\\nMAIN:主回复保留\\nBG:0\\n'; cat >/dev/null");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(500),
+            post_zero_wait: Duration::from_millis(200),
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                policy,
+            ),
+        )
+        .await
+        .expect("有界收尾不得挂死")
+        .expect("应保留主回复返回 Ok");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "应有界收尾: {:?}",
+            started.elapsed()
+        );
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复保留");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::PostZeroTimeout)
+        );
+    }
+
+    /// [6] 活跃数清零前已收到通知轮 Final，清零后无后续事件且关 stdin 后正常 exit 0：
+    /// 有界收尾且不误报警告。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_notification_before_zero_then_clean_shutdown_has_no_false_alarm() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "IFS= read -r _init; \
+             printf 'BG:1\\nMAIN:主回复\\nTEXT:提前通知\\nNOTIF_FINAL:提前摘要\\nBG:0\\n'; \
+             cat >/dev/null",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(500),
+            post_zero_wait: Duration::from_millis(200),
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                policy,
+            ),
+        )
+        .await
+        .expect("有界收尾")
+        .expect("run 应成功");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复\n\n提前通知");
+        assert_eq!(outcome.background_incomplete, None);
+    }
+
+    /// [7] 活跃数清零后立即自然 EOF 且 exit 0：立刻收尾不白等 post_zero_wait，且无告警。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_post_zero_immediate_clean_eof_exits_without_waiting() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg("printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_secs(5),
+            post_zero_wait: Duration::from_secs(5),
+        };
+        let started = std::time::Instant::now();
+        let outcome = spawn_cli_backend_with_bg_policy(
+            cmd,
+            test_parse,
+            tx,
+            "test-bg",
+            &[],
+            None,
+            Vec::new(),
+            None,
+            policy,
+        )
+        .await
+        .expect("run 应成功");
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "自然 EOF 不应白等 post_zero_wait: {:?}",
+            started.elapsed()
+        );
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复");
+        assert_eq!(outcome.background_incomplete, None);
+    }
+
+    /// [8] 收到 BgTaskHint + 主轮 Final 但始终无权威快照：unconfirmed_wait 超时有界收尾，
+    /// 保留主回复并报告 UnconfirmedTimeout。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_unconfirmed_hint_times_out_with_issue() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("IFS= read -r _init; printf 'HINT\\nMAIN:主回复\\n'; cat >/dev/null");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(200),
+            post_zero_wait: Duration::from_millis(500),
+        };
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                policy,
+            ),
+        )
+        .await
+        .expect("有界收尾")
+        .expect("应保留主回复返回 Ok");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::UnconfirmedTimeout)
+        );
+    }
+
+    /// [9] 主轮 result 已收到，但后台尚未完成（active == 1）时子进程以 23 退出：
+    /// 返回 Ok 保留主回复，并报告 ExitedWhileActive。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_child_exits_23_while_active_reports_exited_while_active() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg("printf 'BG:1\\nMAIN:主回复\\n'; exit 23");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(500),
+            post_zero_wait: Duration::from_millis(500),
+        };
+        let outcome = spawn_cli_backend_with_bg_policy(
+            cmd,
+            test_parse,
+            tx,
+            "test-bg",
+            &[],
+            None,
+            Vec::new(),
+            None,
+            policy,
+        )
+        .await
+        .expect("主回复已收到应返回 Ok");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::ExitedWhileActive)
+        );
+    }
+
+    /// [10] 主轮 result 已收到，但处于 Unconfirmed 时子进程提前退出：
+    /// 返回 Ok 保留主回复，并报告 ExitedWhileUnconfirmed。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_child_exits_early_while_unconfirmed_reports_exited_while_unconfirmed() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg("printf 'HINT\\nMAIN:主回复\\n'; exit 0");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(500),
+            post_zero_wait: Duration::from_millis(500),
+        };
+        let outcome = spawn_cli_backend_with_bg_policy(
+            cmd,
+            test_parse,
+            tx,
+            "test-bg",
+            &[],
+            None,
+            Vec::new(),
+            None,
+            policy,
+        )
+        .await
+        .expect("主回复已收到应返回 Ok");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::ExitedWhileUnconfirmed)
+        );
+    }
+
+    /// [11] 历史已清零后再次发起新后台任务（BG:0 → HINT → 主轮 Final → 晚到 BG:1）：
+    /// 旧 0 快照不遮蔽新 BgTaskHint，晚到 BG:1 仍能等待并收到后台结果。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_new_hint_after_historical_zero_still_waits_for_late_active() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "IFS= read -r _init; \
+             printf 'BG:0\\nHINT\\nMAIN:主回复\\n'; \
+             sleep 0.2; \
+             printf 'BG:1\\nTEXT:新后台结果\\nBG:0\\nNOTIF_FINAL:新后台摘要\\n'; \
+             cat >/dev/null",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_millis(1200),
+            post_zero_wait: Duration::from_millis(500),
+        };
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                policy,
+            ),
+        )
+        .await
+        .expect("应在 5s 内完成")
+        .expect("run 应成功");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(outcome.final_text, "主回复\n\n新后台结果");
+    }
+
+    /// [12] BgTaskTracker 状态机纯单测：早到通知轮不截断主轮、重复 active==0 不续命、
+    /// PostZeroDrain 期间实质进展刷新 deadline（且未闭合时判异常），Skip 等不刷新、
+    /// Active 收到 hint 不降级。
+    #[test]
+    fn bg_task_tracker_state_machine_transitions() {
+        let policy = BgWaitPolicy {
+            unconfirmed_wait: Duration::from_secs(5),
+            post_zero_wait: Duration::from_secs(15),
+        };
+        let t0 = tokio::time::Instant::now();
+
+        // (a) 早到通知轮（main_final_seen == false）不得截断主轮。
+        let mut tr = BgTaskTracker::new(policy);
+        assert_eq!(tr.on_final(true, t0), FinalAction::KeepReading);
+        assert!(!tr.main_final_seen());
+        assert_eq!(tr.deadline(), None);
+        assert_eq!(tr.on_final(false, t0), FinalAction::Break);
+        assert!(tr.main_final_seen());
+
+        // (b) Active(1) → 主轮 Final → BgTasksChanged(0) 进入 PostZeroDrain；
+        //     重复 BgTasksChanged(0) 不得刷新 deadline（防无限续命）。
+        let mut tr = BgTaskTracker::new(policy);
+        tr.on_bg_tasks_changed(1, t0);
+        // Active 收到 hint 不降级回 Unconfirmed；主轮前不发喂狗信号。
+        assert!(!tr.on_bg_hint(t0));
+        assert_eq!(tr.state, BgSnapshotState::Active(1));
+        assert_eq!(tr.on_final(false, t0), FinalAction::KeepReading);
+        // 主轮后 Active 收到 hint 仍不降级，且返回 true 喂狗。
+        assert!(tr.on_bg_hint(t0));
+        assert_eq!(tr.state, BgSnapshotState::Active(1));
+
+        let t1 = t0 + Duration::from_secs(2);
+        tr.on_bg_tasks_changed(0, t1);
+        let d1 = tr.deadline().expect("应进入 PostZeroDrain");
+        assert_eq!(d1, t1 + policy.post_zero_wait);
+
+        let t2 = t1 + Duration::from_secs(5);
+        tr.on_bg_tasks_changed(0, t2);
+        assert_eq!(
+            tr.deadline(),
+            Some(d1),
+            "重复 active==0 快照不得刷新 deadline"
+        );
+
+        // (c) PostZeroDrain 期间收到实质进展事件刷新 deadline 并置 post_zero_activity；
+        //     此时即使 clean EOF + exit 0 也须判 PostZeroAbnormalExit（通知输出未闭合）。
+        let t3 = t2 + Duration::from_secs(1);
+        tr.on_progress_event(t3);
+        assert_eq!(tr.deadline(), Some(t3 + policy.post_zero_wait));
+        assert!(tr.post_zero_activity);
+        let ok_status = std::process::Command::new("true").status();
+        assert_eq!(
+            tr.evaluate_issue(LoopExit::Eof, &ok_status, false),
+            Some(BackgroundTaskIssue::PostZeroAbnormalExit)
+        );
+        // 收到通知轮 Final 后闭合：回到 Idle + Break。
+        assert_eq!(tr.on_final(true, t3), FinalAction::Break);
+        assert!(!tr.post_zero_activity);
+        assert_eq!(tr.deadline(), None);
+        assert_eq!(
+            tr.evaluate_issue(LoopExit::TerminalBreak, &ok_status, false),
+            None
+        );
+
+        // (d) PostZeroDrain 期间再收 BgTaskHint 重新切回 UnconfirmedSnapshot。
+        let mut tr = BgTaskTracker::new(policy);
+        tr.on_bg_tasks_changed(1, t0);
+        assert_eq!(tr.on_final(false, t0), FinalAction::KeepReading);
+        tr.on_bg_tasks_changed(0, t1);
+        assert!(tr.on_bg_hint(t2));
+        assert_eq!(tr.state, BgSnapshotState::Unconfirmed);
+        assert_eq!(tr.deadline(), Some(t2 + policy.unconfirmed_wait));
+    }
+
+    /// [13] 读循环级验证：PostZeroDrain 期间持续发 Skip 噪声（含周期性与零间隔高频洪流）
+    /// 均不刷新也不绕过 deadline（仍按原 post_zero_wait 严格有界超时）；而持续发实质进展
+    /// 事件（Text）会刷新 deadline 并收完晚到通知轮 result。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_post_zero_skip_does_not_refresh_deadline_but_progress_does() {
+        // (a) 周期性每 60ms 发 Skip（持续 > 600ms），post_zero_wait = 220ms：
+        //     不得被 Skip 无限续命，应在 ~220ms 超时返回 PostZeroTimeout。
+        let mut cmd_skip = tokio::process::Command::new("/bin/sh");
+        cmd_skip.arg("-c").arg(
+            "IFS= read -r _init; \
+             printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'; \
+             for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.06; printf 'NOISE\\n'; done; \
+             cat >/dev/null",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_cli_backend_with_bg_policy(
+                cmd_skip,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                BgWaitPolicy {
+                    unconfirmed_wait: Duration::from_millis(500),
+                    post_zero_wait: Duration::from_millis(220),
+                },
+            ),
+        )
+        .await
+        .expect("Skip 噪声不得拖死收尾")
+        .expect("主回复应保留");
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "Skip 不应刷新 post_zero deadline: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::PostZeroTimeout)
+        );
+
+        // (b) 零间隔高频连续 Skip 洪流（BufReader 持续立即可读）：
+        //     靠读循环前置 Instant::now() >= deadline 检查确保 180ms 到期即中断，
+        //     不会因 timeout_at 持续 poll 到 Ready 而绕过超时边界。
+        //     后台 watcher 收到宿主关 stdin 的 EOF 后立刻终止噪声循环。
+        let mut cmd_flood = tokio::process::Command::new("/bin/sh");
+        cmd_flood.arg("-c").arg(
+            "IFS= read -r _init; \
+             exec 3<&0; \
+             printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'; \
+             (IFS= read -r _eof <&3; kill -TERM $$ 2>/dev/null) & \
+             while printf 'NOISE\\n'; do :; done",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_cli_backend_with_bg_policy(
+                cmd_flood,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                BgWaitPolicy {
+                    unconfirmed_wait: Duration::from_millis(500),
+                    post_zero_wait: Duration::from_millis(180),
+                },
+            ),
+        )
+        .await
+        .expect("高频 Skip 洪流不得绕过 deadline")
+        .expect("主回复应保留");
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "高频 Skip 洪流应在 post_zero_wait 到期后立即中断: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(outcome.final_text, "主回复");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::PostZeroTimeout)
+        );
+
+        // (c) PostZeroDrain 窗为 250ms，总耗时 ~420ms（每 140ms 发一条 Text 刷新窗），
+        //     最后收到 NOTIF_FINAL：因为 Text 刷新了窗口，全部收到且无告警。
+        let mut cmd_prog = tokio::process::Command::new("/bin/sh");
+        cmd_prog.arg("-c").arg(
+            "IFS= read -r _init; \
+             printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'; \
+             sleep 0.14; printf 'TEXT:进度1\\n'; \
+             sleep 0.14; printf 'TEXT:进度2\\n'; \
+             sleep 0.14; printf 'NOTIF_FINAL:总结\\n'; \
+             cat >/dev/null",
+        );
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_cli_backend_with_bg_policy(
+                cmd_prog,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                BgWaitPolicy {
+                    unconfirmed_wait: Duration::from_millis(500),
+                    post_zero_wait: Duration::from_millis(250),
+                },
+            ),
+        )
+        .await
+        .expect("进展刷新后应顺利收尾")
+        .expect("run 应成功");
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(outcome.final_text, "主回复\n\n进度1\n\n进度2");
+    }
+
+    /// [14] PostZeroDrain 期间异常退出（exit 23 或发了半截通知文本后未发通知 Final 即
+    /// EOF）：保留主回复并报告 PostZeroAbnormalExit。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_post_zero_abnormal_exit_reports_issue() {
+        // (a) 清零后非零退出（exit 23）。
+        let mut cmd_exit = tokio::process::Command::new("/bin/sh");
+        cmd_exit
+            .arg("-c")
+            .arg("printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'; exit 23");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let outcome = spawn_cli_backend_with_bg_policy(
+            cmd_exit,
+            test_parse,
+            tx,
+            "test-bg",
+            &[],
+            None,
+            Vec::new(),
+            None,
+            BgWaitPolicy {
+                unconfirmed_wait: Duration::from_millis(500),
+                post_zero_wait: Duration::from_millis(500),
+            },
+        )
+        .await
+        .expect("主回复已收到应返回 Ok");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::PostZeroAbnormalExit)
+        );
+
+        // (b) 清零后收到未闭合的通知输出，随后即使 exit 0 也须判 PostZeroAbnormalExit。
+        let mut cmd_unclosed = tokio::process::Command::new("/bin/sh");
+        cmd_unclosed
+            .arg("-c")
+            .arg("printf 'BG:1\\nMAIN:主回复\\nBG:0\\nTEXT:半截通知\\n'; exit 0");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let outcome = spawn_cli_backend_with_bg_policy(
+            cmd_unclosed,
+            test_parse,
+            tx,
+            "test-bg",
+            &[],
+            None,
+            Vec::new(),
+            None,
+            BgWaitPolicy {
+                unconfirmed_wait: Duration::from_millis(500),
+                post_zero_wait: Duration::from_millis(500),
+            },
+        )
+        .await
+        .expect("主回复已收到应返回 Ok");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复\n\n半截通知");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::PostZeroAbnormalExit)
         );
     }
 }

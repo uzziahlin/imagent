@@ -248,15 +248,31 @@ impl DelegateApi for MainDelegateRunner {
                 } else {
                     "⚠️ 副轮非正常终止，以下为已收到的部分输出：\n\n".to_string()
                 };
-                tracing::info!(
-                    target: "imagent::delegate",
-                    delegate = %req.name,
-                    agent = %target.agent,
-                    terminal = o.terminal,
-                    chars = text.chars().count(),
-                    "委托副轮完成"
-                );
-                Ok(format!("{prefix}{}", truncate_output(&text)))
+                let bg_suffix = match o.background_incomplete {
+                    Some(issue) => format!("\n\n⚠️ {}", issue.user_notice()),
+                    None => String::new(),
+                };
+                if let Some(issue) = o.background_incomplete {
+                    tracing::warn!(
+                        target: "imagent::delegate",
+                        delegate = %req.name,
+                        agent = %target.agent,
+                        terminal = o.terminal,
+                        bg_issue = issue.as_str(),
+                        chars = text.chars().count(),
+                        "委托副轮主回复完成，但后台任务未完成或状态未确认"
+                    );
+                } else {
+                    tracing::info!(
+                        target: "imagent::delegate",
+                        delegate = %req.name,
+                        agent = %target.agent,
+                        terminal = o.terminal,
+                        chars = text.chars().count(),
+                        "委托副轮完成"
+                    );
+                }
+                Ok(format!("{prefix}{}{bg_suffix}", truncate_output(&text)))
             }
             Ok(Err(e)) => Err(format!("委托 {:?} 副轮运行失败：{e}", req.name)),
             Err(_) => Err(format!(
@@ -417,5 +433,65 @@ timeout_secs = 60
         let cfg = Config::load(&p).expect("测试 config 应可加载");
         let _ = std::fs::remove_file(&p);
         cfg
+    }
+
+    /// 委托副轮主回复超长且后台未完成时：主回复先截断，后台告警尾缀附在截断之后不被裁掉。
+    #[tokio::test]
+    async fn delegate_appends_bg_incomplete_notice_after_truncation() {
+        struct BgIncompleteBackend;
+
+        #[async_trait::async_trait]
+        impl Backend for BgIncompleteBackend {
+            async fn run(
+                &self,
+                _ctx: RoundContext<'_>,
+                _prompt: &str,
+                _session: Option<&imagent_core::SessionId>,
+                _chunks: tokio::sync::mpsc::Sender<imagent_core::AgentChunk>,
+            ) -> imagent_core::Result<imagent_core::RunOutcome> {
+                Ok(imagent_core::RunOutcome {
+                    session_id: imagent_core::SessionId("s-del".into()),
+                    final_text: "A".repeat(OUTPUT_MAX_CHARS + 500),
+                    terminal: true,
+                    usage: None,
+                    stop_reason: None,
+                    background_incomplete: Some(imagent_core::BackgroundTaskIssue::PostZeroTimeout),
+                })
+            }
+
+            fn name(&self) -> &'static str {
+                "mock-del"
+            }
+        }
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            "bg".to_string(),
+            DelegateTarget {
+                backend: Arc::new(BgIncompleteBackend),
+                agent: "claude-cli".into(),
+                allowed_tools: vec!["Read".into()],
+                timeout_secs: 30,
+            },
+        );
+        let runner = MainDelegateRunner {
+            targets,
+            workdir: std::path::PathBuf::from("/tmp"),
+            gate: Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT)),
+        };
+        let out = runner
+            .run(&DelegateRequest {
+                name: "bg".into(),
+                prompt: "test".into(),
+                timeout_secs: None,
+            })
+            .await
+            .expect("副轮应返回 Ok 保留主回复");
+        assert!(out.contains("输出超长"), "超长主回复应走头尾窗截断");
+        assert!(
+            out.ends_with("\n\n⚠️ 后台任务未完成或状态未确认"),
+            "告警应附在截断之后不被裁掉: …{}",
+            &out[out.len().saturating_sub(80)..]
+        );
     }
 }

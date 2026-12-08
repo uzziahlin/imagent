@@ -319,6 +319,39 @@ impl UsageStats {
     }
 }
 
+/// 后台子任务未完成或状态未确认的原因（与主回复是否完成 [`RunOutcome::terminal`] 正交）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackgroundTaskIssue {
+    /// 收到明确后台启动信号后主轮已完成，但权威快照迟迟未到达（有界等待超时）。
+    UnconfirmedTimeout,
+    /// 后台状态尚未得到权威快照确认时，子进程已退出或流中断。
+    ExitedWhileUnconfirmed,
+    /// 权威快照仍报告存在活跃后台任务时，子进程已退出或流中断。
+    ExitedWhileActive,
+    /// 权威快照清零后等待最后一轮通知收尾超时（未收到通知轮 result 或 EOF）。
+    PostZeroTimeout,
+    /// 权威快照清零后等待最后一轮通知收尾期间，子进程异常退出或流中断。
+    PostZeroAbnormalExit,
+}
+
+impl BackgroundTaskIssue {
+    /// 诊断日志用机器可读收尾原因（不含正文）。
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UnconfirmedTimeout => "bg_unconfirmed_timeout",
+            Self::ExitedWhileUnconfirmed => "eof_while_bg_unconfirmed",
+            Self::ExitedWhileActive => "eof_while_bg_active",
+            Self::PostZeroTimeout => "bg_post_zero_timeout",
+            Self::PostZeroAbnormalExit => "bg_post_zero_abnormal_exit",
+        }
+    }
+
+    /// 面向用户的人可读提示（与主回复分离展示）。
+    pub fn user_notice(&self) -> &'static str {
+        "后台任务未完成或状态未确认"
+    }
+}
+
 /// Backend 单次执行的结果。
 #[derive(Debug, Clone)]
 pub struct RunOutcome {
@@ -333,6 +366,8 @@ pub struct RunOutcome {
     /// max_tokens / max_turn_requests / refusal / cancelled。dispatch 据此给
     /// 用户「输出被截断」类提示。
     pub stop_reason: Option<String>,
+    /// 主回复完成后，若后台子任务未完成或状态未确认，记录原因（None = 无后台任务或后台正常收尾）。
+    pub background_incomplete: Option<BackgroundTaskIssue>,
 }
 
 /// 本机（电脑端）agent 会话条目——统一 `/resume` 列表用（P4-11）。
@@ -511,6 +546,27 @@ mod tests {
         }
         // 三值互异（SPA 按 reason 分支；重复即有一类拒绝被误标）。
         let codes: std::collections::HashSet<&str> = all.iter().map(|(r, _, _)| r.code()).collect();
+        assert_eq!(codes.len(), all.len());
+    }
+
+    #[test]
+    fn background_task_issue_literals() {
+        use super::BackgroundTaskIssue::{
+            ExitedWhileActive, ExitedWhileUnconfirmed, PostZeroAbnormalExit, PostZeroTimeout,
+            UnconfirmedTimeout,
+        };
+        let all = [
+            (UnconfirmedTimeout, "bg_unconfirmed_timeout"),
+            (ExitedWhileUnconfirmed, "eof_while_bg_unconfirmed"),
+            (ExitedWhileActive, "eof_while_bg_active"),
+            (PostZeroTimeout, "bg_post_zero_timeout"),
+            (PostZeroAbnormalExit, "bg_post_zero_abnormal_exit"),
+        ];
+        for (issue, code) in all {
+            assert_eq!(issue.as_str(), code);
+            assert_eq!(issue.user_notice(), "后台任务未完成或状态未确认");
+        }
+        let codes: std::collections::HashSet<&str> = all.iter().map(|(i, _)| i.as_str()).collect();
         assert_eq!(codes.len(), all.len());
     }
 

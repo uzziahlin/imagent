@@ -1211,6 +1211,7 @@ impl Backend for CodexAppBackend {
             terminal: st.completed,
             usage: st.usage,
             stop_reason: None,
+            background_incomplete: None,
         })
     }
 }

@@ -416,6 +416,8 @@ struct MockBackend {
     steer_seen: Arc<TokioMutex<Vec<String>>>,
     /// 本次 run 构造的 RunOutcome.terminal 值（默认 true = 正常终止）。
     terminal: bool,
+    /// 本次 run 构造的 RunOutcome.background_incomplete 值（默认 None）。
+    background_incomplete: Option<crate::types::BackgroundTaskIssue>,
     /// run 记录后先 sleep 该时长（P4 /stop、批处理、空闲看门狗测试用）。
     slow_ms: u64,
     /// P5-5：run 开跑即发 SessionStarted chunk（模拟 CLI 首事件带 session id），
@@ -488,6 +490,7 @@ impl MockBackend {
             steerable: false,
             steer_seen: Arc::new(TokioMutex::new(Vec::new())),
             terminal: true,
+            background_incomplete: None,
             slow_ms: 0,
             announce_session: None,
             stream_texts: Vec::new(),
@@ -733,6 +736,7 @@ impl Backend for MockBackend {
                 terminal: false,
                 usage: None,
                 stop_reason: None,
+                background_incomplete: None,
             });
         }
 
@@ -778,6 +782,7 @@ impl Backend for MockBackend {
             terminal: self.terminal,
             usage: self.usage,
             stop_reason: None,
+            background_incomplete: self.background_incomplete,
         })
     }
     fn name(&self) -> &'static str {
@@ -11371,5 +11376,132 @@ async fn im_permission_hook_question_card_ignores_session_allow_set() {
         "系统取消收敛为 deny + cancelled"
     );
     assert!(reply.answers.is_none());
+    drop_db(db).await;
+}
+
+/// 纯文本平台（含流式去重场景）：主回复已完成但后台任务未完成时，保留主回复不重发，
+/// 另提示「⚠️ 后台任务未完成或状态未确认」，且不得误显示「agent 异常退出，以下为部分输出」。
+#[tokio::test]
+async fn dispatch_plain_text_streaming_preserves_reply_and_appends_bg_incomplete_notice() {
+    let _serial = SERIAL.lock().await;
+    let auth = Auth::new(vec!["alice".into()]);
+    let (plat, inbox, send_count) = MockPlatform::new();
+    let (mut back, calls, prompts, order) =
+        MockBackend::new_streaming(vec!["主回复第一段".into(), "主回复第二段".into()]);
+    back.terminal = true;
+    back.background_incomplete = Some(crate::types::BackgroundTaskIssue::ExitedWhileActive);
+    let (store, db) = tmp_store().await;
+    let admins = auth.snapshot();
+    let disp = Arc::new(Dispatcher::new(
+        Arc::new(plat),
+        Arc::new(back),
+        store,
+        auth,
+        std::path::PathBuf::from("/tmp/imagent-test-ws"),
+        vec!["Read".into(), "Edit".into()],
+        PermissionMode::Off,
+        test_budgets(),
+        CotDetail::Brief,
+        admins,
+    ));
+    let ctx = Ctx {
+        disp,
+        inbox,
+        send_count,
+        calls,
+        prompts,
+        order,
+        db,
+    };
+
+    feed_and_wait(&ctx, vec![msg("c-bg-plain", "alice", "跑后台任务")], 1).await;
+    let sent = ctx.inbox.lock().await.clone();
+    let joined = sent.join("\n");
+    assert!(
+        joined.contains("主回复第一段主回复第二段"),
+        "应保留完整主回复: {sent:?}"
+    );
+    assert_eq!(
+        joined.matches("主回复第一段主回复第二段").count(),
+        1,
+        "流式发完主回复后不得重发主回复: {sent:?}"
+    );
+    assert!(
+        sent.iter()
+            .any(|t| t.contains("⚠️ 后台任务未完成或状态未确认")),
+        "应明确提示后台任务未完成: {sent:?}"
+    );
+    assert!(
+        !joined.contains("agent 异常退出，以下为部分输出"),
+        "主回复正常完成时不得误报 agent 异常退出: {sent:?}"
+    );
+    drop_db(ctx.db).await;
+}
+
+/// 卡片平台：主回复已完成但后台状态未确认超时时，终态卡片保留主回复文本、
+/// 追加「⚠️ 后台任务未完成或状态未确认」，且卡片终态保持 CardTerminal::Done（非 Error）。
+#[tokio::test]
+async fn dispatch_card_preserves_reply_and_stays_done_on_bg_incomplete() {
+    let _serial = SERIAL.lock().await;
+    let cards = Arc::new(TokioMutex::new(Vec::new()));
+    let plat = CardRecordingPlatform {
+        cards: cards.clone(),
+    };
+    let (mut back, _calls, _prompts, _order) = MockBackend::new();
+    back.terminal = true;
+    back.background_incomplete = Some(crate::types::BackgroundTaskIssue::UnconfirmedTimeout);
+    let (store, db) = tmp_store().await;
+    let auth = Auth::new(vec!["alice".into()]);
+    let admins = auth.snapshot();
+    let disp = Arc::new(Dispatcher::new(
+        Arc::new(plat),
+        Arc::new(back),
+        store,
+        auth,
+        std::path::PathBuf::from("/tmp/imagent-test-ws"),
+        vec!["Read".into(), "Edit".into()],
+        PermissionMode::Off,
+        test_budgets(),
+        CotDetail::Brief,
+        admins,
+    ));
+
+    disp.handle(msg("c-bg-card", "alice", "跑后台任务")).await;
+    // 等待卡片终态刷新落袋（最多 2s）。
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = cards
+            .lock()
+            .await
+            .last()
+            .is_some_and(|c| !matches!(c.terminal, crate::types::CardTerminal::Running));
+        if done || std::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let snap = cards.lock().await.clone();
+    let final_card = snap.last().expect("应有终态卡片快照");
+    assert!(
+        matches!(final_card.terminal, crate::types::CardTerminal::Done),
+        "主回复已完成时卡片终态必须为 Done 而非 Error: {:?}",
+        final_card.terminal
+    );
+    assert!(
+        final_card.text.contains("reply#0"),
+        "终态卡片应保留主回复文本: {}",
+        final_card.text
+    );
+    assert!(
+        final_card.text.contains("⚠️ 后台任务未完成或状态未确认"),
+        "终态卡片应包含后台告警提示: {}",
+        final_card.text
+    );
+    assert!(
+        !final_card.text.contains("agent 异常退出，以下为部分输出"),
+        "不得误报 agent 异常退出: {}",
+        final_card.text
+    );
     drop_db(db).await;
 }

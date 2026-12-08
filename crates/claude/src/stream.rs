@@ -29,10 +29,18 @@ pub struct ToolResultItem {
 /// 单行解析后的归类。
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedEvent {
+    /// 真机校准（2026-08-31）：`system/background_tasks_changed` 活跃后台任务权威快照。
+    /// 顺带保留该行可能带的 `session_id`，避免丢首行 session 捕获。
+    BgTasksChanged {
+        active: usize,
+        session_id: Option<String>,
+    },
+    /// 明确的后台任务启动/转后台信号（`system/task_started` 且
+    /// `is_backgrounded == true && awaited != true`，或 `system/task_updated` 且
+    /// `patch.is_backgrounded == true`）。
+    BgTaskHint { session_id: Option<String> },
     /// `type == "result"` 的终止事件。附带 usage（顶层 `total_cost_usd` +
     /// `usage` 对象的 input/output/cache_read tokens；缺失字段为 None/0）。
-    /// 真机校准（2026-08-31）：background_tasks_changed → 活跃后台任务计数。
-    BgTasksChanged { active: usize },
     Result {
         text: String,
         is_error: bool,
@@ -123,20 +131,46 @@ pub fn parse_line(line: &str) -> ParsedEvent {
             tool_uses: extract_tool_uses(&value),
             session_id,
         },
-        Some("system") => {
+        Some("system") => match value.get("subtype").and_then(Value::as_str) {
             // 真机校准（2026-08-31）：background_tasks_changed 的 tasks 是当前
             // 活跃后台任务权威快照（每变化必发）——网关据此决定是否等完成通知。
-            if value.get("subtype").and_then(Value::as_str) == Some("background_tasks_changed") {
-                let active = value
-                    .get("tasks")
-                    .and_then(Value::as_array)
-                    .map(|a| a.len())
-                    .unwrap_or(0);
-                ParsedEvent::BgTasksChanged { active }
-            } else {
-                ParsedEvent::Other { session_id }
+            // 仅当 tasks 为数组时视为权威快照；缺失或非数组（畸形帧）回退 Other，
+            // 绝不误清零。
+            Some("background_tasks_changed") => {
+                match value.get("tasks").and_then(Value::as_array) {
+                    Some(arr) => ParsedEvent::BgTasksChanged {
+                        active: arr.len(),
+                        session_id,
+                    },
+                    None => ParsedEvent::Other { session_id },
+                }
             }
-        }
+            // 明确后台启动信号：仅 is_backgrounded==true 且 awaited!=true 才进入
+            // 未确认态；前台子任务（false/缺省/awaited:true）不触发额外等待。
+            Some("task_started") => {
+                let is_bg = value.get("is_backgrounded").and_then(Value::as_bool) == Some(true);
+                let awaited = value.get("awaited").and_then(Value::as_bool) == Some(true);
+                if is_bg && !awaited {
+                    ParsedEvent::BgTaskHint { session_id }
+                } else {
+                    ParsedEvent::Other { session_id }
+                }
+            }
+            // 前台任务运行中转为后台（patch.is_backgrounded == true）。
+            Some("task_updated") => {
+                let promoted_bg = value
+                    .get("patch")
+                    .and_then(|p| p.get("is_backgrounded"))
+                    .and_then(Value::as_bool)
+                    == Some(true);
+                if promoted_bg {
+                    ParsedEvent::BgTaskHint { session_id }
+                } else {
+                    ParsedEvent::Other { session_id }
+                }
+            }
+            _ => ParsedEvent::Other { session_id },
+        },
         Some("user") => {
             let results = extract_tool_results(&value);
             if results.is_empty() {
@@ -595,5 +629,98 @@ mod tests {
     fn empty_session_id_treated_as_none() {
         let line = r#"{"type":"system","session_id":""}"#;
         assert_eq!(parse_line(line), ParsedEvent::Other { session_id: None });
+    }
+
+    /// 后台任务启动信号：仅 task_started(is_backgrounded==true && awaited!=true)
+    /// 产出 BgTaskHint；前台/缺省/awaited:true 归 Other，不触发额外等待。
+    #[test]
+    fn task_started_distinguishes_background_from_foreground() {
+        let bg = r#"{"type":"system","subtype":"task_started","is_backgrounded":true,"session_id":"s-bg"}"#;
+        assert_eq!(
+            parse_line(bg),
+            ParsedEvent::BgTaskHint {
+                session_id: Some("s-bg".into()),
+            }
+        );
+        let bg_awaited_false =
+            r#"{"type":"system","subtype":"task_started","is_backgrounded":true,"awaited":false}"#;
+        assert_eq!(
+            parse_line(bg_awaited_false),
+            ParsedEvent::BgTaskHint { session_id: None }
+        );
+        // 前台、缺省、awaited:true 均归 Other。
+        for line in [
+            r#"{"type":"system","subtype":"task_started","is_backgrounded":false,"session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"task_started","session_id":"s1"}"#,
+            r#"{"type":"system","subtype":"task_started","is_backgrounded":true,"awaited":true,"session_id":"s1"}"#,
+        ] {
+            assert_eq!(
+                parse_line(line),
+                ParsedEvent::Other {
+                    session_id: Some("s1".into()),
+                },
+                "不应判为 BgTaskHint: {line}"
+            );
+        }
+    }
+
+    /// 后台任务状态变更：task_updated 仅 patch.is_backgrounded==true 产出 BgTaskHint。
+    #[test]
+    fn task_updated_parses_background_promotion_only() {
+        let promoted = r#"{"type":"system","subtype":"task_updated","patch":{"is_backgrounded":true},"session_id":"s-up"}"#;
+        assert_eq!(
+            parse_line(promoted),
+            ParsedEvent::BgTaskHint {
+                session_id: Some("s-up".into()),
+            }
+        );
+        for line in [
+            r#"{"type":"system","subtype":"task_updated","patch":{"is_backgrounded":false},"session_id":"s2"}"#,
+            r#"{"type":"system","subtype":"task_updated","patch":{"status":"running"},"session_id":"s2"}"#,
+            r#"{"type":"system","subtype":"task_updated","session_id":"s2"}"#,
+        ] {
+            assert_eq!(
+                parse_line(line),
+                ParsedEvent::Other {
+                    session_id: Some("s2".into()),
+                },
+                "不应判为 BgTaskHint: {line}"
+            );
+        }
+    }
+
+    /// background_tasks_changed 仅在 tasks 为数组时视为权威快照；畸形帧回退 Other
+    ///（绝不误当 active==0 清零）。
+    #[test]
+    fn background_tasks_changed_requires_tasks_array() {
+        let active = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"id":"t1"},{"id":"t2"}],"session_id":"s-snap"}"#;
+        assert_eq!(
+            parse_line(active),
+            ParsedEvent::BgTasksChanged {
+                active: 2,
+                session_id: Some("s-snap".into()),
+            }
+        );
+        let cleared = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"session_id":"s-snap"}"#;
+        assert_eq!(
+            parse_line(cleared),
+            ParsedEvent::BgTasksChanged {
+                active: 0,
+                session_id: Some("s-snap".into()),
+            }
+        );
+        for malformed in [
+            r#"{"type":"system","subtype":"background_tasks_changed","session_id":"s-bad"}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":null,"session_id":"s-bad"}"#,
+            r#"{"type":"system","subtype":"background_tasks_changed","tasks":{"a":1},"session_id":"s-bad"}"#,
+        ] {
+            assert_eq!(
+                parse_line(malformed),
+                ParsedEvent::Other {
+                    session_id: Some("s-bad".into()),
+                },
+                "畸形快照不得误清零: {malformed}"
+            );
+        }
     }
 }

@@ -1126,6 +1126,24 @@ impl Dispatcher {
                 reply = format!("⚠️ {h}：\n\n{reply}");
             }
         }
+        // 主回复与后台子任务完成正交：保留主回复（卡片保持 CardTerminal::Done），
+        // 同时分离提示后台任务未完成或状态未确认；纯文本平台经 strip_prefix 后仍
+        // 确保告警可见且不重发主回复。
+        if let Some(bg_issue) = outcome.background_incomplete {
+            warn!(
+                target: "imagent::core",
+                conv_id = %conv.0,
+                backend = backend_name,
+                reason = bg_issue.as_str(),
+                "主回复已完成，但后台任务未完成或状态未确认"
+            );
+            let notice = format!("⚠️ {}", bg_issue.user_notice());
+            if reply.is_empty() {
+                reply = notice;
+            } else {
+                reply = format!("{reply}\n\n{notice}");
+            }
+        }
         // W2-2：纯文本平台追加任务清单进度（卡片平台由卡片 checklist 渲染）。
         if let Some(todos) = latest_todos
             .as_ref()
