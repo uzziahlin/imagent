@@ -2,6 +2,14 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.52.2] — 2026-12-09
+
+> `v1.52.1` 收尾补丁：读循环退出后显式释放 stdout 读端 fd + 加固 macOS CI 时序回归测试，补齐 Linux + macOS 全平台绿灯产物。
+
+### Fixed
+- **收尾阶段显式释放 stdout 读端**：`crates/core/src/backend_common.rs` 在 stdout 读循环退出后、`child.wait()` 之前显式 `drop(reader)`，避免子进程收尾期间向 stdout 写满 64KB 缓冲导致写阻塞错过 stdin EOF
+- **macOS CI 时序测试加固**：`bg_post_zero_skip_does_not_refresh_deadline_but_progress_does` 子用例 `(a)` 增加 stdin EOF 退出监控并拉长循环对比基线，同步放宽慢 runner 上的调度余量
+
 ## [1.52.1] — 2026-12-09
 
 > `claude-cli` 后台任务生命周期三态修复：区分「快照未确认」与「已确认无活跃后台任务」，晚到活跃快照不再触发提前关 stdin；补齐清零后有界收尾等待与主回复/后台异常分离上报。
