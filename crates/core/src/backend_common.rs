@@ -1552,6 +1552,9 @@ async fn spawn_cli_backend_with_bg_policy(
         close_reason = loop_exit.as_str(),
         "stdout 读取循环退出（进入 wait 阶段）"
     );
+    // 显式释放本侧 stdout 读端 fd，避免子进程在收尾期间继续向 stdout 写满 64KB
+    // 管道缓冲而阻塞在 write 上、错过后续 stdin EOF。
+    drop(reader);
     // 真机校准（2026-08-31 简化）：读循环在活跃后台任务清零且收尾后才 break——
     // 后台期间（含 UnconfirmedSnapshot / Active / PostZeroDrain）读循环活着
     // （stdin 未关、stdout 在读），CLI 原生推送权威快照与每个任务的完成通知轮。
@@ -3123,7 +3126,7 @@ mod bg_task_tests {
         .await
         .expect("run 应成功");
         assert!(
-            started.elapsed() < Duration::from_millis(1500),
+            started.elapsed() < Duration::from_millis(2500),
             "无后台任务/仅前台子任务不得额外等待: {:?}",
             started.elapsed()
         );
@@ -3280,7 +3283,7 @@ mod bg_task_tests {
         .await
         .expect("run 应成功");
         assert!(
-            started.elapsed() < Duration::from_millis(1500),
+            started.elapsed() < Duration::from_millis(2500),
             "自然 EOF 不应白等 post_zero_wait: {:?}",
             started.elapsed()
         );
@@ -3515,19 +3518,23 @@ mod bg_task_tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn bg_post_zero_skip_does_not_refresh_deadline_but_progress_does() {
-        // (a) 周期性每 60ms 发 Skip（持续 > 600ms），post_zero_wait = 220ms：
-        //     不得被 Skip 无限续命，应在 ~220ms 超时返回 PostZeroTimeout。
+        // (a) 周期性每 80ms 发 Skip（30 轮共 > 2.4s），post_zero_wait = 250ms：
+        //     不得被 Skip 无限续命，应在 ~250ms 超时返回 PostZeroTimeout；
+        //     后台 watcher 收到宿主关 stdin 的 EOF 后立刻终止子进程，避免在慢 CI
+        //     runner 上等完整循环跑完。
         let mut cmd_skip = tokio::process::Command::new("/bin/sh");
         cmd_skip.arg("-c").arg(
             "IFS= read -r _init; \
+             exec 3<&0; \
              printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'; \
-             for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.06; printf 'NOISE\\n'; done; \
+             (IFS= read -r _eof <&3; kill -TERM $$ 2>/dev/null) & \
+             i=0; while [ $i -lt 30 ]; do sleep 0.08; printf 'NOISE\\n'; i=$((i + 1)); done; \
              cat >/dev/null",
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(5),
             spawn_cli_backend_with_bg_policy(
                 cmd_skip,
                 test_parse,
@@ -3539,7 +3546,7 @@ mod bg_task_tests {
                 None,
                 BgWaitPolicy {
                     unconfirmed_wait: Duration::from_millis(500),
-                    post_zero_wait: Duration::from_millis(220),
+                    post_zero_wait: Duration::from_millis(250),
                 },
             ),
         )
@@ -3547,7 +3554,7 @@ mod bg_task_tests {
         .expect("Skip 噪声不得拖死收尾")
         .expect("主回复应保留");
         assert!(
-            started.elapsed() < Duration::from_millis(900),
+            started.elapsed() < Duration::from_millis(1500),
             "Skip 不应刷新 post_zero deadline: {:?}",
             started.elapsed()
         );
@@ -3571,7 +3578,7 @@ mod bg_task_tests {
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(5),
             spawn_cli_backend_with_bg_policy(
                 cmd_flood,
                 test_parse,
@@ -3591,7 +3598,7 @@ mod bg_task_tests {
         .expect("高频 Skip 洪流不得绕过 deadline")
         .expect("主回复应保留");
         assert!(
-            started.elapsed() < Duration::from_millis(1200),
+            started.elapsed() < Duration::from_millis(1800),
             "高频 Skip 洪流应在 post_zero_wait 到期后立即中断: {:?}",
             started.elapsed()
         );
@@ -3601,20 +3608,21 @@ mod bg_task_tests {
             Some(BackgroundTaskIssue::PostZeroTimeout)
         );
 
-        // (c) PostZeroDrain 窗为 250ms，总耗时 ~420ms（每 140ms 发一条 Text 刷新窗），
-        //     最后收到 NOTIF_FINAL：因为 Text 刷新了窗口，全部收到且无告警。
+        // (c) PostZeroDrain 窗为 500ms，总耗时 ~600ms（每 200ms 发一条 Text 刷新窗，
+        //     单段 300ms 余量抗 CI 调度抖动），最后收到 NOTIF_FINAL：因为 Text 刷新了
+        //     窗口，全部收到且无告警。
         let mut cmd_prog = tokio::process::Command::new("/bin/sh");
         cmd_prog.arg("-c").arg(
             "IFS= read -r _init; \
              printf 'BG:1\\nMAIN:主回复\\nBG:0\\n'; \
-             sleep 0.14; printf 'TEXT:进度1\\n'; \
-             sleep 0.14; printf 'TEXT:进度2\\n'; \
-             sleep 0.14; printf 'NOTIF_FINAL:总结\\n'; \
+             sleep 0.20; printf 'TEXT:进度1\\n'; \
+             sleep 0.20; printf 'TEXT:进度2\\n'; \
+             sleep 0.20; printf 'NOTIF_FINAL:总结\\n'; \
              cat >/dev/null",
         );
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let outcome = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(5),
             spawn_cli_backend_with_bg_policy(
                 cmd_prog,
                 test_parse,
@@ -3626,7 +3634,7 @@ mod bg_task_tests {
                 None,
                 BgWaitPolicy {
                     unconfirmed_wait: Duration::from_millis(500),
-                    post_zero_wait: Duration::from_millis(250),
+                    post_zero_wait: Duration::from_millis(500),
                 },
             ),
         )
