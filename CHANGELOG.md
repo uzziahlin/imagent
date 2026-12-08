@@ -2,6 +2,16 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.52.1] — 2026-12-09
+
+> `claude-cli` 后台任务生命周期三态修复：区分「快照未确认」与「已确认无活跃后台任务」，晚到活跃快照不再触发提前关 stdin；补齐清零后有界收尾等待与主回复/后台异常分离上报。
+
+### Fixed
+- **`claude-cli` 后台任务快照晚于主轮 `result` 时提前关闭 stdin**：`crates/claude/src/stream.rs` 与 `backend.rs` 新增 `BgTaskHint`，精准识别 `system/task_started`（`is_backgrounded == true && awaited != true`）与 `system/task_updated`（`patch.is_backgrounded == true`），不误伤前台阻塞子任务；`system/background_tasks_changed` 校验 `tasks` 为合法数组并保留 `session_id`（畸形帧不误清零）
+- **状态机三态 + 双有界等待窗口**：`crates/core/src/backend_common.rs` 抽离纯状态机 `BgTaskTracker`（`Idle` / `Unconfirmed` / `Active(usize)`）。主轮 `result` 到达时若处于 `Unconfirmed`，保持 stdin 打开并继续读 stdout（生产默认 5s 有界窗口 `BG_UNCONFIRMED_WAIT`），无后台迹象或仅前台子任务零额外等待；活跃数清零后进入 15s 收尾等待窗（`BG_POST_ZERO_WAIT`），等待最后一轮通知轮 `result` 或自然 EOF，通知轮实质进展事件（含审批结束后）刷新窗口，重复 `active == 0` 与高频 `Skip` 噪声不续命、不绕过超时边界
+- **主回复完成与后台任务未完成分离上报**：`crates/core/src/types.rs` 新增 `BackgroundTaskIssue`（5 变体）与 `RunOutcome.background_incomplete`（与 `terminal` 正交）；主轮完成后若后台仍未确认/未完成时子进程退出、被杀或等待超时，`dispatch/round.rs` 与 `src/delegate.rs` 保留完整主回复（卡片保持 `CardTerminal::Done`，纯文本流式去重与委托截断后均不丢告警）并明确提示「⚠️ 后台任务未完成或状态未确认」；诊断日志仅记结果类型、状态/活跃数、收尾原因及退出码/信号，不记正文
+- 回归测试 +24（含真实 stream-json 350ms 晚到快照 + `ControlIo` stdin EOF 监控、exit 23、高频 `Skip` 洪流边界、流式去重与卡片终态集成用例）
+
 ## [1.52.0] — 2026-12-08
 
 > dalek 三链升级批（RUSTSEC-2026-0620 还债）：curve25519-dalek 5.1.0 + ed25519/x25519-dalek 3.0.0——编译零适配，audit ignore 2→1。
