@@ -3651,6 +3651,16 @@ async fn status_doctor_reconnect_reply() {
         inbox.iter().any(|t| t.contains("重连指令失败")),
         "默认平台应报不支持重连: {inbox:?}"
     );
+    // v1.53 后台任务行恒在场：无判定记录显示「正常」；同 binary 的 backend_common
+    // bg 用例会并发写进程级单槽，故不断言具体文案，只断言行的存在与锚 emoji。
+    let status = inbox
+        .iter()
+        .find(|t| t.contains("📊"))
+        .expect("/status 应有回执");
+    assert!(
+        status.contains("- 🌙 后台任务："),
+        "/status 应含后台任务行: {status}"
+    );
     drop_db(ctx.db).await;
 }
 

@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Sidebar, type ConvItem } from "./Sidebar";
 import type { ThemePref } from "../lib/theme";
-import type { MachineWindows, PeerChannelHealth, PeerChannelHealthState, WindowInfo, WindowStatus } from "../lib/protocol";
+import type { BackgroundTaskInfo, BackgroundTaskState, MachineWindows, PeerChannelHealth, PeerChannelHealthState, WindowInfo, WindowStatus } from "../lib/protocol";
 
 afterEach(cleanup);
 
@@ -531,6 +531,79 @@ describe("Sidebar peer 通道健康徽标（v1.49）", () => {
   it("段缺席（starting 省键 / 旧网关）不渲染徽标；本地窗口区块与钩子状态行照常", () => {
     mount({ hookInstalled: true, items: [] });
     expect(screen.queryByText(/^peer 通道：/)).toBeNull();
+    expect(screen.getByText("结论自动上报：已开启")).toBeTruthy();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// v1.53 后台任务告警徽标：本地窗口区块 peer 通道健康徽标之下一行（后台任务：
+// <结论>），五变体配色超时类黄 / 退出异常类红；段缺席（网关本进程尚无判定
+// 记录省键 / 旧网关）不渲染——对齐 peerChannelHealth 的 starting 口径，不在
+// 常驻界面挂常绿噪音。
+// ---------------------------------------------------------------------------
+
+describe("Sidebar 后台任务告警徽标（v1.53）", () => {
+  /** 测试基准时刻（ms epoch，与本地窗口区块用例同源量级）。 */
+  const NOW = 1_795_000_000_000;
+  const bgOf = (state: BackgroundTaskState): BackgroundTaskInfo => ({
+    state,
+    at: Math.floor(NOW / 1000) - 120, // 2 分钟前判定（epoch 秒，断面契约粒度）
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** 挂载侧栏（多机模式 + 空快照，徽标不依赖条目）。 */
+  function mount(windows?: MachineWindows) {
+    render(
+      <Sidebar
+        convs={NO_CONVS}
+        current="web:default"
+        machineOnline={true}
+        machines={["home-mac"]}
+        machinesKnown={true}
+        currentMachine="home-mac"
+        pushEnabled={false}
+        pushAvailable={false}
+        pushBusy={false}
+        themePref="system"
+        onThemeChange={() => {}}
+        onSelect={() => {}}
+        onSelectMachine={() => {}}
+        onCreate={() => {}}
+        windows={windows}
+      />,
+    );
+  }
+
+  it("五变体徽标：超时类黄 / 退出与异常类红（文案即结论，title 带提示与判定相对时间）", () => {
+    const cases: [BackgroundTaskState, string, string][] = [
+      ["unconfirmed_timeout", "后台启动未确认", "text-amber-600"],
+      ["exited_while_unconfirmed", "后台未确认即退出", "text-rose-600"],
+      ["exited_while_active", "后台运行中即退出", "text-rose-600"],
+      ["post_zero_timeout", "后台收尾超时", "text-amber-600"],
+      ["post_zero_abnormal_exit", "后台收尾异常退出", "text-rose-600"],
+    ];
+    for (const [state, text, cls] of cases) {
+      cleanup();
+      mount({ hookInstalled: true, items: [], backgroundTask: bgOf(state) });
+      const el = screen.getByText(`后台任务：${text}`);
+      expect(el.className, state).toContain(cls);
+      const title = el.getAttribute("title");
+      expect(title).toContain("后台任务最近一次判定");
+      expect(title).toContain("2 分钟前");
+    }
+  });
+
+  it("段缺席（网关无判定记录省键 / 旧网关）不渲染徽标；本地窗口区块与钩子状态行照常", () => {
+    mount({ hookInstalled: true, items: [] });
+    expect(screen.queryByText(/^后台任务：/)).toBeNull();
     expect(screen.getByText("结论自动上报：已开启")).toBeTruthy();
   });
 });

@@ -320,7 +320,12 @@ impl UsageStats {
 }
 
 /// 后台子任务未完成或状态未确认的原因（与主回复是否完成 [`RunOutcome::terminal`] 正交）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// serde 输出（snake_case 变体名）是消费面契约：windows 帧 `backgroundTask.state`
+/// 与 metrics label 共用，字面量漂移即 SPA / 告警口径破坏（契约测试在
+/// backend_common 钉住与 [`BackgroundTaskIssue::variant_name`] 的逐字一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum BackgroundTaskIssue {
     /// 收到明确后台启动信号后主轮已完成，但权威快照迟迟未到达（有界等待超时）。
     UnconfirmedTimeout,
@@ -343,6 +348,20 @@ impl BackgroundTaskIssue {
             Self::ExitedWhileActive => "eof_while_bg_active",
             Self::PostZeroTimeout => "bg_post_zero_timeout",
             Self::PostZeroAbnormalExit => "bg_post_zero_abnormal_exit",
+        }
+    }
+
+    /// metrics label / windows 帧 `backgroundTask.state` / /status 变体名共用的
+    /// snake_case 变体名（与 serde rename_all 输出逐字一致；与 [`Self::as_str`]
+    /// 的日志字面量刻意分词——日志值含 `bg_` / `eof_while_` 前缀，是收尾诊断
+    /// 词汇，不做消费面契约）。
+    pub fn variant_name(&self) -> &'static str {
+        match self {
+            Self::UnconfirmedTimeout => "unconfirmed_timeout",
+            Self::ExitedWhileUnconfirmed => "exited_while_unconfirmed",
+            Self::ExitedWhileActive => "exited_while_active",
+            Self::PostZeroTimeout => "post_zero_timeout",
+            Self::PostZeroAbnormalExit => "post_zero_abnormal_exit",
         }
     }
 
@@ -568,6 +587,20 @@ mod tests {
         }
         let codes: std::collections::HashSet<&str> = all.iter().map(|(i, _)| i.as_str()).collect();
         assert_eq!(codes.len(), all.len());
+        // v1.53 消费面契约：变体名（metrics label / windows 帧
+        // backgroundTask.state / /status 变体名共用）与 serde rename_all 输出
+        // 逐字一致——词表漂移即 SPA 契约或告警口径破坏。五值互异防 label 互踩。
+        for (issue, _) in all {
+            assert_eq!(
+                serde_json::to_value(issue).unwrap(),
+                issue.variant_name(),
+                "serde 字面量须与 variant_name 一致：{}",
+                issue.variant_name()
+            );
+        }
+        let names: std::collections::HashSet<&str> =
+            all.iter().map(|(i, _)| i.variant_name()).collect();
+        assert_eq!(names.len(), all.len());
     }
 
     /// v1.44：`client_id` 随排队消息持久化往返不丢；旧排队行（无此列）读回

@@ -524,7 +524,15 @@ fn handle_sync_request(
             };
             let windows = state.windows();
             let health = peer_channel_frame_health(Some(&state));
-            match encode_windows_frame(machine_id, state.hook_installed(), &windows, health) {
+            // v1.53：本机最近一次后台任务判定断面（core 单槽纯读，无 IO）。
+            let bg_task = imagent_core::backend_common::background_task_info();
+            match encode_windows_frame(
+                machine_id,
+                state.hook_installed(),
+                &windows,
+                health,
+                bg_task,
+            ) {
                 Ok(json) => {
                     if let Err(e) = outbound_tx.try_send(json) {
                         warn!(
@@ -2264,7 +2272,10 @@ impl Platform for WebPlatform {
             .as_ref()
             .is_some_and(|state| state.hook_installed());
         let health = peer_channel_frame_health(peer_state.as_ref());
-        match encode_windows_frame(&self.machine_id, hook_installed, windows, health) {
+        // v1.53：本机最近一次后台任务判定断面（core 单槽纯读；钩子约定不得
+        // IO/await——纯内存读满足）。
+        let bg_task = imagent_core::backend_common::background_task_info();
+        match encode_windows_frame(&self.machine_id, hook_installed, windows, health, bg_task) {
             Ok(json) => {
                 if let Err(e) = self.enqueue(json) {
                     warn!(

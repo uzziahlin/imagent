@@ -1252,15 +1252,38 @@ export type PeerChannelHealth = {
   hookMatched: number;
 };
 
+/** v1.53 后台任务判定状态（windows 帧 backgroundTask.state 的五值字面量，
+ *  与网关 serde 输出（snake_case 变体名）逐字一致；网关本进程尚无判定记录时
+ *  省整段——缺席即「启动以来没有后台任务判定 issue」，语义见 BackgroundTaskInfo）。 */
+export type BackgroundTaskState =
+  | "unconfirmed_timeout"
+  | "exited_while_unconfirmed"
+  | "exited_while_active"
+  | "post_zero_timeout"
+  | "post_zero_abnormal_exit";
+
+/** v1.53 后台任务最近判定断面（windows 帧可选段 backgroundTask，字段名与网关
+ *  契约逐字一致）：这是**断面**而非逐轮状态——网关进程级单槽，保留最近一次
+ *  判定（重启即清零），时间戳供判断新鲜度。纯 UI 可选段（侧栏告警徽标）。 */
+export type BackgroundTaskInfo = {
+  state: BackgroundTaskState;
+  /** 判定时刻（epoch 秒——SPA 相对时间展示前须 ×1000 转 ms）。 */
+  at: number;
+};
+
 /** v1.43 某机器的窗口快照内容（AppState.windows 的值 / Sidebar 的数据源）：
  *  hookInstalled = 该机器 Claude Code 用户级配置里是否装了指向本网关的 Stop
  *  钩子；items = 在线窗口（网关已按 startedAt 降序、同值按 name 升序排好）；
- *  v1.49 起 peerChannelHealth = peer 通道健康断面（最新一帧的可选段落表）。 */
+ *  v1.49 起 peerChannelHealth = peer 通道健康断面（最新一帧的可选段落表）；
+ *  v1.53 起 backgroundTask = 后台任务最近判定断面（同为加性可选段）。 */
 export type MachineWindows = {
   hookInstalled: boolean;
   /** v1.49 peer 通道健康断面（undefined = 从未收到过该段——旧网关 / 网关
    *  starting 态省键，侧栏不出健康徽标）。 */
   peerChannelHealth?: PeerChannelHealth;
+  /** v1.53 后台任务最近判定断面（undefined = 从未收到过 / 网关无判定记录
+   *  省键，侧栏不出告警徽标）。 */
+  backgroundTask?: BackgroundTaskInfo;
   items: WindowInfo[];
 };
 
@@ -1268,7 +1291,8 @@ export type MachineWindows = {
  *  发现快照变化时都会发同一形态的帧。items 可为空数组（peer 通道已启用但没有
  *  在线窗口）。它是机器级数据（不是会话级），不随当前会话变化。v1.49 起带可选
  *  段 peerChannelHealth（加性可选段：评估为 starting 时网关省略整键——缺席即
- *  旧形态帧，旧 SPA 容忍未知字段、新 SPA 消费四值）。 */
+ *  旧形态帧，旧 SPA 容忍未知字段、新 SPA 消费四值）；v1.53 起再带可选段
+ *  backgroundTask（同款纪律：网关无判定记录时省略整键）。 */
 export type WindowsFrame = {
   v: typeof PROTOCOL_VERSION;
   type: "windows";
@@ -1276,6 +1300,9 @@ export type WindowsFrame = {
   hookInstalled: boolean;
   /** v1.49 可选段：peer 通道健康断面（缺省 = starting / 旧网关，侧栏不出徽标）。 */
   peerChannelHealth?: PeerChannelHealth;
+  /** v1.53 可选段：后台任务最近判定断面（缺省 = 旧网关 / 无判定记录，
+   *  侧栏不出徽标）。 */
+  backgroundTask?: BackgroundTaskInfo;
   items: WindowInfo[];
 };
 
@@ -1655,6 +1682,36 @@ const peerHealthOk = (h: unknown): h is PeerChannelHealth => {
     peerMetricOk(r.frameMalformed) &&
     peerMetricOk(r.hookReportTotal) &&
     peerMetricOk(r.hookMatched)
+  );
+};
+
+// v1.53 windows.backgroundTask.state 的五值字面量（与网关 serde 输出逐字一致；
+// 网关无判定记录时省整段，不在帧契约内）。
+const BACKGROUND_TASK_STATES: readonly string[] = [
+  "unconfirmed_timeout",
+  "exited_while_unconfirmed",
+  "exited_while_active",
+  "post_zero_timeout",
+  "post_zero_abnormal_exit",
+];
+
+/** v1.53 windows.backgroundTask 段形状（类型谓词，reducer 落表净化用）：state
+ *  五值之一、at 为有限非负数字（epoch 秒）。与 peerChannelHealth 同款纪律：
+ *  本段纯 UI 可选（侧栏告警徽标），畸形**整段丢弃按缺席**（不拒帧）——
+ *  parseFrame 不拦，reducer 落表处据此净化（徽标优雅降级不渲染，窗口条目与
+ *  hookInstalled 等其余快照段不受牵连）。未知的 state 字面量同按畸形处理：
+ *  帧照常消费（前向容忍），徽标降级缺席——网关加新变体时不致牵连整块看板。 */
+const bgTaskOk = (b: unknown): b is BackgroundTaskInfo => {
+  if (typeof b !== "object" || b === null) {
+    return false;
+  }
+  const r = b as Record<string, unknown>;
+  return (
+    typeof r.state === "string" &&
+    BACKGROUND_TASK_STATES.includes(r.state) &&
+    typeof r.at === "number" &&
+    Number.isFinite(r.at) &&
+    r.at >= 0
   );
 };
 
@@ -2961,6 +3018,20 @@ function samePeerHealth(
   );
 }
 
+/** 两份后台任务最近判定断面是否逐字段相同（state + at 两个基元字段；任一缺席
+ *  时按引用同一性比较——双方都缺席才算相同）。判定断面只在网关出**新判定**时
+ *  变化（不像健康指标每轮都涨），内容相同即没有新信息，调用方据此保持原 state
+ *  引用——与 samePeerHealth 同纪律。 */
+function sameBgTask(
+  a: BackgroundTaskInfo | undefined,
+  b: BackgroundTaskInfo | undefined,
+): boolean {
+  if (a === undefined || b === undefined) {
+    return a === b;
+  }
+  return a.state === b.state && a.at === b.at;
+}
+
 // ---- v1.44 送达回执：本机回显的 ack 状态（见文件头注）----
 
 /** 本机回显条目（StreamEntry 的 user 变体）。 */
@@ -3213,14 +3284,17 @@ function reduceFrame(state: AppState, frame: InboundFrame): AppState {
       // 在线窗口，不与旧条目合并）。与现有内容逐项相等时返回原 state。
       // v1.49：可选 peerChannelHealth 段随快照整体替换（最新值）——纯 UI 段
       // 畸形整段丢弃按缺席（backends 同款，不拒帧）；缺席 = starting（网关
-      // 省键）/ 旧网关，侧栏不出健康徽标。
+      // 省键）/ 旧网关，侧栏不出健康徽标。v1.53：可选 backgroundTask 段同款
+      // 纪律（缺席 = 网关无判定记录省键 / 旧网关），侧栏不出告警徽标。
       const machine = frame.machine;
       const cur = state.windows[machine];
       const health = peerHealthOk(frame.peerChannelHealth) ? frame.peerChannelHealth : undefined;
+      const bgTask = bgTaskOk(frame.backgroundTask) ? frame.backgroundTask : undefined;
       if (
         cur &&
         cur.hookInstalled === frame.hookInstalled &&
         samePeerHealth(cur.peerChannelHealth, health) &&
+        sameBgTask(cur.backgroundTask, bgTask) &&
         sameWindows(cur.items, frame.items)
       ) {
         return state;
@@ -3232,6 +3306,7 @@ function reduceFrame(state: AppState, frame: InboundFrame): AppState {
           [machine]: {
             hookInstalled: frame.hookInstalled,
             peerChannelHealth: health,
+            backgroundTask: bgTask,
             items: frame.items,
           },
         },

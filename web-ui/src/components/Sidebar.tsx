@@ -6,6 +6,7 @@ import {
   relativeTime,
   waitingForText,
   windowStatusText,
+  type BackgroundTaskState,
   type MachineWindows,
   type PeerChannelHealthState,
   type WindowInfo,
@@ -96,6 +97,24 @@ const PEER_HEALTH_BADGE: Record<PeerChannelHealthState, { text: string; cls: str
 const PEER_HEALTH_HINT =
   "peer 通道健康：网关对注册表条目与钩子上报链路对账的结论；断链时窗口状态可能停止自动更新";
 
+/** v1.53 后台任务告警徽标的文案与配色（Record 穷举五变体——网关加新变体即
+ *  编译错，逼着同步这条映射）：超时类黄（amber，语义=有界等待到点收尾，随
+ *  等待色）/ 退出与异常类红（rose，随危险色）。段缺席（网关本进程尚无判定
+ *  记录省键 / 旧网关）不渲染徽标——对齐 peerChannelHealth 的 starting 口径，
+ *  不在常驻界面挂常绿噪音。 */
+const BG_TASK_BADGE: Record<BackgroundTaskState, { text: string; cls: string }> = {
+  unconfirmed_timeout: { text: "后台启动未确认", cls: "text-amber-600 dark:text-amber-300" },
+  exited_while_unconfirmed: { text: "后台未确认即退出", cls: "text-rose-600 dark:text-rose-300" },
+  exited_while_active: { text: "后台运行中即退出", cls: "text-rose-600 dark:text-rose-300" },
+  post_zero_timeout: { text: "后台收尾超时", cls: "text-amber-600 dark:text-amber-300" },
+  post_zero_abnormal_exit: { text: "后台收尾异常退出", cls: "text-rose-600 dark:text-rose-300" },
+};
+
+/** v1.53 告警徽标行的提示：讲清这行在说什么（对齐健康徽标行的 title 惯例）；
+ *  时间戳（断面保留最近一次判定，重启清零）由渲染处拼相对时间附在尾部。 */
+const BG_TASK_HINT =
+  "后台任务最近一次判定：agent 主回复已完成但后台子任务未完成或状态未确认；网关重启后清零";
+
 /** v1.43 单个窗口行：整行是进入该窗口会话的按钮（状态点 + 窗口名 + 第二行状态
  *  文字）；星标是行按钮的**同级兄弟**，盖在行的右端，行内容右侧留出星标的位置。
  *  不把星标嵌进行按钮内部：<button> 的内容模型禁止交互型后代，嵌套属无效 HTML
@@ -163,7 +182,9 @@ function WindowRow({
  *  未启用 peer 通道）时由调用方整块不渲染。相对时间用 useNow 按分钟刷新——
  *  tick 只重渲染本区块，不带动整个侧栏（会话列表）。v1.49 起快照带可选
  *  peerChannelHealth 段时，在钩子状态行下渲染 peer 通道健康徽标（断链显式
- *  提示——网关侧 warn 用户看不见，只能从这里发现「看板瞎了」）。 */
+ *  提示——网关侧 warn 用户看不见，只能从这里发现「看板瞎了」）；v1.53 起快照
+ *  带可选 backgroundTask 段时，在健康徽标下渲染后台任务告警徽标（本机最近
+ *  一次后台任务判定——判定出口的 warn 用户同样看不见，同款显式提示）。 */
 function WindowsSection({
   windows,
   onSelectWindow,
@@ -223,6 +244,20 @@ function WindowsSection({
           peer 通道：{PEER_HEALTH_BADGE[windows.peerChannelHealth.state].text}
         </div>
       )}
+      {/* v1.53 后台任务告警徽标：快照带该段才渲染（网关无判定记录省键 / 旧
+          网关无该段 → 缺席即不渲染，不占位置）；title 附判定时刻的相对时间
+          （at 为 epoch 秒，×1000 转 ms；now 由 useNow 驱动分钟级刷新）。
+          配色文案见 BG_TASK_BADGE */}
+      {windows.backgroundTask && (
+        <div
+          title={`${BG_TASK_HINT}（最近判定：${relativeTime(windows.backgroundTask.at * 1000, now)}）`}
+          className={`px-2 pt-1 text-[11px] leading-4 ${
+            BG_TASK_BADGE[windows.backgroundTask.state].cls
+          }`}
+        >
+          后台任务：{BG_TASK_BADGE[windows.backgroundTask.state].text}
+        </div>
+      )}
     </section>
   );
 }
@@ -262,6 +297,9 @@ function WindowsSection({
  * - v1.49 peer 通道健康徽标：本地窗口区块钩子状态行之下，快照的可选
  *   peerChannelHealth 段落表时显示通道对账结论（ok 绿 / registry_parse_degraded
  *   黄 / no_entries、hook_stale 红）；starting 态网关省键 → 缺席即不渲染。
+ * - v1.53 后台任务告警徽标：健康徽标之下，快照的可选 backgroundTask 段落表时
+ *   显示本机最近一次后台任务判定（超时类黄 / 退出异常类红；title 附判定时刻
+ *   相对时间）；网关无判定记录省键 → 缺席即不渲染（对齐 starting 口径）。
  *
  * 已知限制：会话内消息历史仅 SPA 内存保留，页面刷新后仅当前卡片由 sync
  * 重发恢复（text/user 回显不重放）。

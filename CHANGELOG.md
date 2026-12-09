@@ -2,6 +2,19 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.54.0] — 2026-12-10
+
+> 后台任务判定消费面收敛（批 1+2）：v1.52.1 的 bg 三态信号从纯文本流出升级为三端结构化出口——metrics 分桶计数（运维看增速）、/status 人话行（会话内可见）、windows 帧 backgroundTask 段 + 驾驶舱告警徽标（看板显式化）。
+
+### Added
+- **metrics `imagent_bg_task_issue_total`**（按五变体分桶）+ **/status「🌙 后台任务」行**（人话短语 + 变体名 + 相对时间；无记录显示「正常」，行恒在场可脚本探测）——判定出口（spawn_cli_backend 收尾唯一汇聚点）单点布点，消费侧零重复计数
+- **windows 帧加性可选段 `backgroundTask`**（state 五变体 snake_case + at epoch 秒；peerChannelHealth 之后 items 之前，None 省键，字节级键序测试钉死）——进程级断面语义（多机场景下最近值，重启清零），照抄 peerChannelHealth 先例形态
+- **SPA 消费**：protocol.ts `BackgroundTaskState`/`BackgroundTaskInfo` 类型 + bgTaskOk 落表净化（畸形整段丢弃按缺席不拒帧，未知 state 前向容忍）+ sameBgTask 幂等 + Sidebar 五变体告警徽标（超时类 amber / 退出异常类 rose，缺席不渲染，title 附判定相对时间）——vitest 1099 绿（+6）
+- 测试：帧段字节级键序契约 + 单槽读写连通 + 判定路径计数 + config 层契约（新增 10 用例；workspace 1595 绿）
+
+### Changed
+- 删除根 Cargo.toml 未使用的 serial_test dev-dep（crates/claude 自有引用不受影响）
+
 ## [1.53.0] — 2026-12-09
 
 > 网关出站 WS 支持 SOCKS5 代理（`web_socks5_proxy`）——DPI RST 场景的「产品化正解」（HANDOFF 遗留项落地），替代手动 ssh 隧道；顺带 gemini ACP 护栏 `-y` 别名收紧。

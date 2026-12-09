@@ -101,6 +101,12 @@ pub struct Metrics {
     /// 里出现了没见过的版本」即升级发生的信号。网关自身条目 version 恒
     /// "imagent"，探测在其注册之前跑，不含它。
     pub peer_claude_version_info: IntGaugeVec,
+    /// v1.53：后台任务判定 issue 计数，label `issue` = [`BackgroundTaskIssue`]
+    /// 的 snake_case 变体名五值（`variant_name()`）。BgTaskTracker 判定出口
+    /// （`spawn_cli_backend_with_bg_policy` 收尾汇聚点）单点 inc——主回复
+    /// 已完成但后台任务未完成或状态未确认的聚合可观测信号（此前仅两条
+    /// 文本消费路径各 warn 一次，无聚合口径）。label 基数 = 五变体，有界。
+    pub bg_task_issue: IntCounterVec,
 }
 
 impl Metrics {
@@ -218,6 +224,12 @@ impl Metrics {
                 &["version", "peer_protocol"]
             )
             .expect("register peer_claude_version_info"),
+            bg_task_issue: register_int_counter_vec!(
+                "imagent_bg_task_issue_total",
+                "后台任务判定 issue 计数（主回复完成但后台任务未完成或状态未确认，按变体分桶）",
+                &["issue"]
+            )
+            .expect("register bg_task_issue"),
         }
     }
 }
@@ -320,6 +332,11 @@ mod tests {
             .peer_claude_version_info
             .with_label_values(&["2.1.332", "1"])
             .set(1);
+        // v1.53：后台任务判定计数（分桶 inc 一次，label 即变体名契约值）。
+        METRICS
+            .bg_task_issue
+            .with_label_values(&["post_zero_timeout"])
+            .inc();
         let out = render();
         assert!(
             out.contains("imagent_messages_in_total"),
@@ -400,6 +417,10 @@ mod tests {
         assert!(
             out.contains("imagent_peer_claude_version_info"),
             "missing peer_claude_version_info: {out}"
+        );
+        assert!(
+            out.contains("imagent_bg_task_issue_total"),
+            "missing bg_task_issue: {out}"
         );
         // info gauge 的子指标在 render 之后移除——空 vec 的 family 不出现在
         // Prometheus 文本里，先移除会让上面的 contains 断言落空；移除是为了

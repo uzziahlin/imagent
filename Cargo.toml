@@ -7,7 +7,7 @@ exclude = ["fuzz"]  # cargo-fuzz 独立 crate（需 nightly，E-7）
 members = ["crates/store", "crates/core", "crates/claude", "crates/codex", "crates/gemini", "crates/ilink", "crates/wecom", "crates/feishu", "crates/relay", "crates/web", "crates/localterm"]
 
 [workspace.package]
-version = "1.53.0"
+version = "1.54.0"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -161,4 +161,3 @@ rustls = { version = "0.23", default-features = false, features = ["std", "ring"
 
 [dev-dependencies]
 async-trait = { workspace = true }
-serial_test = "3"

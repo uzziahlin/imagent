@@ -6,7 +6,8 @@
 //! 保持不变（各自 `ParsedEvent`），由 backend 的适配闭包映射到统一的 [`CliEvent`]。
 
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncWriteExt, BufReader};
 
@@ -915,6 +916,42 @@ fn exit_signal(status: &std::io::Result<std::process::ExitStatus>) -> Option<i32
     }
 }
 
+/// windows 帧可选段 `backgroundTask` 与 /status 后台行共用的断面：最近一次
+/// 后台任务判定（变体 + epoch 秒判定时刻）。serde 键名驼峰；`state` 字面量
+/// 与 [`BackgroundTaskIssue::variant_name`]（metrics label 共用词表）逐字一致。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundTaskInfo {
+    /// 判定结论（五变体之一；serde 输出即变体名）。
+    pub state: BackgroundTaskIssue,
+    /// 判定时刻（epoch 秒；SPA 相对时间与 /status 「N 前判定」共用口径）。
+    pub at: i64,
+}
+
+/// 进程级最近一次后台任务判定 issue 的单槽记录（多机器场景下为最近值——
+/// windows 帧语义与 peerChannelHealth 的进程级断面一致：这是**断面**而非
+/// 逐 run 记账，时间戳供消费方判断新鲜度；进程重启即清零）。写入点唯一：
+/// 判定出口 [`record_bg_issue`]（`spawn_cli_backend_with_bg_policy` 收尾汇聚
+/// 点，peer::health 观测簿同款「观测布点 + 纯读评估」形态）。
+static LAST_BG_ISSUE: LazyLock<parking_lot::Mutex<Option<BackgroundTaskInfo>>> =
+    LazyLock::new(|| parking_lot::Mutex::new(None));
+
+/// 判定出口单点记录（判定 issue 出现即覆盖写——单槽语义，保留最近一次）。
+fn record_bg_issue(issue: BackgroundTaskIssue) {
+    let at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    *LAST_BG_ISSUE.lock() = Some(BackgroundTaskInfo { state: issue, at });
+}
+
+/// 最近一次后台任务判定断面（None = 本进程启动以来尚无判定 issue——帧省键
+/// / /status 显示正常）。纯读快照，不阻塞主链路；生产消费方为 windows 帧
+/// `backgroundTask` 段投影（crates/web）与 /status 后台行（dispatch）。
+pub fn background_task_info() -> Option<BackgroundTaskInfo> {
+    LAST_BG_ISSUE.lock().clone()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn spawn_cli_backend(
     cmd: tokio::process::Command,
@@ -1711,6 +1748,14 @@ async fn spawn_cli_backend_with_bg_policy(
         None
     };
     if let Some(issue) = background_incomplete {
+        // v1.53 消费面收敛：判定 issue 的唯一汇聚点——metrics 分桶计数 + 进程级
+        // 最近判定记录（/status 后台行与 windows 帧 backgroundTask 段的共同数据
+        // 源）单点布点，勿在消费侧重复 inc / 覆写。
+        crate::metrics::METRICS
+            .bg_task_issue
+            .with_label_values(&[issue.variant_name()])
+            .inc();
+        record_bg_issue(issue);
         tracing::warn!(
             target: "imagent::backend",
             backend = backend_name,
@@ -3706,6 +3751,85 @@ mod bg_task_tests {
         assert_eq!(
             outcome.background_incomplete,
             Some(BackgroundTaskIssue::PostZeroAbnormalExit)
+        );
+    }
+
+    /// v1.53 消费面契约：BackgroundTaskInfo 序列化键序与字面量（windows 帧
+    /// `backgroundTask` 段内嵌 / /status 变体名共用同一份字段契约）。键序按
+    /// **线上字节**断言（to_string 的声明序）；state 字面量 = variant_name
+    /// （types.rs 契约测试已钉 serde 一致性，此处钉段级键序）。
+    #[test]
+    fn background_task_info_serializes_camel_case_in_declaration_order() {
+        let json = serde_json::to_string(&BackgroundTaskInfo {
+            state: BackgroundTaskIssue::PostZeroTimeout,
+            at: 1_795_352_000,
+        })
+        .unwrap();
+        assert_eq!(json, r#"{"state":"post_zero_timeout","at":1795352000}"#);
+    }
+
+    /// v1.53：判定出口单槽记录的读写连通性——record 后读侧恒 Some（单槽
+    /// 覆盖写语义；并行 bg 用例的并发覆盖只换变体不会置回 None，故只断言
+    /// 在场性，不做「读到刚写值」的竞态敏感断言）。
+    #[test]
+    fn record_bg_issue_makes_slot_readable() {
+        record_bg_issue(BackgroundTaskIssue::ExitedWhileUnconfirmed);
+        let info = background_task_info().expect("record 后读侧应有断面");
+        assert!(info.at > 0, "判定时刻须为正（epoch 秒）：{}", info.at);
+    }
+
+    /// v1.53：判定路径计数布点——真实 spawn 链路触发一次判定（复用 [5] 的
+    /// PostZeroTimeout 场景），分桶计数 +1。并行 bg 用例（[5]/[13] 等）会并发
+    /// inc 同一 label，计数器单调故断言差量 ≥1（无布点的回归差量恒 0，并发
+    /// 恰逢其它用例同刻 inc 才会掩盖——概率极低，且 /status 测试等下游有独立
+    /// 在场性断言兜底）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_issue_metric_increments_on_judgment_path() {
+        let before = crate::metrics::METRICS
+            .bg_task_issue
+            .with_label_values(&[BackgroundTaskIssue::PostZeroTimeout.variant_name()])
+            .get();
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("IFS= read -r _init; printf 'BG:1\\nMAIN:主回复保留\\nBG:0\\n'; cat >/dev/null");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(3),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                BgWaitPolicy {
+                    unconfirmed_wait: Duration::from_millis(500),
+                    post_zero_wait: Duration::from_millis(200),
+                },
+            ),
+        )
+        .await
+        .expect("有界收尾不得挂死")
+        .expect("应保留主回复返回 Ok");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::PostZeroTimeout)
+        );
+        let after = crate::metrics::METRICS
+            .bg_task_issue
+            .with_label_values(&[BackgroundTaskIssue::PostZeroTimeout.variant_name()])
+            .get();
+        assert!(
+            after > before,
+            "判定路径应 inc 分桶计数：before={before} after={after}"
+        );
+        // 判定出口同时写进程级单槽（/status 与 windows 帧投影的数据源）。
+        assert!(
+            background_task_info().is_some(),
+            "判定 issue 出现后单槽记录应在场"
         );
     }
 }

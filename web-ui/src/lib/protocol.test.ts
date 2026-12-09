@@ -51,6 +51,7 @@ import {
   type AckFrame,
   type ApprovalSnapshotItem,
   type AppState,
+  type BackgroundTaskInfo,
   type GatewayInfoFrame,
   type InboundFrame,
   type MachineWindows,
@@ -3304,6 +3305,35 @@ describe("v1.43 本地窗口：出站帧形状 + windows 帧解析校验", () =>
     expect(parseFrame(withHealth('{"state":"ok"}'))).toBeTruthy();
     expect(parseFrame(withHealth("null"))).toBeTruthy();
   });
+
+  it("parseFrame v1.53 可选段 backgroundTask：带段放行且逐字段保留；缺段照常放行（旧形态帧 / 网关无判定记录省键兼容）", () => {
+    const bg = { state: "exited_while_active", at: 1795352000 };
+    expect(
+      parseFrame(
+        windowsFrame([win()], `"machine":"home-mac","hookInstalled":true,"backgroundTask":${JSON.stringify(bg)},`),
+      ),
+    ).toEqual({
+      v: 1,
+      type: "windows",
+      machine: "home-mac",
+      hookInstalled: true,
+      backgroundTask: bg,
+      items: [win()],
+    });
+    // 缺段：旧网关 / 网关无判定记录（省键）帧照常处理
+    expect(parseFrame(windowsFrame([win()]))).toBeTruthy();
+  });
+
+  it("parseFrame v1.53 backgroundTask 为纯 UI 可选段：畸形与未知 state 字面量均不拒帧——净化在 reducer 落表处（peerChannelHealth 同款）", () => {
+    const withBg = (b: string) =>
+      windowsFrame([win()], `"machine":"home-mac","hookInstalled":true,"backgroundTask":${b},`);
+    // 未知的 state 字面量（未来网关加变体）：前向容忍，不拒帧
+    expect(parseFrame(withBg('{"state":"reconnecting","at":100}'))).toBeTruthy();
+    // 结构性垃圾（非对象 / 缺键 / 负数时间戳）：同样不拒帧——窗口条目不受徽标段牵连
+    expect(parseFrame(withBg('"garbage"'))).toBeTruthy();
+    expect(parseFrame(withBg('{"state":"post_zero_timeout"}'))).toBeTruthy();
+    expect(parseFrame(withBg("null"))).toBeTruthy();
+  });
 });
 
 describe("v1.43 本地窗口：reducer（windows 整体替换 + 内容相同保持引用；toggle_window_watch）", () => {
@@ -3336,11 +3366,20 @@ describe("v1.43 本地窗口：reducer（windows 整体替换 + 内容相同保�
     hookMatched: 12,
   };
   /** 入站 windows 帧（经 parseFrame，与真实路径一致）。v1.49：health 传入时带
-   *  peerChannelHealth 段（undefined = 缺段，旧形态帧 / starting 省键）。 */
-  const windowsF = (items: unknown[], machine = M, hookInstalled = true, health?: unknown): InboundFrame =>
+   *  peerChannelHealth 段（undefined = 缺段，旧形态帧 / starting 省键）。
+   *  v1.53：bg 传入时带 backgroundTask 段（undefined = 缺段，旧形态帧 / 网关
+   *  无判定记录省键）。 */
+  const windowsF = (
+    items: unknown[],
+    machine = M,
+    hookInstalled = true,
+    health?: unknown,
+    bg?: unknown,
+  ): InboundFrame =>
     frame(
       `{"v":1,"type":"windows","machine":"${machine}","hookInstalled":${hookInstalled}` +
         (health === undefined ? "" : `,"peerChannelHealth":${JSON.stringify(health)}`) +
+        (bg === undefined ? "" : `,"backgroundTask":${JSON.stringify(bg)}`) +
         `,"items":${JSON.stringify(items)}}`,
     );
   const snapOf = (s: AppState, machine = M): MachineWindows | undefined => s.windows[machine];
@@ -3493,6 +3532,68 @@ describe("v1.43 本地窗口：reducer（windows 整体替换 + 内容相同保�
         `{"v":1,"type":"windows","machine":"${M}","hookInstalled":true,` +
           `"peerChannelHealth":{"state":"ok","registryEntries":1e999,"registryParseFail":0,` +
           `"frameMalformed":0,"hookReportTotal":0,"hookMatched":0},"items":${JSON.stringify([IDLE])}}`,
+      ),
+    });
+    expect(snapOf(sInf)).toEqual({ hookInstalled: true, items: [IDLE] });
+  });
+
+  it("v1.53 backgroundTask：随快照落表（最新值整体替换）；内容变化出新引用，重复同一份保持原引用", () => {
+    const BG: BackgroundTaskInfo = { state: "post_zero_timeout", at: 1_795_352_000 };
+    const s1 = run(initialState(), { type: "frame", frame: windowsF([IDLE], M, true, undefined, BG) });
+    expect(snapOf(s1)).toEqual({ hookInstalled: true, backgroundTask: BG, items: [IDLE] });
+    // 出了新判定（变体或时刻变化）：新引用
+    const newer = { ...BG, state: "exited_while_active" as const };
+    const s2 = run(s1, { type: "frame", frame: windowsF([IDLE], M, true, undefined, newer) });
+    expect(s2).not.toBe(s1);
+    expect(snapOf(s2)?.backgroundTask).toEqual(newer);
+    // 重复同一份（快照重发）：保持原引用（轮询重发不该触发重渲染）
+    expect(run(s2, { type: "frame", frame: windowsF([IDLE], M, true, undefined, newer) })).toBe(s2);
+    // 段从有到无（网关重启清零 / 旧网关）也是变化；缺段重复到达幂等
+    const s3 = run(s2, { type: "frame", frame: windowsF([IDLE], M, true) });
+    expect(s3).not.toBe(s2);
+    expect(snapOf(s3)?.backgroundTask).toBeUndefined();
+    expect(run(s3, { type: "frame", frame: windowsF([IDLE], M, true) })).toBe(s3);
+  });
+
+  it("v1.53 backgroundTask 段畸形（未知 state / 非数字 at / 负数 / 非对象）：整段丢弃按缺席，帧照常落表（窗口条目与 peerChannelHealth 不受牵连）", () => {
+    const HEALTH: PeerChannelHealth = {
+      state: "ok",
+      registryEntries: 3,
+      registryParseFail: 142,
+      frameMalformed: 0,
+      hookReportTotal: 57,
+      hookMatched: 12,
+    };
+    const bogus: unknown[] = [
+      { state: "unconfirmed_timeout", at: "1795352000" }, // at 非数字
+      { state: "unconfirmed_timeout", at: -1 }, // 负数时间戳
+      { state: "unconfirmed_timeout" }, // 缺 at（网关恒带全键，缺键即畸形）
+      { at: 100 }, // 缺 state
+      null, // 非对象
+    ];
+    for (const b of bogus) {
+      const s = run(initialState(), {
+        type: "frame",
+        frame: windowsF([IDLE], M, true, HEALTH, b),
+      });
+      expect(snapOf(s), JSON.stringify(b)).toEqual({
+        hookInstalled: true,
+        peerChannelHealth: HEALTH,
+        items: [IDLE],
+      });
+    }
+    // 未知 state 字面量（未来网关加变体）：前向容忍，徽标降级缺席
+    const unknownState = run(initialState(), {
+      type: "frame",
+      frame: windowsF([IDLE], M, true, undefined, { state: "reconnecting", at: 100 }),
+    });
+    expect(snapOf(unknownState)).toEqual({ hookInstalled: true, items: [IDLE] });
+    // Infinity（1e999 的解析产物）同样判畸形——JSON 数字面量得手写
+    const sInf = run(initialState(), {
+      type: "frame",
+      frame: frame(
+        `{"v":1,"type":"windows","machine":"${M}","hookInstalled":true,` +
+          `"backgroundTask":{"state":"post_zero_timeout","at":1e999},"items":${JSON.stringify([IDLE])}}`,
       ),
     });
     expect(snapOf(sInf)).toEqual({ hookInstalled: true, items: [IDLE] });

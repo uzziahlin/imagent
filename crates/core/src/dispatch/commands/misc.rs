@@ -304,6 +304,20 @@ pub(crate) fn doctor_size_line(db_bytes: u64, media_bytes: u64) -> String {
     )
 }
 
+/// v1.53：/status 后台行的人话短语（五变体穷举 match——加变体即编译错，逼着
+/// 同步文案；机器变体名单独展示，供对 metrics label / windows 帧 state 排查）。
+fn bg_issue_text(issue: crate::types::BackgroundTaskIssue) -> &'static str {
+    match issue {
+        crate::types::BackgroundTaskIssue::UnconfirmedTimeout => {
+            "后台启动未确认（等待权威快照超时）"
+        }
+        crate::types::BackgroundTaskIssue::ExitedWhileUnconfirmed => "后台启动未确认时进程已退出",
+        crate::types::BackgroundTaskIssue::ExitedWhileActive => "后台任务仍在跑时进程已退出",
+        crate::types::BackgroundTaskIssue::PostZeroTimeout => "后台收尾超时（未等到最后一轮通知）",
+        crate::types::BackgroundTaskIssue::PostZeroAbnormalExit => "后台收尾期间进程异常退出",
+    }
+}
+
 impl Dispatcher {
     /// /status —— 本会话 + 全局运行状态。
     /// P3-a（code-review v14）：`sender` 用于 admin 判定——在飞任务的 prompt
@@ -406,8 +420,24 @@ impl Dispatcher {
             _ => None,
         }
         .unwrap_or_default();
+        // v1.53 后台任务行：本进程最近一次后台任务判定断面（BgTaskTracker 收尾
+        // 判定的单槽记录，与 windows 帧 `backgroundTask` 段同源）。None = 无判定
+        // 记录（显示正常——行恒在场，脚本可按行探测）；有记录显示人话 + 变体名
+        // + 判定时刻距今（断面非逐轮状态，新鲜度看时间戳）。
+        let bg_line = match crate::backend_common::background_task_info() {
+            Some(info) => {
+                let elapsed = super::super::now_secs().saturating_sub(info.at);
+                format!(
+                    "\n- 🌙 后台任务：{}（{}，{} 前判定）",
+                    bg_issue_text(info.state),
+                    info.state.variant_name(),
+                    format_uptime(std::time::Duration::from_secs(elapsed as u64))
+                )
+            }
+            None => "\n- 🌙 后台任务：正常".to_string(),
+        };
         let text = format!(
-                            "📊 当前状态\n- 🤖 后端：{}（{}）\n- 💬 本会话：{}，排队 {} 条\n- 🔗 会话：{sess_desc}{ctx_line}\n- 📁 工作目录：{}\n- 🏃 全局：{in_flight_line}{}\n- ⏱️ 运行时长：{}",
+                            "📊 当前状态\n- 🤖 后端：{}（{}）\n- 💬 本会话：{}，排队 {} 条\n- 🔗 会话：{sess_desc}{ctx_line}\n- 📁 工作目录：{}\n- 🏃 全局：{in_flight_line}{}{bg_line}\n- ⏱️ 运行时长：{}",
                             self.backend.name(),
                             self.platform.name(),
                             if running_here { "任务在跑" } else { "无任务" },
