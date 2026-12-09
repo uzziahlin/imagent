@@ -525,6 +525,14 @@ pub struct Config {
     /// 见 `imagent_web::sanitize_machine_id`）。非敏感（列表帧会广播给浏览器）。
     #[serde(default)]
     pub web_machine_id: Option<String>,
+    /// Web 驾驶舱出站 SOCKS5 代理（v1.53，仅 platform 含 web 时读取）：网关
+    /// 出站 WS 经 SOCKS5 CONNECT 隧道建连的代理地址，形如 `host:port`
+    ///（RFC1928 no-auth，不支持凭据段；relay 域名 CONNECT 由代理解析，本地
+    /// 不解析——适合 relay 域名被本地 DNS 污染 / 网关仅能经代理出站的部署）。
+    /// None = 直连（缺省，行为与未配置完全一致）。**改动需重启**（client 的
+    /// 代理配置是启动期装配值，重连沿用）。
+    #[serde(default)]
+    pub web_socks5_proxy: Option<String>,
     /// Web 驾驶舱语音转写（v1.40 ASR）：whisper-cli 可执行文件路径。brew 装
     /// 法 `brew install whisper-cpp`（可执行名 `whisper-cli`，如
     /// `/opt/homebrew/bin/whisper-cli`；PATH 已含 brew bin 时直接写
@@ -894,6 +902,39 @@ fn default_feishu_group_context_messages() -> usize {
     10
 }
 
+/// v1.53：出站 SOCKS5 代理地址形态校验（`web_socks5_proxy` 的 load 期防线）。
+/// 形态 `host:port`（RFC1928 no-auth——带 `user:pass@` 凭据段直接拒绝，诚实
+/// 于实现面）；host 段不做深度校验（域名/IP 合法性交给建连期
+/// `to_socket_addrs`，与 `web_relay_url` 拼错的反馈路径一致）。空白视为未
+/// 设置（对齐 claude_model 的 trim 语义，防 `= ""` 附加空代理）。返回
+/// `Ok(None)` = 未设置、`Ok(Some(规范值))`、`Err(人话原因)`（启动期拒启——
+/// 走代理的部署通常本就 DNS/出网受限，拼错静默直连只会黑屏无日志，
+/// fail-fast 优于事后排查）。
+pub(crate) fn validate_socks5_proxy(raw: &str) -> std::result::Result<Option<String>, String> {
+    let v = raw.trim();
+    if v.is_empty() {
+        return Ok(None);
+    }
+    let (host, port) = v
+        .rsplit_once(':')
+        .ok_or_else(|| format!("须为 \"host:port\" 形态（如 \"127.0.0.1:1080\"），当前 {v:?}"))?;
+    if host.is_empty() {
+        return Err(format!("缺 host 部分，须为 \"host:port\" 形态，当前 {v:?}"));
+    }
+    if host.contains('@') {
+        return Err(format!(
+            "RFC1928 no-auth 不支持凭据段（user:pass@host:port），当前 {v:?}"
+        ));
+    }
+    let port: u16 = port
+        .parse()
+        .map_err(|_| format!("端口段非 1-65535 整数（如 \"127.0.0.1:1080\"），当前 {v:?}"))?;
+    if port == 0 {
+        return Err(format!("端口 0 无效（须 1-65535），当前 {v:?}"));
+    }
+    Ok(Some(v.to_string()))
+}
+
 /// P6-8：工作目录安全校验——拒绝过宽位置（agent 以 cwd 定位工作区，`/`、home 根、
 /// 系统目录、temp 根等于放权全盘）。`/cd`、`/ws use`、`setup` 向导共用。
 /// 返回 `Err(人话原因)`。
@@ -1052,6 +1093,13 @@ impl Config {
                     "quiet_hours 格式须为 \"HH:MM-HH:MM\"（如 \"22:00-08:00\"，可跨天），当前 {raw:?}"
                 ))
             })?),
+        };
+        // v1.53：web_socks5_proxy 形态校验（host:port；空白 = 未设置；非法
+        // 启动期报错，防拼错静默直连——走代理的部署通常本就 DNS/出网受限）。
+        cfg.web_socks5_proxy = match cfg.web_socks5_proxy.as_deref() {
+            None => None,
+            Some(raw) => validate_socks5_proxy(raw)
+                .map_err(|e| CoreError::Config(format!("web_socks5_proxy {e}")))?,
         };
         // Wave B-8：话题免 @ 窗口边界（0 = 关闭豁免；上限 24h 防拼错单位）。
         const THREAD_WINDOW_MAX_SECS: u64 = 86_400;
@@ -1555,6 +1603,7 @@ platform = "ilink"   # ilink(默认,扫码登录) | wecom(企业微信机器人)
 # web_relay_url = "wss://your-ecs:8443/imagent/gateway"   # 仅 platform="web"：ECS relay 网关端点（Caddy TLS 终结 + strip /imagent 前缀）；gateway 认证 v1.3 起 ed25519 key 优先（~/.imagent/web-gateway-key 首启自动生成,把日志打印的公钥配到 relay 侧 IMAGENT_RELAY_GATEWAY_KEYS）,IMAGENT_WEB_GATEWAY_TOKEN 为密钥文件损坏时的回退；web 消息 sender 恒为 web:user，需加入 allowed_senders（或 admin_senders）白名单才会被处理
 # web_default_session = "default"   # 仅 platform="web"：无 convId 的浏览器消息落到的默认会话名（conv 形如 web:<name>）
 # web_machine_id = "home-mac"       # 仅 platform="web"：本机 machine 身份（多台 Mac 接同一 relay 时区分终端，浏览器按 machine 切换管理；缺省取 hostname 短名；同 machine 新连接会顶替旧连接）
+# web_socks5_proxy = "127.0.0.1:1080"  # 仅 platform="web"：出站 WS 经 SOCKS5 代理建连（RFC1928 no-auth,host:port,不支持凭据段;relay 域名 CONNECT 由代理解析;不设=直连,改动需重启）
 # whisper_bin = "/opt/homebrew/bin/whisper-cli"  # 仅 platform="web"：语音转写 whisper-cli 可执行路径（brew install whisper-cpp；与 whisper_model 同时配置才启用——workspaces 快照带 asr:true，SPA 显示语音入口）
 # whisper_model = "~/.imagent/models/ggml-medium.bin"  # 语音转写 ggml 模型路径（whisper-cli --download-ggml-model medium 下载；中文建议 medium 及以上）
 # feishu_app_id = "cli_xxx"            # 飞书自建应用 app_id（仅 platform="feishu"；app_secret 走环境变量，keyring 为后续 P2）
@@ -1851,6 +1900,54 @@ web_machine_id = "home-mac"
         let cfg = Config::load(&p).expect("parse");
         assert_eq!(cfg.web_machine_id.as_deref(), Some("home-mac"));
         cleanup(&p);
+    }
+
+    /// v1.53：`web_socks5_proxy` 字段解析与 load 期形态校验——缺省 None；合法
+    /// `host:port` 原样透传；空白串视为未设置（trim 语义）；无端口 / 端口非
+    /// 数字 / 端口 0 / 凭据段（no-auth 不支持）启动期报错拒启。
+    #[test]
+    fn web_socks5_proxy_config_parse_and_reject() {
+        let p = tmp_path("socks5_default", r#"default_workdir = "/tmp/ws""#);
+        let cfg = Config::load(&p).expect("parse");
+        assert!(cfg.web_socks5_proxy.is_none(), "缺省不配置");
+        cleanup(&p);
+        let p = tmp_path(
+            "socks5_set",
+            r#"default_workdir = "/tmp/ws"
+platform = "web"
+web_socks5_proxy = "127.0.0.1:1080"
+"#,
+        );
+        let cfg = Config::load(&p).expect("parse");
+        assert_eq!(cfg.web_socks5_proxy.as_deref(), Some("127.0.0.1:1080"));
+        cleanup(&p);
+        // 空白串 = 未设置（对齐 claude_model 的 trim 语义）。
+        let p = tmp_path(
+            "socks5_blank",
+            r#"default_workdir = "/tmp/ws"
+web_socks5_proxy = "  "
+"#,
+        );
+        let cfg = Config::load(&p).expect("parse");
+        assert!(cfg.web_socks5_proxy.is_none(), "空白视为未设置");
+        cleanup(&p);
+        for (label, raw) in [
+            ("no_port", r#"web_socks5_proxy = "127.0.0.1""#),
+            ("bad_port", r#"web_socks5_proxy = "127.0.0.1:socks""#),
+            ("zero_port", r#"web_socks5_proxy = "127.0.0.1:0""#),
+            (
+                "credentials",
+                r#"web_socks5_proxy = "user:pass@127.0.0.1:1080""#,
+            ),
+        ] {
+            let p = tmp_path(label, &format!("default_workdir = \"/tmp/ws\"\n{raw}\n"));
+            let err = Config::load(&p).expect_err(label);
+            assert!(
+                err.to_string().contains("web_socks5_proxy"),
+                "{label}：报错须点名字段——{err}"
+            );
+            cleanup(&p);
+        }
     }
 
     /// v1.40 ASR：`whisper_bin` / `whisper_model` 字段解析——缺省双 None

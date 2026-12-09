@@ -17,6 +17,9 @@ tokio = { workspace = true }
 # responder 任务感知退出，不再无限重连。
 tokio-util = { workspace = true }
 tokio-tungstenite = { workspace = true }
+# v1.53 出站 SOCKS5 代理：config web_socks5_proxy 配置时 Socks5Stream 建隧道，
+# TLS + WS 握手在隧道流上完成（client.rs 分流建连）；未配置不引用。
+tokio-socks = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

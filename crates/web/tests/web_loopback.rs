@@ -193,6 +193,7 @@ async fn setup_with_store() -> (RelayHandle, WebPlatform, Ws, Store) {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     // 等 platform 连上 relay（client spawn 后异步建连 + 三帧握手认证）。
     eventually(Duration::from_secs(10), || platform.is_online()).await;
@@ -793,6 +794,7 @@ async fn loopback_approvals_query_snapshot() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -1025,6 +1027,7 @@ async fn loopback_token_credential_compat() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -1112,6 +1115,7 @@ async fn loopback_e2e_encrypted_roundtrip() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -1324,6 +1328,7 @@ async fn loopback_workspace_frames_e2e_encrypted() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -1560,6 +1565,7 @@ async fn loopback_asr_request_result_e2e_encrypted() {
         Vec::new(),
         asr, // v1.40 mock whisper 注入：快照 asr 段点亮 + 泵 spawn 本脚本
         300,
+        None, // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -1806,6 +1812,7 @@ async fn loopback_push_notify_full_chain() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || platform.is_online()).await;
 
@@ -1908,6 +1915,7 @@ async fn loopback_peer_reply_push_notify_full_chain() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || platform.is_online()).await;
 
@@ -2064,6 +2072,7 @@ async fn loopback_windows_query_and_watch_e2e_encrypted() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -2260,6 +2269,7 @@ async fn loopback_window_events_push_notify_full_chain() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || platform.is_online()).await;
 
@@ -2555,6 +2565,7 @@ async fn loopback_multi_tab_same_session_two_keys_and_e2e_close() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -2859,6 +2870,7 @@ async fn fp_platform(tag: &str, addr: &SocketAddr, sk: SigningKey) -> WebPlatfor
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
     p
@@ -3254,6 +3266,7 @@ async fn loopback_ack_and_gateway_info_frames() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
     let mut br = connect_ws(&addr, "/ws", None).await;
@@ -3570,6 +3583,7 @@ async fn loopback_question_card_e2e_encrypted() {
         Vec::new(), // v1.36 backends 名单：回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(), // v1.40 未配置 → 快照 asr 段缺席
         300,        // v1.37 审批超时预算（approval_request 帧 timeoutSecs）
+        None,       // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || p.is_online()).await;
 
@@ -3691,6 +3705,7 @@ async fn loopback_card_message_id_distinct_across_platform_restarts() {
         Vec::new(), // 回环测试不驱动引擎选择，空名单整段缺席
         imagent_web::AsrContext::default(),
         300,
+        None, // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
     );
     eventually(Duration::from_secs(10), || platform.is_online()).await;
     let mid2 = platform

@@ -1,6 +1,8 @@
 //! 网关侧 WS 客户端任务：出站连 relay `/gateway`，帧收发 + 重连/心跳/停机。
 //!
-//! 职责链（参照 wecom client.rs 的成熟模式）：`connect_async` 建连 →
+//! 职责链（参照 wecom client.rs 的成熟模式）：建连（v1.53 分流——config
+//! `web_socks5_proxy` 配置时经 SOCKS5 CONNECT 隧道建连，TLS + WS 握手在隧道
+//! 流上完成；未配置走 `connect_async` 直连原路径，字节级不变）→
 //! 认证（v1.3 按凭证分流：**key 形态**三帧——hello 自报 machine（不带
 //! token）→ 等 relay 回 `challenge{nonce}` → 发 `prove{pubkey,signature}`
 //!（对 nonce 原文签名）；**token 形态**（v1.2 兼容）一步——hello 带
@@ -51,9 +53,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::Signer;
+use futures::future::Either;
 use futures::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use tokio_socks::tcp::Socks5Stream;
+use tokio_tungstenite::client_async_tls;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http::Request;
@@ -72,8 +77,15 @@ use crate::{
     InboundAction, PushEvent, TARGET,
 };
 
-/// 建连后的 WS 流类型（connect_async 的产物）。
-type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// 直连建连产物（connect_async：TCP → rustls TLS → WS 握手，v1.52 起原路径）。
+type DirectWsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// SOCKS5 隧道建连产物（v1.53）：Socks5Stream 隧道流上经 client_async_tls 完成
+/// TLS + WS 握手（与 connect_async 的 TLS/WS 层同源，仅 TCP 段换成隧道）。
+type ProxiedWsStream = WebSocketStream<MaybeTlsStream<Socks5Stream<TcpStream>>>;
+/// 建连后的 WS 流类型：两建连路径经 futures [`Either`] 统一——`Sink<Message>` /
+/// `Stream<Item = Result<Message>>` 由 Either 对两侧的组合实现直接继承（两侧均
+/// Unpin，`StreamExt` / `SinkExt` 方法原样可用），收发循环不感知传输段差异。
+type WsStream = Either<DirectWsStream, ProxiedWsStream>;
 
 /// 认证握手每步等待上限（hello_ack / challenge 各 10s，v1.3 三帧握手逐
 /// 步计时）：relay 立即回帧，超时按认证失败重连（不空转发——对齐 wecom
@@ -89,6 +101,11 @@ pub(crate) struct WebClient {
     /// relay 网关端点完整地址：`wss://…/imagent/gateway`（公网，Caddy strip
     /// 前缀）或 `ws://127.0.0.1:<port>/gateway`（本地/测试）。
     pub(crate) relay_url: String,
+    /// 出站 SOCKS5 代理地址（v1.53，config `web_socks5_proxy` 启动期透传，
+    /// load 期已校验 `host:port` 形态；RFC1928 no-auth）：Some = 出站 WS 经
+    /// SOCKS5 CONNECT 隧道建连（relay 域名不本地解析，ATYP=domain 交代理
+    /// 解析）；None = 直连（connect_async 原路径字节级不变）。
+    pub(crate) socks5_proxy: Option<String>,
     /// 网关认证凭证（v1.3）：Key → 三帧挑战应答；Token → 一步 hello。
     pub(crate) credential: GatewayCredential,
     /// 本机 machine 身份（v1.1 多终端管理）：hello 自报 + 出站帧携带。
@@ -282,9 +299,22 @@ impl WebClient {
     ) -> Result<()> {
         let req = build_request(&self.relay_url)?;
         info!(target: TARGET, url = %self.relay_url, machine = %self.machine_id, "连接 relay 中");
-        let (mut ws, _resp) = connect_async(req)
-            .await
-            .map_err(|e| CoreError::Platform(TARGET, format!("relay connect: {e}")))?;
+        // 建连分流（v1.53）：未配代理走 connect_async 原路径（对既有用户零
+        // 感）；配置 web_socks5_proxy 时先经 Socks5Stream 建 CONNECT 隧道，
+        // TLS + WS 握手在隧道流上完成（client_async_tls 与 connect_async 的
+        // TLS/WS 层同源）。任一路径失败 → Err → 外层既有指数退避重连。
+        let mut ws: WsStream = match self.socks5_proxy.as_deref() {
+            None => {
+                let (ws, _resp) = connect_async(req)
+                    .await
+                    .map_err(|e| CoreError::Platform(TARGET, format!("relay connect: {e}")))?;
+                Either::Left(ws)
+            }
+            Some(proxy) => {
+                info!(target: TARGET, proxy, "经 SOCKS5 代理连接 relay");
+                Either::Right(connect_via_socks5(proxy, &self.relay_url, req).await?)
+            }
+        };
 
         // v1.3 认证按凭证分流（key 优先，token 兼容——装配决策见
         // `crate::key::load_gateway_credential`）：
@@ -880,9 +910,61 @@ fn host_of(url: &str) -> &str {
     rest.split('/').next().unwrap_or("")
 }
 
+/// relay URL 的 SOCKS5 CONNECT 目标 host 与端口（host[:port] 拆分）：显式端口
+/// 优先；缺省按 scheme——wss/https → 443，其余（ws/http/无 scheme）→ 80。
+/// 与 [`host_of`] 同等解析水平（域名/IPv4；IPv6 字面量不在支持面——relay
+/// 端点均为域名/IPv4 形态）。
+fn target_host_port(relay_url: &str) -> Result<(String, u16)> {
+    let authority = host_of(relay_url);
+    let default_port: u16 = if relay_url.starts_with("wss://") || relay_url.starts_with("https://")
+    {
+        443
+    } else {
+        80
+    };
+    match authority.rsplit_once(':') {
+        Some((host, port)) => {
+            let port: u16 = port.parse().map_err(|_| {
+                CoreError::Platform(TARGET, format!("relay URL 端口非法：{authority}"))
+            })?;
+            Ok((host.to_string(), port))
+        }
+        None => Ok((authority.to_string(), default_port)),
+    }
+}
+
+/// SOCKS5 隧道建连（v1.53）：`Socks5Stream::connect` 完成 RFC1928 no-auth
+/// 握手与 CONNECT（目标域名不本地解析，ATYP=domain 交给代理解析——走代理
+/// 的部署通常本就 DNS 受限）；随后 TLS + WS 握手由 `client_async_tls` 在
+/// 隧道流上完成（与 connect_async 同一套 rustls/WS 层，仅 TCP 段换成隧道）。
+/// 失败 → Err → 外层既有重连退避（与 relay 不可达同一表现形态，无新增分支）。
+async fn connect_via_socks5(
+    proxy_addr: &str,
+    relay_url: &str,
+    req: Request<()>,
+) -> Result<ProxiedWsStream> {
+    let (host, port) = target_host_port(relay_url)?;
+    let stream = Socks5Stream::connect(proxy_addr, (host.as_str(), port))
+        .await
+        .map_err(|e| {
+            CoreError::Platform(
+                TARGET,
+                format!("SOCKS5 建连失败（proxy={proxy_addr} → {host}:{port}）：{e}"),
+            )
+        })?;
+    let (ws, _resp) = client_async_tls(req, stream)
+        .await
+        .map_err(|e| CoreError::Platform(TARGET, format!("relay connect (via socks5): {e}")))?;
+    Ok(ws)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
 
     /// 常量一致性。
     #[test]
@@ -1037,6 +1119,7 @@ mod tests {
         let (_outbound_tx_for_client, outbound_rx) = mpsc::channel::<String>(8);
         let client = WebClient {
             relay_url: "ws://127.0.0.1:1/gateway".into(),
+            socks5_proxy: None,
             credential: GatewayCredential::Token("t".into()),
             machine_id: "test-mac".into(),
             default_session: "default".into(),
@@ -1087,6 +1170,15 @@ mod tests {
     }
 
     fn rig(inbound_cap: usize, outbound_cap: usize) -> ClientRig {
+        rig_with_socks5(inbound_cap, outbound_cap, None)
+    }
+
+    /// [`rig`] 的 SOCKS5 注入形态（v1.53 代理路径测试用）。
+    fn rig_with_socks5(
+        inbound_cap: usize,
+        outbound_cap: usize,
+        socks5_proxy: Option<String>,
+    ) -> ClientRig {
         let (inbound_tx, inbound_rx) = mpsc::channel(inbound_cap);
         let (outbound_tx, outbound_rx) = mpsc::channel(outbound_cap);
         let (sync_tx, sync_rx) = mpsc::channel(8);
@@ -1097,6 +1189,7 @@ mod tests {
         ClientRig {
             client: WebClient {
                 relay_url: "ws://127.0.0.1:1/gateway".into(),
+                socks5_proxy,
                 credential: GatewayCredential::Token("t".into()),
                 machine_id: "test-mac".into(),
                 default_session: "default".into(),
@@ -1331,5 +1424,251 @@ mod tests {
         );
         assert_eq!(drained(&mut r.outbound_rx), vec![want.clone(), want]);
         assert!(r.inbound_rx.try_recv().is_err(), "查询不进入入站 channel");
+    }
+
+    // ---- v1.53 出站 SOCKS5 代理（mock 回环：测试内 RFC1928 no-auth 最小实现
+    // ——CONNECT 隧道后字节原样转发；wss/TLS 场景需真实证书，真机清单覆盖，
+    // 此处钉住协议握手正确性与 WS 帧经代理往返）----
+
+    /// SOCKS5 mock 记录到的 CONNECT 目标（[`target_host_port`] 解析进请求的
+    /// 断言面）。
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct ConnectTarget {
+        host: String,
+        port: u16,
+    }
+
+    /// RFC1928 no-auth CONNECT mock server：greeting（VER+NMETHODS+methods）→
+    /// 回选 no-auth → CONNECT request（记录目标）→ success reply → 之后与
+    /// dial 到 `upstream` 的流双向拷贝（CONNECT 后字节原样转发 = RFC1928
+    /// 隧道语义）。reply 的 BND.ADDR/PORT 全零占位（客户端 CONNECT 后不依赖
+    /// 绑定地址）。非 SOCKS5 客户端 / 畸形帧直接断开（mock 只服务回环测试）。
+    async fn spawn_socks5_mock(
+        upstream: SocketAddr,
+    ) -> (SocketAddr, mpsc::Receiver<ConnectTarget>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    return;
+                };
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    // greeting：VER(1) + NMETHODS(1) + methods(NMETHODS)。
+                    let mut head = [0u8; 2];
+                    if client.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; head[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    // method selection：回选 no-auth（0x00）。
+                    if client.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    // request：VER CMD RSV ATYP + addr + port（大端）。
+                    let mut req = [0u8; 4];
+                    if client.read_exact(&mut req).await.is_err() {
+                        return;
+                    }
+                    let host = match req[3] {
+                        0x01 => {
+                            let mut a = [0u8; 4];
+                            if client.read_exact(&mut a).await.is_err() {
+                                return;
+                            }
+                            Ipv4Addr::from(a).to_string()
+                        }
+                        0x03 => {
+                            let mut l = [0u8; 1];
+                            if client.read_exact(&mut l).await.is_err() {
+                                return;
+                            }
+                            let mut d = vec![0u8; l[0] as usize];
+                            if client.read_exact(&mut d).await.is_err() {
+                                return;
+                            }
+                            match String::from_utf8(d) {
+                                Ok(s) => s,
+                                Err(_) => return,
+                            }
+                        }
+                        0x04 => {
+                            let mut a = [0u8; 16];
+                            if client.read_exact(&mut a).await.is_err() {
+                                return;
+                            }
+                            Ipv6Addr::from(a).to_string()
+                        }
+                        _ => return,
+                    };
+                    let mut portb = [0u8; 2];
+                    if client.read_exact(&mut portb).await.is_err() {
+                        return;
+                    }
+                    let port = u16::from_be_bytes(portb);
+                    let _ = tx.send(ConnectTarget { host, port }).await;
+                    // success reply：VER REP RSV ATYP BND.ADDR BND.PORT。
+                    if client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // 隧道：CONNECT 后字节原样双向转发到 upstream。
+                    let Ok(mut target) = TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut target).await;
+                });
+            }
+        });
+        (addr, rx)
+    }
+
+    /// 内存 WS echo 端点（accept 后每收一个 Text 帧原样回一帧）——代理回环
+    /// 测试的「relay 端」替身，SOCKS5 mock 的 CONNECT 目标即此地址。
+    async fn spawn_ws_echo() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let Ok(mut ws) = accept_async(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok(Message::Text(t))) = ws.next().await {
+                        if ws.send(Message::text(t.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// CONNECT 目标解析（[`target_host_port`]）：显式端口 / 缺省端口（ws→80、
+    /// wss→443）/ 端口段非法报错。
+    #[test]
+    fn target_host_port_variants() {
+        assert_eq!(
+            target_host_port("wss://ecs.example.com:8443/imagent/gateway").unwrap(),
+            ("ecs.example.com".to_string(), 8443)
+        );
+        assert_eq!(
+            target_host_port("ws://127.0.0.1:3010/gateway").unwrap(),
+            ("127.0.0.1".to_string(), 3010)
+        );
+        assert_eq!(
+            target_host_port("wss://example.com").unwrap(),
+            ("example.com".to_string(), 443),
+            "wss 缺省 443"
+        );
+        assert_eq!(
+            target_host_port("ws://127.0.0.1/gateway").unwrap(),
+            ("127.0.0.1".to_string(), 80),
+            "ws 缺省 80"
+        );
+        assert!(
+            target_host_port("ws://127.0.0.1:socks/gateway").is_err(),
+            "端口段非数字报错"
+        );
+    }
+
+    /// SOCKS5 代理回环（v1.53）：connect_via_socks5 经测试内 RFC1928 mock 建
+    /// CONNECT 隧道到内存 WS echo 端点——断言 CONNECT 目标即 relay URL 解析
+    /// 的 host:port（域名/IP 由 tokio-socks 组帧，本地不解析域名），WS Text
+    /// 帧经代理往返（WS 层与直连同源，隧道语义由 mock 的字节转发钉住）。
+    #[tokio::test]
+    async fn socks5_mock_loopback_carries_ws_frames() {
+        let echo = spawn_ws_echo().await;
+        let (mock_addr, mut targets) = spawn_socks5_mock(echo).await;
+        let relay_url = format!("ws://{echo}/gateway");
+        let req = build_request(&relay_url).unwrap();
+        let mut ws = connect_via_socks5(&mock_addr.to_string(), &relay_url, req)
+            .await
+            .expect("经 SOCKS5 mock 建连");
+        let t = targets.recv().await.expect("mock 收到 CONNECT request");
+        assert_eq!(
+            t,
+            ConnectTarget {
+                host: echo.ip().to_string(),
+                port: echo.port(),
+            },
+            "CONNECT 目标 = relay URL 的 host:port"
+        );
+        ws.send(Message::text("ping-via-socks5")).await.unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("echo 未超时")
+            .expect("流未结束")
+            .expect("无 WS 协议错误");
+        assert_eq!(echoed.into_text().unwrap(), "ping-via-socks5");
+    }
+
+    /// SOCKS5 代理不可达（v1.53 错误路径）：connect_via_socks5 即时 Err（文案
+    /// 点名 SOCKS5 与代理地址）→ run 循环按既有指数退避持续重连（不退出、不
+    /// panic——与 relay 不可达同一表现形态），shutdown 可打断退避等待退出。
+    #[tokio::test]
+    async fn socks5_unreachable_goes_through_existing_backoff() {
+        let relay_url = "ws://127.0.0.1:1/gateway";
+        let err = connect_via_socks5("127.0.0.1:1", relay_url, build_request(relay_url).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("SOCKS5 建连失败"),
+            "错误文案点名 SOCKS5：{err}"
+        );
+
+        // run 层：建连 Err → 既有退避重连。400ms 覆盖「首个建连失败（即时
+        // ECONNREFUSED）+ 1s 退避的前段」——run 必须仍存活；cancel 后退避
+        // sleep 被 select 打断、及时退出（停机通路不拖住）。
+        let (inbound_tx, _inbound_rx) = mpsc::channel::<InboundMessage>(8);
+        let (sync_tx, _sync_rx) = mpsc::channel::<SyncRequest>(8);
+        let (workspace_tx, _workspace_rx) = mpsc::channel::<InboundAction>(8);
+        let (media_tx, _media_rx) = mpsc::channel::<InboundAction>(8);
+        let (history_tx, _history_rx) = mpsc::channel::<InboundAction>(8);
+        let (asr_tx, _asr_rx) = mpsc::channel::<InboundAction>(8);
+        let (_outbound_tx_for_client, outbound_rx) = mpsc::channel::<String>(8);
+        let online = Arc::new(AtomicBool::new(false));
+        let client = WebClient {
+            relay_url: relay_url.into(),
+            socks5_proxy: Some("127.0.0.1:1".into()),
+            credential: GatewayCredential::Token("t".into()),
+            machine_id: "test-mac".into(),
+            default_session: "default".into(),
+            online: online.clone(),
+            e2e: None,
+            inbound_tx,
+            sync_tx,
+            workspace_tx,
+            media_tx,
+            history_tx,
+            asr_tx,
+            peer_state: Arc::new(std::sync::Mutex::new(None)),
+            outbound_tx: _outbound_tx_for_client,
+        };
+        let (_push_tx, push_rx) = mpsc::channel::<PushEvent>(8);
+        let token = CancellationToken::new();
+        let handle = tokio::spawn(client.run(
+            outbound_rx,
+            push_rx,
+            Arc::new(tokio::sync::Notify::new()),
+            token.clone(),
+        ));
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(!handle.is_finished(), "建连失败须进退避重连，run 不得退出");
+        assert!(!online.load(Ordering::Relaxed), "未建连成功，在线标志恒灭");
+        token.cancel();
+        let joined = tokio::time::timeout(Duration::from_secs(2), handle).await;
+        assert!(joined.is_ok(), "cancel 须及时打断退避等待并退出");
     }
 }

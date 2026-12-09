@@ -2,6 +2,17 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.53.0] — 2026-12-09
+
+> 网关出站 WS 支持 SOCKS5 代理（`web_socks5_proxy`）——DPI RST 场景的「产品化正解」（HANDOFF 遗留项落地），替代手动 ssh 隧道；顺带 gemini ACP 护栏 `-y` 别名收紧。
+
+### Added
+- **网关出站 WS 支持 SOCKS5 代理**（crates/web + config）：`web_socks5_proxy = "host:port"`（RFC1928 no-auth）配置时，出站 WS 经 SOCKS5 CONNECT 隧道建连——`Socks5Stream` 建隧道（relay 域名由代理侧解析，本地不发起直连 TCP），TLS + WS 握手经 `client_async_tls` 在隧道流上完成；**未配置走 connect_async 直连原路径，字节级不变（既有用户零感知）**。实现：`WsStream` 泛化为 `Either<Direct, Proxied>`（futures-util 对 Either 的 Stream/Sink 组合 impl 使 5 处收发签名与循环零改动）；建连失败走既有指数退避重连（代理故障表现与 relay 不可达一致）；config load 期校验形态（缺端口/端口非法/带凭据段→启动期报错点名 `web_socks5_proxy`——诚实于 no-auth 实现面）；测试内 RFC1928 no-auth mock server（CONNECT 隧道字节转发）+ WS 帧经代理回环 + 不可达代理进退避断言；tokio-socks 0.5.3（纯 Rust 无 C 依赖，audit/deny 闸门兜底）
+- **真机人工清单（5 步）**：①确认未配代理时一切如旧 ②config 加 `web_socks5_proxy` 重启，日志见「经 SOCKS5 代理连接 relay」+「relay 已连接」③代理侧确认 CONNECT 目标=relay host:port 且无直连 TCP ④驾驶舱正常收发（含图/审批卡），wss 时 TLS 握手在隧道上完成 ⑤断代理确认指数退避重连、恢复后自动回连
+
+### Fixed
+- **gemini ACP 护栏 `-y` 别名收紧**：gemini-cli 的 `-y` 是 `--yolo` 短别名（全自动放权）——`acp_command` 护栏新增 gemini 上下文判定（plain 首 token / JSON spec command 首 token 精确等于 "gemini"），gemini 上下文的 `-y` 同拦；npx/bunx/env 前导与其余 agent 的 `-y` 良性放行，`-ya`/`-y=…` 精确口径不拦；已知漏报 `npx gemini --acp -y` 注释接受（需完整 shell 语义，与 SECURITY.md env 边界同性质）
+
 ## [1.52.2] — 2026-12-09
 
 > `v1.52.1` 收尾补丁：读循环退出后显式释放 stdout 读端 fd + 加固 macOS CI 时序回归测试，补齐 Linux + macOS 全平台绿灯产物。

@@ -7,7 +7,7 @@ exclude = ["fuzz"]  # cargo-fuzz 独立 crate（需 nightly，E-7）
 members = ["crates/store", "crates/core", "crates/claude", "crates/codex", "crates/gemini", "crates/ilink", "crates/wecom", "crates/feishu", "crates/relay", "crates/web", "crates/localterm"]
 
 [workspace.package]
-version = "1.52.2"
+version = "1.53.0"
 edition = "2021"
 rust-version = "1.100"
 license = "MIT"
@@ -76,6 +76,10 @@ rpassword = "7"
 # 格式指标（registry/text encoding），关掉 protobuf 导出器特性即可移除该依赖。
 prometheus = { version = "0.13", default-features = false }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+# web 平台出站 SOCKS5 代理（v1.53 切片）：config web_socks5_proxy 配置时，网关
+# 出站 WS 经 SOCKS5 隧道建连（RFC1928 no-auth，connect 后原样字节转发）。
+# 纯 Rust 无 C 依赖；未配置 = 零引用（直连路径字节级不变）。
+tokio-socks = "0.5"
 axum = "0.8"
 # Web 驾驶舱（M1）：crates/relay 内嵌 SPA 静态资源（rust-embed）
 rust-embed = "8"

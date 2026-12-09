@@ -1781,11 +1781,14 @@ impl WebPlatform {
     /// 时泵回 asr_unconfigured；测试传 `AsrContext::default()`）；
     /// `approval_timeout_secs` 为 v1.37 审批超时预算（秒，= config
     /// `permission_ask_timeout_secs`——approval_request 帧 timeoutSecs 数据源）。
+    /// `socks5_proxy` 为 v1.53 出站 SOCKS5 代理地址（= config
+    /// `web_socks5_proxy`，load 期已校验 `host:port` 形态；None = 直连，
+    /// 建连分流见 client.rs）。
     ///
     /// E2E 密钥（v1.4）锚定 `<imagent_home>/web-e2e-key`（main 不感知——
     /// E2E 是内容保密增强，装配失败不阻断网关启动，仅降级明文 + warn；
     /// 测试经 [`Self::new_with_e2e`] 注入临时路径）。
-    #[allow(clippy::too_many_arguments)] // 参数已达 10——v1.40 注入 asr（先例 new_with_e2e）
+    #[allow(clippy::too_many_arguments)] // 参数已达 11——v1.40 注入 asr、v1.53 注入 socks5_proxy（先例 new_with_e2e）
     pub fn new(
         relay_url: String,
         credential: GatewayCredential,
@@ -1797,6 +1800,7 @@ impl WebPlatform {
         backends: Vec<String>,
         asr: AsrContext,
         approval_timeout_secs: u64,
+        socks5_proxy: Option<String>,
     ) -> Self {
         let e2e_key = imagent_core::paths::imagent_home().join("web-e2e-key");
         Self::new_with_e2e(
@@ -1811,12 +1815,13 @@ impl WebPlatform {
             backends,
             asr,
             approval_timeout_secs,
+            socks5_proxy,
         )
     }
 
     /// [`Self::new`] 的全参形态（E2E 密钥路径可注入——集成测试用临时目录，
     /// 不落真实 `~/.imagent`）。
-    #[allow(clippy::too_many_arguments)] // 参数已达 11——v1.40 注入 asr（历史演化提醒）
+    #[allow(clippy::too_many_arguments)] // 参数已达 12——v1.40 注入 asr、v1.53 注入 socks5_proxy（历史演化提醒）
     pub fn new_with_e2e(
         relay_url: String,
         credential: GatewayCredential,
@@ -1829,6 +1834,7 @@ impl WebPlatform {
         backends: Vec<String>,
         asr: AsrContext,
         approval_timeout_secs: u64,
+        socks5_proxy: Option<String>,
     ) -> Self {
         let (inbound_tx, inbound_rx) = mpsc::channel::<InboundMessage>(INBOUND_CHANNEL_CAPACITY);
         let (outbound_tx, outbound_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
@@ -1880,6 +1886,9 @@ impl WebPlatform {
         // 也留一份给 client（v1.44：ack / gateway_info 自发帧入队）。
         let client = WebClient {
             relay_url: relay_url.clone(),
+            // v1.53 出站 SOCKS5 代理（None = 直连原路径）——启动期装配值，
+            // 重连沿用（config 改动需重启）。
+            socks5_proxy,
             credential,
             machine_id: machine_id.clone(),
             default_session,
@@ -2604,6 +2613,7 @@ mod tests {
             Vec::new(),            // 空名单 → 快照 backends 段整段缺席（既有测试零感知）
             AsrContext::default(), // 未配置 → 快照 asr 段整段缺席（既有测试零感知）
             300,                   // 审批超时预算（timeoutSecs 断言数据源）
+            None,                  // v1.53 未配 SOCKS5 代理 → 直连（既有测试零感知）
         )
     }
 
