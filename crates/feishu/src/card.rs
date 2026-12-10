@@ -8,7 +8,8 @@
 
 use imagent_core::render::{tool_card_line, tool_summary};
 use imagent_core::{
-    CardButton, CardButtonStyle, CardPhase, CardTerminal, ConfigFormField, OutboundCard, ToolCall,
+    BackgroundTaskIssue, CardButton, CardButtonStyle, CardPhase, CardTerminal, ConfigFormField,
+    OutboundCard, ToolCall,
 };
 
 /// 邮箱掩码（lcab mask-email 同款）：飞书租户消息审计对含裸邮箱的出站内容回
@@ -280,9 +281,30 @@ pub(crate) fn format_run_len(secs: u64) -> String {
     }
 }
 
+/// v1.55：bg mark 的人话短语（五变体穷举 match——加变体即编译错，逼着同步
+/// 文案）。与 /status 的 `bg_issue_text`（core dispatch/commands/misc.rs）词表
+/// 逐字对齐——跨 crate 不能复用 core 私有 fn，本地实现，漂移即双端口径分裂；
+/// 机器变体名（variant_name）不加进卡面，排查走 /status 与 metrics label。
+fn bg_issue_text(issue: BackgroundTaskIssue) -> &'static str {
+    match issue {
+        BackgroundTaskIssue::UnconfirmedTimeout => "后台启动未确认（等待权威快照超时）",
+        BackgroundTaskIssue::ExitedWhileUnconfirmed => "后台启动未确认时进程已退出",
+        BackgroundTaskIssue::ExitedWhileActive => "后台任务仍在跑时进程已退出",
+        BackgroundTaskIssue::PostZeroTimeout => "后台收尾超时（未等到最后一轮通知）",
+        BackgroundTaskIssue::PostZeroAbnormalExit => "后台收尾期间进程异常退出",
+    }
+}
+
 /// Wave B-3：成功终态 footer：`✅ 已完成 · 30m · $0.012`（无 usage 省成本段）。
 /// `run_secs` 为 CardSession 终态写入的**全量**秒数（非 Running 期的 10s 量化）。
-pub(crate) fn terminal_done_footer(run_secs: u64, usage_display: Option<&str>) -> String {
+/// v1.55：`bg` 为后台子任务未完成标记（bg issue 存在 ⟺ 终态必为 Done，故只有
+/// 成功 footer 需要该段）——末尾追加 `🌙 {人话短语}` 段（ Error/已中断 终态
+/// 不可能携带 bg mark，[`terminal_footer`] 不收此参）。
+pub(crate) fn terminal_done_footer(
+    run_secs: u64,
+    usage_display: Option<&str>,
+    bg: Option<BackgroundTaskIssue>,
+) -> String {
     let mut out = format!("✅ 已完成 · {}", format_run_len(run_secs));
     if let Some(u) = usage_display {
         out.push_str(&format!(" · {u}"));
@@ -291,6 +313,9 @@ pub(crate) fn terminal_done_footer(run_secs: u64, usage_display: Option<&str>) -
     use chrono::Timelike;
     let now = chrono::Local::now();
     out.push_str(&format!(" · {:02}:{:02}", now.hour(), now.minute()));
+    if let Some(issue) = bg {
+        out.push_str(&format!(" · 🌙 {}", bg_issue_text(issue)));
+    }
     out
 }
 
@@ -369,7 +394,11 @@ pub fn render_card(card: &OutboundCard, conv_id: &str, sender: Option<&str>) -> 
             None,
         ),
         CardTerminal::Done => (
-            terminal_done_footer(card.run_secs, card.usage_display.as_deref()),
+            terminal_done_footer(
+                card.run_secs,
+                card.usage_display.as_deref(),
+                card.background_incomplete,
+            ),
             false,
             None,
         ),
@@ -2099,6 +2128,7 @@ mod tests {
             queued_hint: None,
             run_secs: 0,
             usage_display: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
         }
     }
@@ -2113,6 +2143,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
             usage_display: None,
             run_secs: 0,
@@ -2143,6 +2174,7 @@ mod tests {
                 thoughts: Vec::new(),
                 todos: Vec::new(),
                 queued_hint: None,
+                background_incomplete: None,
                 terminal: CardTerminal::Running,
                 usage_display: None,
                 run_secs: 0,
@@ -2164,6 +2196,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 0,
@@ -2194,6 +2227,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 0,
@@ -2213,6 +2247,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
             usage_display: None,
             run_secs: 0,
@@ -2232,6 +2267,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Error("boom".into()),
             usage_display: None,
             run_secs: 0,
@@ -2483,6 +2519,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
             usage_display: None,
             run_secs: 0,
@@ -2501,6 +2538,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 1,
@@ -2542,6 +2580,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: Some("📥 排队 1 条".into()),
+            background_incomplete: None,
             terminal: CardTerminal::Running,
             usage_display: None,
             run_secs: 0,
@@ -2706,6 +2745,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
             usage_display: None,
             run_secs: 0,
@@ -2720,6 +2760,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 0,
@@ -2954,6 +2995,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 0,
@@ -3173,6 +3215,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
             usage_display: None,
             run_secs: 0,
@@ -3197,6 +3240,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal,
             usage_display: None,
             run_secs: 0,
@@ -3560,6 +3604,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 10,
@@ -3573,14 +3618,14 @@ mod tests {
     /// 无 usage 省成本段；时长格式化分档。
     #[test]
     fn terminal_done_footer_carries_run_len() {
-        let f = terminal_done_footer(1800, Some("$0.012"));
+        let f = terminal_done_footer(1800, Some("$0.012"), None);
         assert!(f.starts_with("✅ 已完成 · 30m · $0.012 · "), "footer: {f}");
         assert!(
             f.ends_with('m') || f.chars().rev().take(1).all(|c| c.is_ascii_digit()),
             "尾随 HH:MM: {f}"
         );
-        assert!(terminal_done_footer(42, None).starts_with("✅ 已完成 · 42s · "));
-        assert!(terminal_done_footer(0, None).starts_with("✅ 已完成 · 0s · "));
+        assert!(terminal_done_footer(42, None, None).starts_with("✅ 已完成 · 42s · "));
+        assert!(terminal_done_footer(0, None, None).starts_with("✅ 已完成 · 0s · "));
         assert_eq!(format_run_len(750), "12m");
         assert_eq!(format_run_len(3661), "1h01m");
         assert_eq!(format_run_len(90000), "1d1h");
@@ -3593,12 +3638,79 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: Some("$0.5".into()),
             run_secs: 1800,
         };
         let json = render_card(&card, "feishu:ou_t", None);
         assert!(json.contains("✅ 已完成 · 30m · $0.5 · "), "footer: {json}");
+    }
+
+    /// v1.55：bg mark 终态段——Done 卡带 background_incomplete 时 footer 末尾
+    /// 追加 `🌙 {人话短语}`（五变体穷举，与 /status 的 bg_issue_text 词表对齐）；
+    /// 无 mark 的 footer 不含 🌙；Running 态即便误带字段也不渲染（终态专属）。
+    #[test]
+    fn done_footer_carries_bg_mark() {
+        let phrase = "后台收尾超时（未等到最后一轮通知）";
+        assert_eq!(
+            bg_issue_text(BackgroundTaskIssue::PostZeroTimeout),
+            phrase,
+            "与 /status 的 bg_issue_text 词表逐字对齐"
+        );
+        // 五变体穷举：短语均以「后台」开头（🌙 段自解释）。
+        for issue in [
+            BackgroundTaskIssue::UnconfirmedTimeout,
+            BackgroundTaskIssue::ExitedWhileUnconfirmed,
+            BackgroundTaskIssue::ExitedWhileActive,
+            BackgroundTaskIssue::PostZeroTimeout,
+            BackgroundTaskIssue::PostZeroAbnormalExit,
+        ] {
+            assert!(
+                bg_issue_text(issue).starts_with("后台"),
+                "{issue:?} → {}",
+                bg_issue_text(issue)
+            );
+        }
+        // footer 直接渲染：带 mark 追加 🌙 段，无 mark 不含。
+        let with = terminal_done_footer(30, None, Some(BackgroundTaskIssue::ExitedWhileActive));
+        assert!(
+            with.contains("🌙 后台任务仍在跑时进程已退出"),
+            "footer: {with}"
+        );
+        assert!(!terminal_done_footer(30, None, None).contains("🌙"));
+        // 整卡渲染（降级路径 render_card）：带 mark 的 Done 卡含 🌙 段。
+        let card = OutboundCard {
+            task_digest: None,
+            text: "结论".into(),
+            tool_calls: vec![],
+            phase: CardPhase::Outputting,
+            thoughts: Vec::new(),
+            todos: Vec::new(),
+            queued_hint: None,
+            background_incomplete: Some(BackgroundTaskIssue::PostZeroTimeout),
+            terminal: CardTerminal::Done,
+            usage_display: None,
+            run_secs: 30,
+        };
+        let json = render_card(&card, "feishu:ou_t", None);
+        assert!(json.contains("🌙"), "终态 footer 带 🌙 段: {json}");
+        assert!(json.contains(phrase), "人话短语上卡: {json}");
+        // 无 mark 的同款卡不含 🌙。
+        let plain = OutboundCard {
+            background_incomplete: None,
+            ..card.clone()
+        };
+        assert!(!render_card(&plain, "feishu:ou_t", None).contains("🌙"));
+        // Running 卡（防御性）：字段即使误置位也不渲染进 footer。
+        let running = OutboundCard {
+            terminal: CardTerminal::Running,
+            ..card
+        };
+        assert!(
+            !render_card(&running, "feishu:ou_t", None).contains("🌙"),
+            "Running footer 无终态段"
+        );
     }
 
     /// Wave B-11：失败终态卡补「🩺 自检」按钮——value 编码 /doctor 命令（回调
@@ -3857,6 +3969,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 0,
@@ -3883,6 +3996,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 0,
@@ -3907,6 +4021,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
             usage_display: None,
             run_secs: 0,
@@ -3944,6 +4059,7 @@ mod tests {
             thoughts: Vec::new(),
             todos: Vec::new(),
             queued_hint: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
             usage_display: None,
             run_secs: 0,

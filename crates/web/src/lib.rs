@@ -209,8 +209,8 @@ use imagent_core::peer::health::PeerChannelHealth;
 use imagent_core::peer::{WindowInfo, WindowStatus};
 use imagent_core::question::{encode_answer_text, parse_answer_entries, Question};
 use imagent_core::{
-    CardPhase, CardTerminal, ConvId, CoreError, InboundMessage, MediaRef, OutboundCard, ReplyHint,
-    Result, TodoStatus, UserId,
+    BackgroundTaskIssue, CardPhase, CardTerminal, ConvId, CoreError, InboundMessage, MediaRef,
+    OutboundCard, ReplyHint, Result, TodoStatus, UserId,
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -444,6 +444,14 @@ pub struct CardPayload {
     pub usage_display: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_digest: Option<String>,
+    /// v1.55 加性可选段（照 windows 帧 `backgroundTask` 先例）：本轮 run 的后台
+    /// 子任务未完成判定，serde 输出 snake_case 变体名（与 backgroundTask.state /
+    /// metrics label 词表逐字一致）。与 `backgroundTask` 的语义差：windows 帧
+    /// 是**进程级**最近一次判定断面（全局单槽，旧值跨 run 复用），本字段是
+    /// **本轮 run** 的精确判定（每轮独立、随卡免截断）。SPA 徽标消费可选后补
+    /// （本轮只透传数据面；缺段 = 本轮无后台告警，旧帧兼容）。
+    #[serde(rename = "backgroundIssue", skip_serializing_if = "Option::is_none")]
+    pub background_incomplete: Option<BackgroundTaskIssue>,
     /// running | done | error。
     pub terminal: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -504,6 +512,7 @@ impl CardPayload {
             run_secs: card.run_secs,
             usage_display: card.usage_display.clone(),
             task_digest: card.task_digest.clone(),
+            background_incomplete: card.background_incomplete,
             terminal: terminal_str(&card.terminal),
             error: match &card.terminal {
                 CardTerminal::Error(e) => Some(e.clone()),
@@ -3793,6 +3802,7 @@ mod tests {
             run_secs: 42,
             usage_display: Some("$0.012".into()),
             task_digest: Some("列出目录".into()),
+            background_incomplete: None,
             terminal,
         }
     }
@@ -3957,6 +3967,36 @@ mod tests {
             ),
             "缺 diff 不应序列化字段（非 null）: {json}"
         );
+    }
+
+    /// v1.55 backgroundIssue 加性可选段：带/缺两形态字节级（照 windows 帧
+    /// backgroundTask 先例——snake_case 变体名与 state 词表逐字一致；skip_
+    /// serializing_if 生效即缺省形态字节与 v1.54 一致，旧 SPA 兼容）。
+    #[test]
+    fn card_payload_background_issue_bytes() {
+        let mut card = sample_card("后台告警", CardTerminal::Done);
+        card.background_incomplete = Some(BackgroundTaskIssue::PostZeroTimeout);
+        let payload = CardPayload::from_card(&card);
+        assert_eq!(
+            payload.background_incomplete,
+            Some(BackgroundTaskIssue::PostZeroTimeout),
+            "from_card 透传"
+        );
+        let json =
+            encode_card_frame("home-mac", "card", "web:work", "web-card-1", &payload).unwrap();
+        // 键名 camelCase（照 backgroundTask 先例），值 snake_case 变体名。
+        assert!(
+            json.contains(r#""backgroundIssue":"post_zero_timeout""#),
+            "带段形态: {json}"
+        );
+
+        // 缺段（None → 键缺席，缺省形态与 v1.54 帧字节一致）。
+        let card = sample_card("无后台告警", CardTerminal::Done);
+        let payload = CardPayload::from_card(&card);
+        assert_eq!(payload.background_incomplete, None);
+        let json =
+            encode_card_frame("home-mac", "card", "web:work", "web-card-1", &payload).unwrap();
+        assert!(!json.contains("backgroundIssue"), "缺段形态: {json}");
     }
 
     #[test]

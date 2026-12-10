@@ -324,6 +324,7 @@ fn sample_card(text: &str, terminal: CardTerminal) -> OutboundCard {
         run_secs: 3,
         usage_display: None,
         task_digest: Some("测试任务".into()),
+        background_incomplete: None,
         terminal,
     }
 }

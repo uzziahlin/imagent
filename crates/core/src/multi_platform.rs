@@ -875,6 +875,7 @@ mod tests {
             run_secs: 1,
             usage_display: None,
             task_digest: None,
+            background_incomplete: None,
             terminal: CardTerminal::Running,
         }
     }

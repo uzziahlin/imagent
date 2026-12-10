@@ -736,6 +736,7 @@ impl FeishuPlatform {
                     None => crate::card::terminal_done_footer(
                         card.run_secs,
                         card.usage_display.as_deref(),
+                        card.background_incomplete,
                     ),
                 };
                 self.patch_footer_if_changed(token, card_id, &footer).await;
@@ -3233,6 +3234,7 @@ mod tests {
             queued_hint: None,
             run_secs: 1,
             usage_display: None,
+            background_incomplete: None,
             terminal: CardTerminal::Done,
         }
     }

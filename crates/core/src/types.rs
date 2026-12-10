@@ -492,6 +492,15 @@ pub struct OutboundCard {
     /// 「🧠 处理中：…」与卡片 summary 用，聊天列表/回到旧卡时可辨认任务。
     /// None = 未知（合成消息等）。
     pub task_digest: Option<String>,
+    /// v1.55：后台子任务未完成标记（与 [`RunOutcome::background_incomplete`]
+    /// 同源）。不变式：bg issue 存在 ⟺ outcome.terminal=true ⟹ 卡片必为
+    /// [`CardTerminal::Done`]（round.rs finalize 收敛），Running 态恒 None。
+    /// 终态结构化标识的消费面：feishu footer 的 🌙 段（managed Done 分支 +
+    /// 降级整卡路径）、web `CardPayload.backgroundIssue`（SPA 徽标可选后补）。
+    /// 与正文尾部的 ⚠️ 文本行是同一事实的补充通道：文本行埋在正文里（R8 头尾
+    /// 窗保尾可见），结构化段把判定钉在终态 footer / 帧数据上，一眼可辨且不
+    /// 依赖正文形态。
+    pub background_incomplete: Option<BackgroundTaskIssue>,
     /// 卡片终态。
     pub terminal: CardTerminal,
 }

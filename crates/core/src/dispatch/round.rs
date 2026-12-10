@@ -1199,6 +1199,10 @@ impl Dispatcher {
             };
             // 成本摘要（成功终态 footer 展示 `✅ 已完成 · $0.012`）。
             c.set_usage_display(outcome.usage.as_ref().map(|u| u.display()));
+            // v1.55：后台未完成标记——bg issue 存在 ⟺ terminal=true ⟹ Done 卡，
+            // 结构化终态标识（feishu footer 🌙 段 / web backgroundIssue），与正文
+            // 尾部 ⚠️ 文本行互补（文本行埋在正文里，footer 一眼可辨）。
+            c.mark_bg_incomplete(outcome.background_incomplete);
             c.finalize(Some(reply.as_str()), &tool_calls, terminal)
                 .await;
         } else if !reply.is_empty() {

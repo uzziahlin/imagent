@@ -2162,7 +2162,7 @@ dependencies = [
 
 [[package]]
 name = "imagent"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-claude"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2212,7 +2212,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-codex"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-core"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-feishu"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-gemini"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2281,7 +2281,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-ilink"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "aes 0.9.4",
  "async-trait",
@@ -2306,7 +2306,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-localterm"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-relay"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "axum",
  "ed25519-dalek",
@@ -2346,7 +2346,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-store"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.23.1",
@@ -2364,7 +2364,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-web"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2392,7 +2392,7 @@ dependencies = [
 
 [[package]]
 name = "imagent-wecom"
-version = "1.54.0"
+version = "1.55.0"
 dependencies = [
  "async-trait",
  "futures",

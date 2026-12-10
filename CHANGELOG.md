@@ -2,6 +2,18 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.55.0] — 2026-12-10
+
+> bg 消费面批 3：飞书卡片终态 mark——后台任务未完成告警从正文尾部文本行升级为卡片结构化终态区标识（`✅ 已完成 · 30m · $0.012 · 14:23 · 🌙 后台收尾超时…`），三端出口（metrics//status/SPA）之外补齐 IM 卡片面。
+
+### Added
+- **飞书卡片终态 footer 追加 `🌙 {人话短语}` 段**：managed 真流式 Done 分支与降级整卡路径两路同源（同一 `terminal_done_footer`）；五变体人话短语穷举（词表与 /status bg_issue_text 逐字对齐，加变体即编译错）；**最小卡兜底缺 mark 可接受**（正文告警经 P5-11 纯文本兜底不丢，R8 截断头尾窗保尾——结构化 mark 是动机为鲁棒性与一眼可见性，非文本行会丢）
+- **数据通路**（Platform trait 零改动）：`OutboundCard` 加性可选字段 `background_incomplete`（全部 30 处构造点补齐）→ `CardState.mark_bg_incomplete()`（**不扩 finalize 签名**——16 处调用点 11 处测试，round.rs finalize 前与 set_usage_display 同款时序写入）
+- **web `CardPayload` 加性可选透传 `backgroundIssue`**（skip_serializing_if None，键名 camelCase 照 windows 帧 backgroundTask 先例；**语义差注记**：SPA 徽标是进程级最近值断面，卡片 mark 是 per-run 精确值——SPA 渲染消费可选后补）
+- 边界不变式：bg issue 存在 ⟺ 终态必为 Done——Error/已中断 footer 不收此参（恒 None 为死代码噪音，已文档注明）；wecom/ilink 无卡片位零影响
+- 测试：mark 随终态透出/无 mark 恒 None/footer 带与不带段/CardPayload 两形态字节级（+4 用例，workspace 1599 绿）
+
+
 ## [1.54.0] — 2026-12-10
 
 > 后台任务判定消费面收敛（批 1+2）：v1.52.1 的 bg 三态信号从纯文本流出升级为三端结构化出口——metrics 分桶计数（运维看增速）、/status 人话行（会话内可见）、windows 帧 backgroundTask 段 + 驾驶舱告警徽标（看板显式化）。

@@ -27,7 +27,10 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 
 use crate::platform::Platform;
-use crate::types::{CardPhase, CardTerminal, ConvId, OutboundCard, ReplyHint, TodoItem, ToolCall};
+use crate::types::{
+    BackgroundTaskIssue, CardPhase, CardTerminal, ConvId, OutboundCard, ReplyHint, TodoItem,
+    ToolCall,
+};
 use imagent_store::Store;
 
 /// 卡片 patch 节流间隔。飞书交互卡片更新有频率限制，500ms 平衡流畅与限流。
@@ -140,6 +143,10 @@ struct CardState {
     /// 本轮成本摘要（`UsageStats.display()`）——run 结束时由 round 写入，终态
     /// footer 追加展示（`✅ 已完成 · $0.012`）；None = backend 未产出 usage。
     usage_display: Option<String>,
+    /// v1.55：后台子任务未完成标记——finalize 前由 round 写入（与
+    /// usage_display 同款单写点），随终态 OutboundCard 透出（feishu footer 🌙
+    /// 段 / web `backgroundIssue`）。None = 本轮无后台告警。
+    background_incomplete: Option<BackgroundTaskIssue>,
     /// 事件代数：消费方每次状态更新 +1。gen ≠ flushed_gen 即有待上卡状态。
     gen: u64,
     /// patcher 已 flush 的代数。
@@ -197,6 +204,7 @@ impl CardSession {
             last_create_fail: None,
             started: Instant::now(),
             usage_display: None,
+            background_incomplete: None,
             gen: 0,
             flushed_gen: 0,
             final_pending: None,
@@ -235,6 +243,13 @@ impl CardSession {
     /// 仅为语义完备）。
     pub(crate) fn set_usage_display(&self, usage: Option<String>) {
         self.touch(|s| s.usage_display = usage);
+    }
+
+    /// v1.55：后台子任务未完成标记（feishu 终态 footer 的 🌙 段 / web
+    /// `backgroundIssue`）。finalize 前由 round 写入（与 set_usage_display
+    /// 同款时序）；不扩 finalize 签名——16 处调用点里 11 处是测试，扩参纯噪音。
+    pub(crate) fn mark_bg_incomplete(&self, issue: Option<BackgroundTaskIssue>) {
+        self.touch(|s| s.background_incomplete = issue);
     }
 
     /// 请求发出初始卡片（若尚未发）。真机校准 UX：agent 首 chunk 前有数秒到
@@ -582,6 +597,7 @@ async fn dispatch_patch(env: &PatchEnv, state: &Mutex<CardState>, terminal: Card
                 s.started.elapsed().as_secs()
             },
             usage_display: s.usage_display.clone(),
+            background_incomplete: s.background_incomplete,
             terminal: terminal.clone(),
         };
         (card, s.msg_id.clone())
@@ -744,6 +760,7 @@ pub async fn sweep_live_cards(store: &Store, platform: &dyn Platform) {
             queued_hint: None,
             run_secs: 0,
             usage_display: None,
+            background_incomplete: None,
             terminal: CardTerminal::Error("进程重启中断".into()),
         };
         let conv = ConvId(row.conv_id.clone());
@@ -1335,6 +1352,132 @@ mod tests {
         assert!(
             !seen.contains(&("done".to_string(), 0)),
             "终态不应清零: {seen:?}"
+        );
+        rm_db(&db);
+    }
+
+    /// bg mark 测试用最小 mock：send_card/update_card 恒成功，记录每帧的
+    /// (terminal 名, background_incomplete)。
+    struct BgMarkPlatform {
+        seen: StdMutex<Vec<(String, Option<BackgroundTaskIssue>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Platform for BgMarkPlatform {
+        async fn recv(&self) -> Result<crate::types::InboundMessage> {
+            Err(CoreError::Platform("mock-bg", "无入站".into()))
+        }
+        async fn send_text(&self, _conv: &ConvId, _text: &str, _hint: &ReplyHint) -> Result<()> {
+            Ok(())
+        }
+        async fn send_media(
+            &self,
+            _conv: &ConvId,
+            _media: &crate::types::MediaRef,
+            _hint: &ReplyHint,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn name(&self) -> &'static str {
+            "mock-bg"
+        }
+        fn supports_streaming_card(&self, _conv: &ConvId) -> bool {
+            true
+        }
+        async fn send_card(
+            &self,
+            _conv: &ConvId,
+            card: &OutboundCard,
+            _hint: &ReplyHint,
+        ) -> Result<Option<String>> {
+            let terminal = match card.terminal {
+                CardTerminal::Running => "running",
+                CardTerminal::Done => "done",
+                CardTerminal::Error(_) => "error",
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push((terminal.to_string(), card.background_incomplete));
+            Ok(Some("card:bg123".into()))
+        }
+        async fn update_card(
+            &self,
+            _conv: &ConvId,
+            _message_id: &str,
+            card: &OutboundCard,
+            _hint: &ReplyHint,
+        ) -> Result<()> {
+            let terminal = match card.terminal {
+                CardTerminal::Running => "running",
+                CardTerminal::Done => "done",
+                CardTerminal::Error(_) => "error",
+            };
+            self.seen
+                .lock()
+                .unwrap()
+                .push((terminal.to_string(), card.background_incomplete));
+            Ok(())
+        }
+    }
+
+    /// v1.55：mark_bg_incomplete 写入 → finalize 终态 OutboundCard 携带该字段
+    /// （feishu footer 🌙 段 / web backgroundIssue 的数据源）。round.rs 在
+    /// finalize 前调用（与 set_usage_display 同款时序），终态帧由 final_pending
+    /// 优先驱动，mark 必随终态透出。
+    #[tokio::test]
+    async fn terminal_card_carries_bg_mark() {
+        let (store, db) = tmp_store("bg-mark").await;
+        let plat = Arc::new(BgMarkPlatform {
+            seen: StdMutex::new(Vec::new()),
+        });
+        let conv = ConvId("c1".into());
+        let mut s = CardSession::new(
+            store.clone(),
+            conv.clone(),
+            plat.clone(),
+            ReplyHint::None,
+            Default::default(),
+        );
+        s.append_text("流式片段");
+        wait_until(|| async { store.list_live_cards().await.is_ok_and(|r| !r.is_empty()) }).await;
+        s.mark_bg_incomplete(Some(BackgroundTaskIssue::PostZeroTimeout));
+        s.finalize(Some("结论"), &[], CardTerminal::Done).await;
+        let seen = plat.seen.lock().unwrap().clone();
+        assert!(
+            seen.contains(&(
+                "done".to_string(),
+                Some(BackgroundTaskIssue::PostZeroTimeout)
+            )),
+            "终态帧应携带 bg mark: {seen:?}"
+        );
+        rm_db(&db);
+    }
+
+    /// v1.55：无 mark（本轮后台正常收尾 / 无后台任务）——Running 帧与终态帧的
+    /// background_incomplete 恒 None（缺段形态与 v1.54 帧一致）。
+    #[tokio::test]
+    async fn terminal_card_without_bg_mark_is_none() {
+        let (store, db) = tmp_store("bg-mark-none").await;
+        let plat = Arc::new(BgMarkPlatform {
+            seen: StdMutex::new(Vec::new()),
+        });
+        let conv = ConvId("c1".into());
+        let mut s = CardSession::new(
+            store.clone(),
+            conv.clone(),
+            plat.clone(),
+            ReplyHint::None,
+            Default::default(),
+        );
+        s.append_text("流式片段");
+        wait_until(|| async { store.list_live_cards().await.is_ok_and(|r| !r.is_empty()) }).await;
+        s.finalize(Some("完成"), &[], CardTerminal::Done).await;
+        let seen = plat.seen.lock().unwrap().clone();
+        assert!(!seen.is_empty(), "至少一帧（首帧 Running + 终态）");
+        assert!(
+            seen.iter().all(|(_, bg)| bg.is_none()),
+            "无 mark 恒 None: {seen:?}"
         );
         rm_db(&db);
     }
