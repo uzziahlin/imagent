@@ -2045,9 +2045,28 @@ impl Dispatcher {
                 return;
             }
         };
+        // v1.56：委托维度——副轮不落 run_stats（无存储面），透出 delegate_*
+        // metrics 的运行期累计（口径与 /metrics 一致）；从未调用过委托则不
+        // 输出（防 0 值噪音）。放在「暂无运行记录」早退分支也透出——委托
+        // 维度的唯一出口，副轮记录永远不进本表。
+        let delegate_line = {
+            let calls = METRICS.delegate_calls.get();
+            if calls > 0 {
+                format!(
+                    "\n- 🤝 委托（运行期）：{calls} 次副轮 · 失败 {}",
+                    METRICS.delegate_errors.get()
+                )
+            } else {
+                String::new()
+            }
+        };
         if rows.is_empty() {
-            self.reply(conv, &format!("📈 {label}暂无运行记录。"), hint)
-                .await;
+            self.reply(
+                conv,
+                &format!("📈 {label}暂无运行记录。{delegate_line}"),
+                hint,
+            )
+            .await;
             return;
         }
         // 聚合：全局与本会话两组（tokens 求和；cost 仅累加有值的行——无成本
@@ -2115,7 +2134,7 @@ impl Dispatcher {
             format!("\n- 👥 发起者 Top：\n{per_sender_line}")
         };
         let text = format!(
-            "📈 用量统计（{label}）\n- 🌍 全局：{g_runs} 轮 · 输入 {g_in} · 输出 {g_out} tokens\n- 💰 全局成本：{}\n- 💬 本会话：{m_runs} 轮 · 输入 {m_in} · 输出 {m_out} tokens\n- 💸 本会话成本：{}{sender_section}\n- 🛡️ 审批（近 7 天）：{appr_line}\n- 用法：/stats [today|7d|all]",
+            "📈 用量统计（{label}）\n- 🌍 全局：{g_runs} 轮 · 输入 {g_in} · 输出 {g_out} tokens\n- 💰 全局成本：{}\n- 💬 本会话：{m_runs} 轮 · 输入 {m_in} · 输出 {m_out} tokens\n- 💸 本会话成本：{}{sender_section}\n- 🛡️ 审批（近 7 天）：{appr_line}{delegate_line}\n- 用法：/stats [today|7d|all]",
             cost_line(g_cost),
             cost_line(m_cost),
         );
@@ -2128,7 +2147,7 @@ impl Dispatcher {
                 format!("\n**👥 发起者 Top**\n{per_sender_line}\n")
             };
             let table = format!(
-                "| 维度 | 轮数 | 输入 tokens | 输出 tokens | 成本 |\n|---|---|---|---|---|\n| 🌍 全局 | {g_runs} | {g_in} | {g_out} | {} |\n| 💬 本会话 | {m_runs} | {m_in} | {m_out} | {} |\n{sender_md}\n- 🛡️ 审批（近 7 天）：{appr_line}\n- 用法：/stats [today|7d|all]",
+                "| 维度 | 轮数 | 输入 tokens | 输出 tokens | 成本 |\n|---|---|---|---|---|\n| 🌍 全局 | {g_runs} | {g_in} | {g_out} | {} |\n| 💬 本会话 | {m_runs} | {m_in} | {m_out} | {} |\n{sender_md}\n- 🛡️ 审批（近 7 天）：{appr_line}{delegate_line}\n- 用法：/stats [today|7d|all]",
                 cost_line(g_cost),
                 cost_line(m_cost),
             );

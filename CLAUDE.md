@@ -17,7 +17,7 @@
 5. **`CHANGELOG.md`** —— 各版本交付明细（当前版本以此为准，勿凭记忆）。
 6. 长期决策与教训在 **engram 记忆库**，`project_id = "imagent"`（不是 "engram"）：`search_memory` / `architectural_decisions` / `recent_failures`。
 
-当前进度：P0–P10 全部交付，v1.45.x 系列迭代中（版本以 CHANGELOG 为准）。三平台（飞书为一等公民：CardKit 真流式卡片/审批按钮卡/云文档评论；wecom 长连接；ilink 实验性私聊）× 四后端（claude-cli/claude-acp/codex/gemini）+ webhook/cron 事件驱动。CI 双平台（ubuntu + macOS）跑 fmt/clippy/test/audit/deny（MSRV 门禁 2026-12-03 起 pin==MSRV==rust-version=1.100，check-only 独立 job 已并入 lint-and-test）；tag push 触发 CI 测试 + Release 前置测试 job（发布流程：打 `v*` tag → release.yml 构建 macOS arm64/x86_64 + Linux x86_64 产物并附 sha256 上传 GitHub Releases）。
+当前进度：P0–P10 全部交付，持续迭代中（版本以 CHANGELOG 为准，勿在此句维护版本号）。三平台（飞书为一等公民：CardKit 真流式卡片/审批按钮卡/云文档评论；wecom 长连接；ilink 实验性私聊）× 四后端（claude-cli/claude-acp/codex/gemini）+ webhook/cron 事件驱动。CI 双平台（ubuntu + macOS）跑 fmt/clippy/test/audit/deny（MSRV 门禁 2026-12-03 起 pin==MSRV==rust-version=1.100，check-only 独立 job 已并入 lint-and-test）；tag push 触发 CI 测试 + Release 前置测试 job（发布流程：打 `v*` tag → release.yml 构建 macOS arm64/x86_64 + Linux x86_64 产物并附 sha256 上传 GitHub Releases）。
 
 代码改动约定：`.rs` 生产代码需方案设计到位 + `cargo test --workspace` 验证 + commit 注明待 review（详见 `CONTRIBUTING.md`）。
 

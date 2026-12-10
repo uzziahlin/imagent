@@ -2,6 +2,21 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.56.0] — 2026-12-10
+
+> 委托编排消费面批 1（与 bg 批同构的缺口补齐）：副轮 usage/成本入账 + delegate 三指标 + /stats 委托行——委托 fan-out 的 token 与美元从成本面完全不可见变为可观测。顺车仓库卫生（文档三处刷新 + 20 条陈旧分支清扫）。
+
+### Added
+- **副轮 usage 入账**：`Ok(Ok(o))` 分支的 token_usage（input/output/cached）+ cost_usd 按 backend.name() 维度入账（主轮 record_run_usage 同款布点形态）——空输出的失败轮 token 已消耗照记
+- **metrics 三指标**：`imagent_delegate_calls_total` / `imagent_delegate_errors_total` / `imagent_delegate_duration_seconds`（bucket 对齐 backend_duration）；三态布点单点化——calls 于过闸启动 inc（**口径：errors/calls = 已启动副轮失败占比**，未配置名/闸关闭早退不计），errors 全函数唯一出口（对齐 card_patch_fail 纪律），duration 于收尾观察（超时路径如实入大桶——频发堆积本身是信号）
+- **/stats 委托运行期累计行**：副轮不落 run_stats 无存储面，走运行期累计（calls>0 才输出防 0 值噪音，「暂无运行记录」早退分支同透出——委托-only 实例的唯一可见出口）；三种分支形态集成测试覆盖
+- 取消传播缺口（/stop 后副轮最长可再烧 1h 预算）**留批 2**（DelegateApi trait 签名改动 + socket 路由取消语义，风险面不同不混批）
+
+### Changed
+- **文档三处刷新**：CLAUDE.md 进度句去版本化（防漂移）；ARCHITECTURE.md §8 可观测节从 v13 时代 4 组指标刷新为 27 项分族现状 + /health 实况（outbox_pending/webhook_listening/peerChannel 段）；HANDOFF.md 加【已归档 · 历史文档】标注（phase2 待办已全部消化，隧道路线已被 v1.53.0 SOCKS5 取代）
+- **本地 20 条陈旧分支清扫**（2 条零独有提交 + 18 条已被 main 依赖树超越的 2026-07~09 旧 dependabot bump，全部经 `git rev-list main..branch` 验证）；保留 worktree 占用 2 条与无远端备份的 fix/ci-rustfmt-components（4 独有提交保守保留）
+
+
 ## [1.55.0] — 2026-12-10
 
 > bg 消费面批 3：飞书卡片终态 mark——后台任务未完成告警从正文尾部文本行升级为卡片结构化终态区标识（`✅ 已完成 · 30m · $0.012 · 14:23 · 🌙 后台收尾超时…`），三端出口（metrics//status/SPA）之外补齐 IM 卡片面。

@@ -6625,6 +6625,50 @@ async fn stats_includes_approval_group() {
     drop_db(ctx.db).await;
 }
 
+/// v1.56：/stats 委托行——副轮无存储面，透出 delegate_* metrics 的运行期
+/// 累计（calls>0 才输出）。三个分支：无记录且无调用 → 原文案；有调用但
+/// 无主轮记录 → 早退文案附带委托行（委托维度唯一出口）；有主轮记录 →
+/// 完整统计含委托行。
+#[tokio::test]
+async fn stats_includes_delegate_runtime_line() {
+    let _serial = SERIAL.lock().await;
+    let auth = Auth::new(vec!["alice".into()]);
+    let ctx = build(auth).await;
+    // ① 无记录、无委托调用：原文案，无委托行。
+    feed_and_wait(&ctx, vec![msg("c1", "alice", "/stats")], 0).await;
+    {
+        let inbox = ctx.inbox.lock().await.clone();
+        let m = inbox.last().expect("应有 /stats 回复");
+        assert!(m.contains("暂无运行记录"), "{m}");
+        assert!(!m.contains("委托（运行期）"), "无调用不应有委托行: {m}");
+    }
+    // ② 有委托调用、无主轮记录：早退分支透出委托行（全局计数仅本测试动）。
+    METRICS.delegate_calls.inc();
+    METRICS.delegate_errors.inc();
+    feed_and_wait(&ctx, vec![msg("c1", "alice", "/stats")], 0).await;
+    {
+        let inbox = ctx.inbox.lock().await.clone();
+        let m = inbox.last().expect("应有 /stats 回复");
+        assert!(m.contains("暂无运行记录"), "{m}");
+        assert!(m.contains("委托（运行期）：1 次副轮 · 失败 1"), "{m}");
+    }
+    // ③ 跑一轮（run_stats 非空，跳过早退）：完整统计含委托行（卡片与文本
+    // 两版都来自同一 text/table 模板，mock 平台走文本回复）。
+    feed_and_wait(&ctx, vec![msg("c1", "alice", "hi")], 1).await;
+    feed_and_wait(&ctx, vec![msg("c1", "alice", "/stats")], 1).await;
+    let inbox = ctx.inbox.lock().await.clone();
+    let stats_msg = inbox
+        .iter()
+        .rev()
+        .find(|t| t.contains("用量统计"))
+        .expect("应有用量统计回复");
+    assert!(
+        stats_msg.contains("委托（运行期）：1 次副轮 · 失败 1"),
+        "{stats_msg}"
+    );
+    drop_db(ctx.db).await;
+}
+
 /// v1.20 /cron 停机补跑：all 策略下错过多周期逐条补跑（标注 i/n，上限 3）；
 /// off 策略下陈旧到期只重排不触发。
 #[tokio::test]

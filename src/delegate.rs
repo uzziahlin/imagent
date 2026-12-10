@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use imagent_core::metrics::METRICS;
 use imagent_core::{Backend, Config, DelegateApi, DelegateDesc, DelegateRequest, RoundContext};
 
 /// 全局并发闸：同时在飞的副轮上限（等待期间不影响其它委托名——按先来先得）。
@@ -170,12 +171,20 @@ impl DelegateApi for MainDelegateRunner {
         let budget = std::time::Duration::from_secs(budget_secs);
 
         // 并发闸：acquire 无限期等待（预算超时兜底防永挂——超时 drop 掉的等待
-        // 自动释放队列位）。permit 持有到 run 结束。
+        // 自动释放队列位）。permit 持有到 run 结束。闸关闭的早退（上方 `?`）
+        // 与未配置名一样不计 metrics——副轮未启动，无执行语义（见下方布点注释）。
         let permit = self
             .gate
             .acquire()
             .await
             .map_err(|_| "委托并发闸已关闭（主进程退出中）".to_string())?;
+
+        // —— 三态布点（启动）：过闸即计 calls（含后续超时/失败/空输出的全量
+        // 已启动副轮，作失败率分母）；未配置名与并发闸关闭的早退不计 calls 也
+        // 不计 errors（口径：delegate_errors / delegate_calls = 已启动副轮的
+        // 失败占比）。计时起点同点——排队等待不计入 duration。
+        let start = std::time::Instant::now();
+        METRICS.delegate_calls.inc();
 
         tracing::info!(
             target: "imagent::delegate",
@@ -230,49 +239,73 @@ impl DelegateApi for MainDelegateRunner {
         let _ = drain.await;
         drop(permit);
 
-        match outcome {
+        let res = match outcome {
             Ok(Ok(o)) => {
+                // usage 入账（主轮 record_run_usage 同款布点形态）：token/cost
+                // 按实际执行引擎（backend.name()）维度累计；空输出的失败轮
+                // token 已消耗，同样入账。
+                if let Some(u) = o.usage.as_ref() {
+                    let backend = target.backend.name();
+                    METRICS
+                        .token_usage
+                        .with_label_values(&[backend, "input"])
+                        .inc_by(u.input_tokens);
+                    METRICS
+                        .token_usage
+                        .with_label_values(&[backend, "output"])
+                        .inc_by(u.output_tokens);
+                    if let Some(c) = u.cached_tokens {
+                        METRICS
+                            .token_usage
+                            .with_label_values(&[backend, "cached"])
+                            .inc_by(c);
+                    }
+                    if let Some(cost) = u.total_cost_usd {
+                        METRICS.cost_usd.with_label_values(&[backend]).inc_by(cost);
+                    }
+                }
                 let text = if o.final_text.is_empty() {
                     texts.lock().unwrap_or_else(|e| e.into_inner()).join("\n\n")
                 } else {
                     o.final_text
                 };
                 if text.trim().is_empty() {
-                    return Err(format!(
+                    Err(format!(
                         "委托 {:?} 副轮无输出（{} 非正常终止；检查该后端 CLI 是否安装/登录）",
                         req.name, target.agent
-                    ));
-                }
-                let prefix = if o.terminal {
-                    String::new()
+                    ))
                 } else {
-                    "⚠️ 副轮非正常终止，以下为已收到的部分输出：\n\n".to_string()
-                };
-                let bg_suffix = match o.background_incomplete {
-                    Some(issue) => format!("\n\n⚠️ {}", issue.user_notice()),
-                    None => String::new(),
-                };
-                if let Some(issue) = o.background_incomplete {
-                    tracing::warn!(
-                        target: "imagent::delegate",
-                        delegate = %req.name,
-                        agent = %target.agent,
-                        terminal = o.terminal,
-                        bg_issue = issue.as_str(),
-                        chars = text.chars().count(),
-                        "委托副轮主回复完成，但后台任务未完成或状态未确认"
-                    );
-                } else {
-                    tracing::info!(
-                        target: "imagent::delegate",
-                        delegate = %req.name,
-                        agent = %target.agent,
-                        terminal = o.terminal,
-                        chars = text.chars().count(),
-                        "委托副轮完成"
-                    );
+                    let prefix = if o.terminal {
+                        String::new()
+                    } else {
+                        "⚠️ 副轮非正常终止，以下为已收到的部分输出：\n\n".to_string()
+                    };
+                    let bg_suffix = match o.background_incomplete {
+                        Some(issue) => format!("\n\n⚠️ {}", issue.user_notice()),
+                        None => String::new(),
+                    };
+                    if let Some(issue) = o.background_incomplete {
+                        tracing::warn!(
+                            target: "imagent::delegate",
+                            delegate = %req.name,
+                            agent = %target.agent,
+                            terminal = o.terminal,
+                            bg_issue = issue.as_str(),
+                            chars = text.chars().count(),
+                            "委托副轮主回复完成，但后台任务未完成或状态未确认"
+                        );
+                    } else {
+                        tracing::info!(
+                            target: "imagent::delegate",
+                            delegate = %req.name,
+                            agent = %target.agent,
+                            terminal = o.terminal,
+                            chars = text.chars().count(),
+                            "委托副轮完成"
+                        );
+                    }
+                    Ok(format!("{prefix}{}{bg_suffix}", truncate_output(&text)))
                 }
-                Ok(format!("{prefix}{}{bg_suffix}", truncate_output(&text)))
             }
             Ok(Err(e)) => Err(format!("委托 {:?} 副轮运行失败：{e}", req.name)),
             Err(_) => Err(format!(
@@ -280,7 +313,18 @@ impl DelegateApi for MainDelegateRunner {
                  [[delegate]] 的 timeout_secs 或拆小子任务",
                 req.name
             )),
+        };
+        // —— 三态布点（结束/失败，单点）：duration 于收尾观察（成功或失败均
+        // 计，起点为过闸启动——超时路径时长恒为预算值，如实入分布）；errors
+        // 汇聚所有已启动副轮的 Err 出口（运行失败/预算超时/空输出），全函数
+        // 仅此一处，对齐 card_patch_fail 唯一出口纪律。
+        METRICS
+            .delegate_duration
+            .observe(start.elapsed().as_secs_f64());
+        if res.is_err() {
+            METRICS.delegate_errors.inc();
         }
+        res
     }
 
     fn describe(&self) -> Vec<DelegateDesc> {
@@ -334,6 +378,10 @@ pub(crate) fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 布点单测触碰全局 registry 计数，断言用差量——触碰计数的测试（含既有
+    /// bg_incomplete 用例）串行化防互相穿插污染差量窗口。
+    static METRICS_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     /// 截断头尾窗：短文原样；超长保头尾 + 标记中段省略量。
     #[test]
@@ -436,8 +484,10 @@ timeout_secs = 60
     }
 
     /// 委托副轮主回复超长且后台未完成时：主回复先截断，后台告警尾缀附在截断之后不被裁掉。
+    /// （run 会触碰全局 delegate 计数，持布点测试锁串行。）
     #[tokio::test]
     async fn delegate_appends_bg_incomplete_notice_after_truncation() {
+        let _g = METRICS_TEST_LOCK.lock().await;
         struct BgIncompleteBackend;
 
         #[async_trait::async_trait]
@@ -492,6 +542,195 @@ timeout_secs = 60
             out.ends_with("\n\n⚠️ 后台任务未完成或状态未确认"),
             "告警应附在截断之后不被裁掉: …{}",
             &out[out.len().saturating_sub(80)..]
+        );
+    }
+
+    /// 布点单测（成功路径）：run 成功 → calls 过闸 +1、errors 不变、duration
+    /// 结束态观测 +1，usage 按实际执行引擎（backend.name()）维度入账
+    /// （token 三类 + 成本；主轮 record_run_usage 同款口径）。
+    #[tokio::test]
+    async fn run_records_metrics_and_usage_on_success() {
+        let _g = METRICS_TEST_LOCK.lock().await;
+        struct UsageBackend;
+
+        #[async_trait::async_trait]
+        impl Backend for UsageBackend {
+            async fn run(
+                &self,
+                _ctx: RoundContext<'_>,
+                _prompt: &str,
+                _session: Option<&imagent_core::SessionId>,
+                _chunks: tokio::sync::mpsc::Sender<imagent_core::AgentChunk>,
+            ) -> imagent_core::Result<imagent_core::RunOutcome> {
+                Ok(imagent_core::RunOutcome {
+                    session_id: imagent_core::SessionId("s-usage".into()),
+                    final_text: "结论".into(),
+                    terminal: true,
+                    usage: Some(imagent_core::UsageStats {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        cached_tokens: Some(3),
+                        total_cost_usd: Some(0.25),
+                        context_window: None,
+                    }),
+                    stop_reason: None,
+                    background_incomplete: None,
+                })
+            }
+
+            fn name(&self) -> &'static str {
+                "mock-usage"
+            }
+        }
+
+        let calls = METRICS.delegate_calls.get();
+        let errors = METRICS.delegate_errors.get();
+        let dur = METRICS.delegate_duration.get_sample_count();
+        let input = METRICS
+            .token_usage
+            .with_label_values(&["mock-usage", "input"])
+            .get();
+        let output = METRICS
+            .token_usage
+            .with_label_values(&["mock-usage", "output"])
+            .get();
+        let cached = METRICS
+            .token_usage
+            .with_label_values(&["mock-usage", "cached"])
+            .get();
+        let cost = METRICS.cost_usd.with_label_values(&["mock-usage"]).get();
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            "ok".to_string(),
+            DelegateTarget {
+                backend: Arc::new(UsageBackend),
+                agent: "claude-cli".into(),
+                allowed_tools: vec!["Read".into()],
+                timeout_secs: 30,
+            },
+        );
+        let runner = MainDelegateRunner {
+            targets,
+            workdir: std::path::PathBuf::from("/tmp"),
+            gate: Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT)),
+        };
+        let out = runner
+            .run(&DelegateRequest {
+                name: "ok".into(),
+                prompt: "test".into(),
+                timeout_secs: None,
+            })
+            .await
+            .expect("副轮应成功");
+        assert_eq!(out, "结论");
+
+        assert_eq!(METRICS.delegate_calls.get(), calls + 1, "calls 过闸启动 +1");
+        assert_eq!(METRICS.delegate_errors.get(), errors, "成功不计 error");
+        assert_eq!(
+            METRICS.delegate_duration.get_sample_count(),
+            dur + 1,
+            "结束态观测 duration"
+        );
+        assert_eq!(
+            METRICS
+                .token_usage
+                .with_label_values(&["mock-usage", "input"])
+                .get(),
+            input + 10
+        );
+        assert_eq!(
+            METRICS
+                .token_usage
+                .with_label_values(&["mock-usage", "output"])
+                .get(),
+            output + 5
+        );
+        assert_eq!(
+            METRICS
+                .token_usage
+                .with_label_values(&["mock-usage", "cached"])
+                .get(),
+            cached + 3
+        );
+        assert!(
+            (METRICS.cost_usd.with_label_values(&["mock-usage"]).get() - (cost + 0.25)).abs()
+                < 1e-9,
+            "成本入账"
+        );
+    }
+
+    /// 布点单测（失败路径）：backend Err → calls 过闸 +1、errors 收尾单点 +1、
+    /// duration 仍观测（结束态含失败）；失败路径无 usage，token 计数不动。
+    #[tokio::test]
+    async fn run_records_metrics_on_backend_failure() {
+        let _g = METRICS_TEST_LOCK.lock().await;
+        struct FailingBackend;
+
+        #[async_trait::async_trait]
+        impl Backend for FailingBackend {
+            async fn run(
+                &self,
+                _ctx: RoundContext<'_>,
+                _prompt: &str,
+                _session: Option<&imagent_core::SessionId>,
+                _chunks: tokio::sync::mpsc::Sender<imagent_core::AgentChunk>,
+            ) -> imagent_core::Result<imagent_core::RunOutcome> {
+                Err(imagent_core::CoreError::Backend("mock-fail", "boom".into()))
+            }
+
+            fn name(&self) -> &'static str {
+                "mock-fail"
+            }
+        }
+
+        let calls = METRICS.delegate_calls.get();
+        let errors = METRICS.delegate_errors.get();
+        let dur = METRICS.delegate_duration.get_sample_count();
+        let input = METRICS
+            .token_usage
+            .with_label_values(&["mock-fail", "input"])
+            .get();
+
+        let mut targets = BTreeMap::new();
+        targets.insert(
+            "fail".to_string(),
+            DelegateTarget {
+                backend: Arc::new(FailingBackend),
+                agent: "codex".into(),
+                allowed_tools: vec!["Read".into()],
+                timeout_secs: 30,
+            },
+        );
+        let runner = MainDelegateRunner {
+            targets,
+            workdir: std::path::PathBuf::from("/tmp"),
+            gate: Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT)),
+        };
+        let err = runner
+            .run(&DelegateRequest {
+                name: "fail".into(),
+                prompt: "test".into(),
+                timeout_secs: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("副轮运行失败"), "{err}");
+
+        assert_eq!(METRICS.delegate_calls.get(), calls + 1);
+        assert_eq!(METRICS.delegate_errors.get(), errors + 1, "Err 出口 +1");
+        assert_eq!(
+            METRICS.delegate_duration.get_sample_count(),
+            dur + 1,
+            "结束态观测 duration（含失败）"
+        );
+        assert_eq!(
+            METRICS
+                .token_usage
+                .with_label_values(&["mock-fail", "input"])
+                .get(),
+            input,
+            "失败无 usage 入账"
         );
     }
 }

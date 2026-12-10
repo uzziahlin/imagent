@@ -107,6 +107,17 @@ pub struct Metrics {
     /// 已完成但后台任务未完成或状态未确认的聚合可观测信号（此前仅两条
     /// 文本消费路径各 warn 一次，无聚合口径）。label 基数 = 五变体，有界。
     pub bg_task_issue: IntCounterVec,
+    /// v1.56：委托编排（delegate）副轮调用数——过闸启动时 inc（含后续超时/
+    /// 失败/空输出的全量已启动副轮）。未配置的委托名与并发闸关闭的早退不计
+    /// （副轮未启动，无执行语义）——与 errors 相减即已启动副轮的成功数。
+    pub delegate_calls: IntCounter,
+    /// v1.56：委托副轮执行失败数——已启动副轮的 Err 出口（运行失败/预算超时/
+    /// 空输出）在 run 收尾单点 inc。失败率 = delegate_errors / delegate_calls。
+    pub delegate_errors: IntCounter,
+    /// v1.56：委托副轮耗时分布（秒）——过闸启动到收尾观察（成功或失败均计；
+    /// 排队等待不计入，超时路径时长恒为预算值，如实入分布）。bucket 对齐
+    /// backend_duration 既有分布（prometheus 默认 bucket）。
+    pub delegate_duration: Histogram,
 }
 
 impl Metrics {
@@ -230,6 +241,21 @@ impl Metrics {
                 &["issue"]
             )
             .expect("register bg_task_issue"),
+            delegate_calls: register_int_counter!(
+                "imagent_delegate_calls_total",
+                "委托副轮调用数（过闸启动计数；未配置名/闸关闭早退不计）"
+            )
+            .expect("register delegate_calls"),
+            delegate_errors: register_int_counter!(
+                "imagent_delegate_errors_total",
+                "委托副轮执行失败数（运行失败/预算超时/空输出的收尾单点）"
+            )
+            .expect("register delegate_errors"),
+            delegate_duration: register_histogram!(
+                "imagent_delegate_duration_seconds",
+                "委托副轮耗时（秒；过闸启动到收尾，排队不计）"
+            )
+            .expect("register delegate_duration"),
         }
     }
 }
@@ -337,6 +363,10 @@ mod tests {
             .bg_task_issue
             .with_label_values(&["post_zero_timeout"])
             .inc();
+        // v1.56：委托编排三指标——计数器/histogram 观测一次。
+        METRICS.delegate_calls.inc();
+        METRICS.delegate_errors.inc();
+        METRICS.delegate_duration.observe(0.2);
         let out = render();
         assert!(
             out.contains("imagent_messages_in_total"),
@@ -421,6 +451,18 @@ mod tests {
         assert!(
             out.contains("imagent_bg_task_issue_total"),
             "missing bg_task_issue: {out}"
+        );
+        assert!(
+            out.contains("imagent_delegate_calls_total"),
+            "missing delegate_calls: {out}"
+        );
+        assert!(
+            out.contains("imagent_delegate_errors_total"),
+            "missing delegate_errors: {out}"
+        );
+        assert!(
+            out.contains("imagent_delegate_duration_seconds"),
+            "missing delegate_duration: {out}"
         );
         // info gauge 的子指标在 render 之后移除——空 vec 的 family 不出现在
         // Prometheus 文本里，先移除会让上面的 contains 断言落空；移除是为了

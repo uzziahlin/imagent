@@ -178,11 +178,26 @@ claude（--permission-prompt-tool）─MCP─→ imagent mcp 子进程
 
 ## 8. 可观测
 
-- Prometheus（`/metrics`）：`imagent_messages_in/out_total`、`backend_calls/errors`、
-  `permission_decisions_total{allow|deny|timeout|dropped}`、
-  `agent_timeouts_total{idle|total}`。
+- Prometheus（`/metrics`，27 项，新增指标须注册进 `crates/core/src/metrics.rs`
+  并补 render 测试断言）。按族：
+  - 消息：`imagent_messages_in/out_total`
+  - 后端执行：`imagent_backend_calls_total/errors_total/duration_seconds`、
+    `imagent_agent_timeouts_total{idle|total}`、
+    `imagent_token_usage_total{backend,kind}`、`imagent_cost_usd_total{backend}`
+  - 委托编排：`imagent_delegate_calls_total/errors_total/duration_seconds`
+  - 权限：`imagent_permission_decisions_total{allow|deny|timeout|dropped}`、
+    `imagent_ask_via_im_replies_total`
+  - 卡片：`imagent_card_patch_seconds`、`imagent_card_patch_fail_total`、
+    `imagent_text_flush_bytes`
+  - peer 通道：`imagent_peer_registry_entries/registry_parse_fail_total/`
+    `frame_malformed_total/hook_report_total/hook_report_unmatched_total/claude_version_info`
+  - 后台任务：`imagent_bg_task_issue_total{issue}`（五变体）
+  - 队列/并发深度 gauge：`imagent_running_rounds`、`imagent_round_queue_depth`、
+    `imagent_agent_channel_depth`
+  - 限流：`imagent_rate_limit_events_total`
 - `/health`：logged_in 按实际平台判定（ilink/wecom 查 store 凭据、feishu 查环境
-  变量）+ 启动时长。
+  变量）+ 启动时长 + `outbox_pending`/`webhook_listening` + `peerChannel` 段
+  （注册表条目/解析失败/钩子上报对账五态断面，含 registryDir 供运维）。
 - 结构化日志 `tracing`（RUST_LOG 控制）；密钥在 Debug 输出中脱敏。
 
 ## 9. 安全模型（硬约束）
