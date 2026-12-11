@@ -6,7 +6,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { CardView } from "./CardView";
-import type { CardEntry, CardPayload } from "../lib/protocol";
+import type { BackgroundTaskState, CardEntry, CardPayload } from "../lib/protocol";
 
 function makeCard(overrides: Partial<CardPayload> = {}): CardPayload {
   return {
@@ -231,5 +231,80 @@ describe("CardView 执行链 diff 渲染", () => {
     fireEvent.click(screen.getByText("Edit"));
     expect(screen.getByText("+新行")).toBeTruthy();
     expect(screen.getByText("-旧行")).toBeTruthy();
+  });
+});
+
+// v1.56 后台未完成 mark（🌙）：终态卡 footer 消费 CardPayload.backgroundIssue
+// （本轮 run 的精确判定，finalize 随卡写入）。
+//
+// 与侧栏徽标（Sidebar BG_TASK_BADGE）的**语义差**——侧栏消费 windows 帧的
+// backgroundTask，是**进程级**最近判定断面（全局单槽、旧值跨 run 复用、重启
+// 清零），回答「最近有没有告警」；卡面 mark 是**这条卡片对应 run** 的判定
+// （每轮独立），回答「哪条具体回复带了后台未完成」——同一轮 run 两者取值
+// 相同，但不同轮次下侧栏可能残留旧值而卡面 mark 精确归属。
+//
+// 词表对齐：五变体人话短语与 /status 的 bg_issue_text（core
+// dispatch/commands/misc.rs）逐字一致；配色语义对齐侧栏——超时类 amber /
+// 退出异常类 rose。缺席（本轮无告警 / 旧网关）不渲染。
+describe("CardView 后台未完成 mark 渲染", () => {
+  const AMBER = "text-amber-600 dark:text-amber-300";
+  const ROSE = "text-rose-600 dark:text-rose-300";
+
+  it("done 卡带 post_zero_timeout：footer 渲染 🌙 + /status 词表短语，超时类 amber 配色", () => {
+    const { container } = render(
+      <CardView
+        entry={makeEntry(makeCard({ text: "完成", backgroundIssue: "post_zero_timeout" }), "done")}
+      />,
+    );
+    const mark = screen.getByText("🌙 后台收尾超时（未等到最后一轮通知）");
+    expect(mark.className).toBe(AMBER);
+    // 终态语义不被动摇：footer 仍是「已完成」行
+    expect(screen.getByText("已完成")).toBeTruthy();
+    expect(container.textContent).toContain("🌙");
+  });
+
+  it("done 卡带 exited_while_active：退出异常类 rose 配色（与超时类区分）", () => {
+    render(
+      <CardView
+        entry={makeEntry(makeCard({ text: "完成", backgroundIssue: "exited_while_active" }), "done")}
+      />,
+    );
+    expect(screen.getByText("🌙 后台任务仍在跑时进程已退出").className).toBe(ROSE);
+  });
+
+  it("五变体词表锁定：逐变体渲染与 /status bg_issue_text 对齐的短语（配色按超时 amber / 退出异常 rose）", () => {
+    const CASES: Array<[BackgroundTaskState, string, string]> = [
+      ["unconfirmed_timeout", "后台启动未确认（等待权威快照超时）", AMBER],
+      ["exited_while_unconfirmed", "后台启动未确认时进程已退出", ROSE],
+      ["exited_while_active", "后台任务仍在跑时进程已退出", ROSE],
+      ["post_zero_timeout", "后台收尾超时（未等到最后一轮通知）", AMBER],
+      ["post_zero_abnormal_exit", "后台收尾期间进程异常退出", ROSE],
+    ];
+    for (const [issue, text, cls] of CASES) {
+      const { unmount } = render(
+        <CardView entry={makeEntry(makeCard({ text: "完成", backgroundIssue: issue }), "done")} />,
+      );
+      expect(screen.getByText(`🌙 ${text}`).className, issue).toBe(cls);
+      unmount();
+    }
+  });
+
+  it("缺席不渲染：旧网关 / 本轮无告警形态（backgroundIssue 缺省）无 🌙 段，footer 其余段不变", () => {
+    render(<CardView entry={makeEntry(makeCard({ text: "干净完成" }), "done")} />);
+    expect(screen.queryByText(/🌙/)).toBeNull();
+    expect(screen.getByText("已完成")).toBeTruthy();
+  });
+
+  it("未知变体字面量按缺席降级不渲染（宽松路径前向容忍——历史 sync 重放 / 恢复不经落表净化，渲染侧查词表成员兜底）", () => {
+    render(
+      <CardView
+        entry={makeEntry(
+          makeCard({ text: "完成", backgroundIssue: "future_variant" as BackgroundTaskState }),
+          "done",
+        )}
+      />,
+    );
+    expect(screen.queryByText(/🌙/)).toBeNull();
+    expect(screen.getByText("已完成")).toBeTruthy();
   });
 });

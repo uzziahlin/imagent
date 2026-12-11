@@ -2,7 +2,16 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
-## [1.56.0] — 2026-12-10
+## [1.57.0] — 2026-12-11
+
+> SPA per-run 后台未完成 mark 消费——驾驶舱现在能看出「哪一条具体回复带了后台未完成」（v1.54.0 侧栏徽标是进程级最近值断面；本批补齐 v1.55.0 CHANGELOG 自述的「SPA 渲染消费可选后补」）。
+
+### Added
+- **卡片终态 footer 🌙 五变体标识**（web-ui only，网关侧零改动）：`CardPayload.backgroundIssue`（v1.55.0 已透传）落表净化——`cardBgIssueOk` 谓词 + `sanitizeCardBgIssue`（畸形/未知变体整段丢弃按缺席、**不拒帧**，对齐 peerChannelHealth/bgTask 先例）+ CardView Footer 渲染（五变体人话短语与 /status 词表逐字对齐、配色对齐 Sidebar：超时类 amber/退出异常类 rose；缺席不渲染）+ 渲染侧词表成员兜底（history sync 重放/IndexedDB 恢复等宽松路径不经落表净化，与 ToolTimeline 纪律一致）——vitest 1107 绿（+8）
+- 语义差注记：侧栏徽标=进程级最近值断面；卡片 mark=per-run 精确判定（用户可定位具体回复）
+
+
+## [1.56.0] — 2026-12-11
 
 > 委托编排消费面批 1（与 bg 批同构的缺口补齐）：副轮 usage/成本入账 + delegate 三指标 + /stats 委托行——委托 fan-out 的 token 与美元从成本面完全不可见变为可观测。顺车仓库卫生（文档三处刷新 + 20 条陈旧分支清扫）。
 

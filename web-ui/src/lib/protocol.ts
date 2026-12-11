@@ -246,6 +246,14 @@ export type CardPayload = {
   run_secs: number;
   usage_display?: string;
   task_digest?: string;
+  /** v1.56 加性可选段（照 windows 帧 backgroundTask 先例）：本轮 run 的后台
+   *  子任务未完成判定，五变体 snake_case 字面量复用 BackgroundTaskState 词表
+   *  （与网关 serde 输出逐字一致）。与 backgroundTask 的语义差：windows 帧
+   *  是**进程级**最近判定断面（全局单槽、旧值跨 run 复用、重启清零），本字段
+   *  是**本轮 run** 的精确判定（finalize 时随卡写入、每轮独立）——侧栏徽标答
+   *  「最近有没有告警」，卡面 mark 答「哪条回复带了后台未完成」。缺席 = 本轮
+   *  无后台告警（旧网关 / 无判定），按缺席渲染不占位。 */
+  backgroundIssue?: BackgroundTaskState;
   terminal: CardTerminal;
   error?: string;
 };
@@ -1715,6 +1723,24 @@ const bgTaskOk = (b: unknown): b is BackgroundTaskInfo => {
   );
 };
 
+/** v1.56 卡片载荷 backgroundIssue 段形状（reducer 落表净化用）：五变体字面量
+ *  之一即可（无其余字段）。与 bgTaskOk 同款纪律：纯 UI 可选段，畸形**整段丢弃
+ *  按缺席**（不拒帧——卡片是主内容，段级问题不牵连整卡）；未知的变体字面量
+ *  同按畸形处理（帧照常消费前向容忍——网关加新变体时旧 SPA 降级缺席）。历史
+ *  sync 重放 / IndexedDB 恢复等宽松路径不经落表净化，渲染侧按词表成员兜底。 */
+const cardBgIssueOk = (b: unknown): b is BackgroundTaskState =>
+  typeof b === "string" && BACKGROUND_TASK_STATES.includes(b);
+
+/** v1.56 card 载荷 backgroundIssue 落表净化（upsertCard 用）：畸形 / 未知变体
+ *  字面量整段丢弃按缺席（浅拷贝去键，其余字段原样保留）；合法或缺席原对象
+ *  直返（与 upsertCard 直存 frame.card 的既有零拷贝路径一致）。 */
+const sanitizeCardBgIssue = (card: CardPayload): CardPayload => {
+  if (card.backgroundIssue === undefined || cardBgIssueOk(card.backgroundIssue)) {
+    return card;
+  }
+  return { ...card, backgroundIssue: undefined };
+};
+
 /** v1.8 history 帧 entries 元素：kind 二选一——text 需 key/text；card 需
  *  key/messageId + card 对象（载荷完整性由网关保证，card 深层字段不作逐项
  *  校验——与 StreamEntry 渲染路径一致，畸形载荷不致崩溃）。 */
@@ -2373,7 +2399,9 @@ function upsertCard(state: AppState, machine: string, frame: CardFrame): AppStat
     kind: "card",
     key: `card:${machine}:${frame.convId}:${frame.messageId}`,
     messageId: frame.messageId,
-    card: frame.card,
+    // v1.56 backgroundIssue 落表净化：畸形 / 未知变体整段丢弃按缺席（不拒帧），
+    // 见 sanitizeCardBgIssue——宽松路径（history 重放等）由渲染侧兜底。
+    card: sanitizeCardBgIssue(frame.card),
     state: frame.state,
   };
   let entries: StreamEntry[];

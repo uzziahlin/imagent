@@ -52,6 +52,7 @@ import {
   type ApprovalSnapshotItem,
   type AppState,
   type BackgroundTaskInfo,
+  type CardPayload,
   type GatewayInfoFrame,
   type InboundFrame,
   type MachineWindows,
@@ -89,11 +90,14 @@ const CARD_FRAME = (opts: {
   text: string;
   terminal?: string;
   convId?: string;
+  /** v1.56 可选 backgroundIssue 段（任意字符串——含畸形值供净化用例）。 */
+  backgroundIssue?: string;
 }) => {
-  const { type = "card", messageId = "m1", text, terminal = "running", convId = DEFAULT_CONV } = opts;
+  const { type = "card", messageId = "m1", text, terminal = "running", convId = DEFAULT_CONV, backgroundIssue } = opts;
+  const bgSeg = backgroundIssue === undefined ? "" : `,"backgroundIssue":"${backgroundIssue}"`;
   return `{"v":1,"type":"${type}","convId":"${convId}","messageId":"${messageId}","state":"${
     terminal === "running" ? "streaming" : "done"
-  }","card":{"text":"${text}","tool_calls":[],"thoughts":[],"todos":[],"phase":"outputting","run_secs":5,"terminal":"${terminal}"}}`;
+  }","card":{"text":"${text}","tool_calls":[],"thoughts":[],"todos":[],"phase":"outputting","run_secs":5,"terminal":"${terminal}"${bgSeg}}}`;
 };
 
 describe("parseFrame", () => {
@@ -394,6 +398,70 @@ describe("reducer", () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({ kind: "card", messageId: "m1", state: "done" });
     expect((entries[0] as { card: { text: string } }).card.text).toBe("终稿");
+  });
+
+  // v1.56 卡片 backgroundIssue（per-run mark）：与 windows 帧 backgroundTask
+  // 的语义差——那边是**进程级**最近判定断面（侧栏徽标，旧值跨 run 复用、重启
+  // 清零），本字段是**本轮 run** 的精确判定（finalize 随卡写入），消费后用户
+  // 能看出哪条具体回复带了后台未完成。净化纪律照 bgTaskOk：畸形整段丢弃按
+  // 缺席（不拒帧——卡片是主内容），未知变体字面量同按畸形（前向容忍）。
+  it("v1.56 card backgroundIssue：合法变体落表原样保留（card / card_patch 同）", () => {
+    const s = run(
+      initialState(),
+      { type: "frame", frame: frame(CARD_FRAME({ messageId: "m1", text: "第一版" })) },
+      {
+        type: "frame",
+        frame: frame(
+          CARD_FRAME({
+            type: "card_patch",
+            messageId: "m1",
+            text: "终稿",
+            terminal: "done",
+            backgroundIssue: "post_zero_timeout",
+          }),
+        ),
+      },
+    );
+    const entries = convsOf(s)[DEFAULT_CONV].entries;
+    expect(entries).toHaveLength(1);
+    expect((entries[0] as { card: CardPayload }).card.backgroundIssue).toBe("post_zero_timeout");
+  });
+
+  it("v1.56 card backgroundIssue：缺席放行（旧网关形态），落表为 undefined", () => {
+    const s = run(initialState(), {
+      type: "frame",
+      frame: frame(CARD_FRAME({ messageId: "m1", text: "无告警", terminal: "done" })),
+    });
+    expect(
+      (convsOf(s)[DEFAULT_CONV].entries[0] as { card: CardPayload }).card.backgroundIssue,
+    ).toBeUndefined();
+  });
+
+  it("v1.56 card backgroundIssue：未知变体 / 畸形类型整段降级按缺席（不拒帧，卡片主内容保留）", () => {
+    // 未知变体字面量：帧照常消费、段降级缺席（网关加新变体时不牵连旧 SPA 整卡）
+    const unknown = run(initialState(), {
+      type: "frame",
+      frame: frame(
+        CARD_FRAME({
+          messageId: "m1",
+          text: "未知变体",
+          terminal: "done",
+          backgroundIssue: "future_variant",
+        }),
+      ),
+    });
+    const unknownCard = (convsOf(unknown)[DEFAULT_CONV].entries[0] as { card: CardPayload }).card;
+    expect(unknownCard.backgroundIssue).toBeUndefined();
+    expect(unknownCard.text).toBe("未知变体");
+    // 非字符串（数字）同按畸形；parseFrame 不拦——对照 v1.39 diff 非 string
+    // 整帧拒收：段级问题在这里只降级，卡片正文不丢
+    const malformed = frame(
+      `{"v":1,"type":"card","convId":"${DEFAULT_CONV}","messageId":"m1","state":"done","card":{"text":"畸形类型","tool_calls":[],"thoughts":[],"todos":[],"phase":"outputting","run_secs":5,"terminal":"done","backgroundIssue":3}}`,
+    );
+    const s = run(initialState(), { type: "frame", frame: malformed });
+    const card = (convsOf(s)[DEFAULT_CONV].entries[0] as { card: CardPayload }).card;
+    expect(card.backgroundIssue).toBeUndefined();
+    expect(card.text).toBe("畸形类型");
   });
 
   it("approval_request 入 pending；同 requestId 幂等", () => {

@@ -1,5 +1,6 @@
 import { memo, useState } from "react";
 import type {
+  BackgroundTaskState,
   CardEntry,
   CardPhase,
   CardTerminal,
@@ -21,6 +22,37 @@ const TERMINAL_META: Record<CardTerminal, { label: string; cls: string }> = {
   running: { label: "进行中", cls: "text-muted" },
   done: { label: "已完成", cls: "text-ok" },
   error: { label: "出错", cls: "text-err" },
+};
+
+/** v1.56 终态卡 🌙 后台未完成 mark 的文案与配色（Record 穷举五变体——网关加
+ *  新变体即编译错，逼着同步这条映射）：人话短语与 /status 的 bg_issue_text 词表
+ *  逐字对齐（core dispatch/commands/misc.rs，飞书卡面同源）；配色语义对齐侧栏
+ *  BG_TASK_BADGE——超时类 amber（有界等待到点收尾）/ 退出异常类 rose。
+ *  与侧栏徽标的语义差：侧栏是**进程级**最近判定断面（旧值跨 run 复用、重启
+ *  清零），本 mark 是**这条卡片对应 run** 的精确判定（每轮独立、随卡到达）——
+ *  用户据此看出哪条具体回复带了后台未完成。缺席（本轮无告警 / 旧网关）不渲染。
+ *  网关不变式 bg 存在 ⟺ 终态必为 done，故 mark 实际只出现在成功终态 footer。 */
+const BG_ISSUE_MARK: Record<BackgroundTaskState, { text: string; cls: string }> = {
+  unconfirmed_timeout: {
+    text: "后台启动未确认（等待权威快照超时）",
+    cls: "text-amber-600 dark:text-amber-300",
+  },
+  exited_while_unconfirmed: {
+    text: "后台启动未确认时进程已退出",
+    cls: "text-rose-600 dark:text-rose-300",
+  },
+  exited_while_active: {
+    text: "后台任务仍在跑时进程已退出",
+    cls: "text-rose-600 dark:text-rose-300",
+  },
+  post_zero_timeout: {
+    text: "后台收尾超时（未等到最后一轮通知）",
+    cls: "text-amber-600 dark:text-amber-300",
+  },
+  post_zero_abnormal_exit: {
+    text: "后台收尾期间进程异常退出",
+    cls: "text-rose-600 dark:text-rose-300",
+  },
 };
 
 const TODO_GLYPH: Record<TodoStatus, string> = {
@@ -383,19 +415,32 @@ const Footer = memo(function Footer({
   runSecs,
   usage,
   queuedHint,
+  backgroundIssue,
 }: {
   terminal: CardTerminal;
   runSecs: number;
   usage?: string;
   queuedHint?: string;
+  backgroundIssue?: BackgroundTaskState;
 }) {
   const meta = TERMINAL_META[terminal];
+  // v1.56 🌙 mark：按字段缺席渲染（对齐飞书终态 done footer 的 `· 🌙 {人话}`）。
+  // 渲染侧再查一次词表成员：历史 sync 重放 / IndexedDB 恢复等宽松路径不经
+  // reducer 落表净化，未知 / 畸形字面量按缺席降级（与 ToolTimeline 的 diff
+  // 非 string 兜底同款纪律），帧照常消费。
+  const bgMark =
+    backgroundIssue !== undefined && backgroundIssue in BG_ISSUE_MARK
+      ? BG_ISSUE_MARK[backgroundIssue]
+      : undefined;
   return (
     <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
       <span className={meta.cls}>{meta.label}</span>
       <span className="text-faint">{formatSecs(runSecs)}</span>
       {usage && <span className="text-faint">{usage}</span>}
       {queuedHint && <span className="text-warn">{queuedHint}</span>}
+      {bgMark && (
+        <span className={bgMark.cls}>🌙 {bgMark.text}</span>
+      )}
     </div>
   );
 });
@@ -407,7 +452,8 @@ const Footer = memo(function Footer({
  * 为执行链时间线（流式运行项展开高亮；终态整块折叠为一行摘要按钮，点击
  * 展开）与折叠的思考过程（thoughts）；markdown 正文经 MarkdownText 渲染
  * （rehype-sanitize 输出层消毒 + highlight.js 语法高亮），流式光标在正文
- * 末尾；footer 为终态/时长/用量/排队提示。流式更新 = 同 messageId 的
+ * 末尾；footer 为终态/时长/用量/排队提示，v1.56 起终态卡携带后台未完成判定
+ * （backgroundIssue）时追加 🌙 mark（见 BG_ISSUE_MARK）。流式更新 = 同 messageId 的
  * card_patch 整卡替换（上层已归并），子区块 memo 按值比较。
  */
 export function CardView({ entry }: { entry: CardEntry }) {
@@ -452,6 +498,7 @@ export function CardView({ entry }: { entry: CardEntry }) {
         runSecs={card.run_secs}
         usage={card.usage_display}
         queuedHint={card.queued_hint}
+        backgroundIssue={card.backgroundIssue}
       />
     </div>
   );
