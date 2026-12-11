@@ -11559,3 +11559,436 @@ async fn dispatch_card_preserves_reply_and_stays_done_on_bg_incomplete() {
     );
     drop_db(db).await;
 }
+
+// ---------- v1.58 委托取消传播（副轮注册 / EOF 级联 / /stop / 排队 / SIGHUP） ----------
+
+/// mock DelegateApi 的 run 调用记录（socket / 命令两路径断言共用）。
+type DelegateCallsHandle = Arc<TokioMutex<Vec<crate::delegate::DelegateRequest>>>;
+
+/// run future drop 计数守卫：abort（EOF / /stop / 排队取消）→ run future
+/// drop → guard drop 计数。生产语义对应 backend spawn 的 kill_on_drop 杀
+/// 副子进程（DelegateApi 契约注明的取消依赖）。
+struct RunDropGuard(Arc<AtomicUsize>);
+impl Drop for RunDropGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// v1.58 取消传播测试 mock：run 进入即挂起（pending 永不自然完成）——
+/// abort/drop 时经 [`RunDropGuard`] 计数。`gate` 可编程容量（0 = 模拟并发闸
+/// 排队期：run 挂在 acquire，取消传播同样生效）。
+struct MockDelegate {
+    calls: DelegateCallsHandle,
+    /// 已进入 run 的次数（含排队等待中的）。
+    running: Arc<AtomicUsize>,
+    /// run future 被 drop 的次数（= abort 级联生效次数）。
+    dropped: Arc<AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl MockDelegate {
+    fn new() -> Arc<Self> {
+        Self::with_gate(1)
+    }
+    fn with_gate(permits: usize) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Arc::new(TokioMutex::new(Vec::new())),
+            running: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicUsize::new(0)),
+            gate: Arc::new(tokio::sync::Semaphore::new(permits)),
+        })
+    }
+}
+
+#[async_trait]
+impl crate::delegate::DelegateApi for MockDelegate {
+    async fn run(
+        &self,
+        req: &crate::delegate::DelegateRequest,
+    ) -> std::result::Result<String, String> {
+        self.calls.lock().await.push(req.clone());
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let _g = RunDropGuard(self.dropped.clone());
+        // gate 容量 0 时挂在此（模拟并发闸排队期）。
+        let _permit = self.gate.acquire().await;
+        // 正常路径永不返回：挂起等 abort/断连（断言走 dropped 计数）。
+        std::future::pending::<()>().await;
+        unreachable!("mock run 不会自然完成");
+    }
+
+    fn describe(&self) -> Vec<crate::delegate::DelegateDesc> {
+        vec![crate::delegate::DelegateDesc {
+            name: "review".into(),
+            agent: "codex".into(),
+            tools: "Read,Grep,Glob".into(),
+        }]
+    }
+}
+
+/// T18 机械调整辅助：conv 的在飞副轮注册数。
+async fn delegate_run_count(disp: &Dispatcher, conv: &str) -> usize {
+    disp.peek_conv(conv, |cs| cs.map_or(0, |c| c.delegate_run.len()))
+        .await
+}
+
+/// 等 conv 的在飞副轮注册出现（socket / 命令路径 spawn 后写入 ConvState）。
+async fn wait_delegate_registered(disp: &Dispatcher, conv: &str) -> bool {
+    for _ in 0..2000 {
+        if delegate_run_count(disp, conv).await > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+/// v1.58 socket 委托测试搭台：spawn accept + 等 token 就绪 + 连接握手 + 发
+/// `kind=delegate` 请求（conv_id=c1）。返回 (stream, 临时目录)。
+#[cfg(unix)]
+async fn delegate_socket_setup(
+    ctx: &Ctx,
+    tag: &str,
+) -> (tokio::net::UnixStream, std::path::PathBuf) {
+    use tokio::io::AsyncWriteExt;
+    let dir = std::env::temp_dir().join(format!("imagent-sock-del-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock = dir.join("permission.sock");
+    ctx.disp
+        .spawn_socket_accept(sock.to_string_lossy().into_owned());
+    let token_path = dir.join("permission.token");
+    for _ in 0..2000 {
+        if sock.exists() && token_path.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let token = std::fs::read_to_string(&token_path)
+        .unwrap()
+        .trim()
+        .to_string();
+    assert!(!token.is_empty(), "token 应已生成");
+    let mut s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    s.write_all(format!("{token}\n").as_bytes()).await.unwrap();
+    let req = serde_json::json!({
+        "kind": "delegate",
+        "conv_id": "c1",
+        "name": "review",
+        "prompt": "检查最近一次提交",
+    });
+    s.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+    s.flush().await.unwrap();
+    (s, dir)
+}
+
+/// v1.58 取消传播（agent 侧核心修复）：`kind=delegate` 连接 EOF（调用方
+/// 死亡级联——/stop abort 主轮 → claude 子进程死 → mcp stdin EOF → server
+/// 退出 → 连接关闭）→ abort 副轮 task → mock run future drop（生产语义 =
+/// kill_on_drop 杀副子进程）→ 注册摘除；对端已断，不回包。
+#[cfg(unix)]
+#[tokio::test]
+async fn delegate_socket_eof_aborts_run() {
+    let _serial = SERIAL.lock().await;
+    let ctx = build_with_mode(Auth::new(vec!["alice".into()]), PermissionMode::Off).await;
+    let mock = MockDelegate::new();
+    ctx.disp
+        .set_delegate(Some(mock.clone() as Arc<dyn crate::delegate::DelegateApi>));
+    let (s, dir) = delegate_socket_setup(&ctx, "eof").await;
+    assert!(
+        wait_delegate_registered(&ctx.disp, "c1").await,
+        "副轮应注册进 ConvState（/stop 取消入口 + /status 可见性）"
+    );
+    assert!(
+        mock.running.load(Ordering::SeqCst) >= 1,
+        "mock run 应已进入挂起"
+    );
+    // 断连（MCP 死亡级联）：EOF → abort 副轮。
+    drop(s);
+    for _ in 0..2000 {
+        if mock.dropped.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        mock.dropped.load(Ordering::SeqCst),
+        1,
+        "EOF 应 abort 副轮 task（run future drop → kill_on_drop 收口），副轮不得跑满预算"
+    );
+    for _ in 0..2000 {
+        if delegate_run_count(&ctx.disp, "c1").await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        delegate_run_count(&ctx.disp, "c1").await,
+        0,
+        "注册应摘除（防把已结束副轮误当在飞）"
+    );
+    // EOF 路径对端已断：不回包（inbox 无委托结果类文本）。
+    let inbox = ctx.inbox.lock().await.clone();
+    assert!(
+        !inbox.iter().any(|t| t.contains("委托")),
+        "EOF 路径不应回委托结果: {inbox:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    drop_db(ctx.db).await;
+}
+
+/// v1.58 /stop × 副轮（socket 路径注册）：/stop abort 注册的副轮 task →
+/// mock run future drop + 回执「已停止委托副轮」+ socket 侧回 error
+///「已被用户停止」（MCP 侧收到错误，agent 可感知副轮没跑成）。
+#[cfg(unix)]
+#[tokio::test]
+async fn delegate_socket_stop_aborts_registered_run() {
+    use tokio::io::AsyncBufReadExt;
+    let _serial = SERIAL.lock().await;
+    let ctx = build_with_mode(Auth::new(vec!["alice".into()]), PermissionMode::Off).await;
+    let mock = MockDelegate::new();
+    ctx.disp
+        .set_delegate(Some(mock.clone() as Arc<dyn crate::delegate::DelegateApi>));
+    let (mut s, dir) = delegate_socket_setup(&ctx, "stop").await;
+    assert!(wait_delegate_registered(&ctx.disp, "c1").await);
+    ctx.disp.handle(msg("c1", "alice", "/stop")).await;
+    for _ in 0..2000 {
+        if mock.dropped.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        mock.dropped.load(Ordering::SeqCst),
+        1,
+        "/stop 应 abort 注册表中的在飞副轮"
+    );
+    // socket 侧 Cancelled 分支回 error（对端还连着——主轮未死，MCP 在等读）。
+    let mut buf = String::new();
+    let mut r = tokio::io::BufReader::new(&mut s);
+    let _ = tokio::time::timeout(Duration::from_secs(2), r.read_line(&mut buf)).await;
+    assert!(
+        buf.contains("\"ok\":false"),
+        "副轮被 /stop 中止应回 error: {buf}"
+    );
+    assert!(
+        buf.contains("已被用户停止"),
+        "错误文案应说明被用户停止: {buf}"
+    );
+    // 注册摘除（Cancelled 分支统一收尾）。
+    for _ in 0..2000 {
+        if delegate_run_count(&ctx.disp, "c1").await == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(delegate_run_count(&ctx.disp, "c1").await, 0);
+    // IM 回执（命令卡降级文本）含「已停止委托副轮」。
+    let inbox = ctx.inbox.lock().await.clone();
+    assert!(
+        inbox.iter().any(|t| t.contains("已停止委托副轮")),
+        "/stop 应回已停止副轮回执: {inbox:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    drop_db(ctx.db).await;
+}
+
+/// v1.58 /delegate 命令路径副轮注册：/stop abort 命令路径副轮 → mock run
+/// future drop → IM 回执「已停止委托副轮」→ 命令 task 静默收尾（不叠加
+/// 失败文案——/stop 回执已覆盖）→ 注册摘除。
+#[tokio::test]
+async fn delegate_command_stop_aborts_registered_run() {
+    let _serial = SERIAL.lock().await;
+    let ctx = build(Auth::new(vec!["alice".into()])).await;
+    let mock = MockDelegate::new();
+    ctx.disp
+        .set_delegate(Some(mock.clone() as Arc<dyn crate::delegate::DelegateApi>));
+    // /delegate 处理挂在副轮 mock（pending 永不完成）——spawn 处理 task。
+    let disp = ctx.disp.clone();
+    let h = tokio::spawn(async move {
+        disp.handle(msg("c1", "alice", "/delegate review 检查最近一次提交"))
+            .await;
+    });
+    assert!(
+        wait_delegate_registered(&ctx.disp, "c1").await,
+        "命令路径副轮应注册进 ConvState"
+    );
+    {
+        let inbox = ctx.inbox.lock().await.clone();
+        assert!(
+            inbox.iter().any(|t| t.contains("开始执行")),
+            "应先回执行回执: {inbox:?}"
+        );
+    }
+    ctx.disp.handle(msg("c1", "alice", "/stop")).await;
+    for _ in 0..2000 {
+        if mock.dropped.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        mock.dropped.load(Ordering::SeqCst),
+        1,
+        "/stop 应 abort 命令路径副轮"
+    );
+    // 命令处理 task 应静默收尾（JoinError cancelled → 不回失败文案）。
+    tokio::time::timeout(Duration::from_secs(2), h)
+        .await
+        .expect("命令 task 应随副轮中止收尾")
+        .unwrap();
+    let inbox = ctx.inbox.lock().await.clone();
+    assert!(
+        inbox.iter().any(|t| t.contains("已停止委托副轮")),
+        "/stop 回执应含副轮停止信息: {inbox:?}"
+    );
+    assert!(
+        !inbox.iter().any(|t| t.contains("失败")),
+        "被中止的副轮不应叠加失败回执: {inbox:?}"
+    );
+    assert_eq!(delegate_run_count(&ctx.disp, "c1").await, 0, "注册应摘除");
+    drop_db(ctx.db).await;
+}
+
+/// v1.58 排队期取消：并发闸容量 0（mock run 挂在 acquire——生产语义 = 副轮
+/// 尚未获得闸位、副进程未起）——/stop 在排队阶段同样 abort 生效，future
+/// drop 不泄漏闸位等待。
+#[tokio::test]
+async fn delegate_stop_cancels_while_queued() {
+    let _serial = SERIAL.lock().await;
+    let ctx = build(Auth::new(vec!["alice".into()])).await;
+    let mock = MockDelegate::with_gate(0);
+    ctx.disp
+        .set_delegate(Some(mock.clone() as Arc<dyn crate::delegate::DelegateApi>));
+    let disp = ctx.disp.clone();
+    let h = tokio::spawn(async move {
+        disp.handle(msg("c1", "alice", "/delegate review 排队任务"))
+            .await;
+    });
+    assert!(wait_delegate_registered(&ctx.disp, "c1").await);
+    assert!(
+        mock.running.load(Ordering::SeqCst) >= 1,
+        "run 应已进入（挂在并发闸排队）"
+    );
+    assert_eq!(mock.dropped.load(Ordering::SeqCst), 0, "排队中尚未被取消");
+    ctx.disp.handle(msg("c1", "alice", "/stop")).await;
+    for _ in 0..2000 {
+        if mock.dropped.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        mock.dropped.load(Ordering::SeqCst),
+        1,
+        "排队期取消应 abort run future（acquire await 点级联生效）"
+    );
+    tokio::time::timeout(Duration::from_secs(2), h)
+        .await
+        .expect("命令 task 应随排队取消收尾")
+        .unwrap();
+    let inbox = ctx.inbox.lock().await.clone();
+    assert!(
+        inbox.iter().any(|t| t.contains("已停止委托副轮")),
+        "排队期 /stop 也应回已停止回执: {inbox:?}"
+    );
+    drop_db(ctx.db).await;
+}
+
+/// v1.58 SIGHUP 重建回归：set_delegate 重建委托表（SIGHUP 热载路径）后，
+/// 在飞副轮不受影响（持有旧 Arc 继续跑、注册不变），/stop 仍能中止旧副轮。
+#[tokio::test]
+async fn delegate_sighup_reload_keeps_inflight_runs() {
+    let _serial = SERIAL.lock().await;
+    let ctx = build(Auth::new(vec!["alice".into()])).await;
+    let mock = MockDelegate::new();
+    ctx.disp
+        .set_delegate(Some(mock.clone() as Arc<dyn crate::delegate::DelegateApi>));
+    let disp = ctx.disp.clone();
+    let h = tokio::spawn(async move {
+        disp.handle(msg("c1", "alice", "/delegate review 旧表副轮"))
+            .await;
+    });
+    assert!(wait_delegate_registered(&ctx.disp, "c1").await);
+    // SIGHUP 热载：重建委托表（新 mock 实例——生产 = main 重建 DelegateApi）。
+    let mock2 = MockDelegate::new();
+    ctx.disp
+        .set_delegate(Some(mock2.clone() as Arc<dyn crate::delegate::DelegateApi>));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        mock.dropped.load(Ordering::SeqCst),
+        0,
+        "重建表不应影响在飞副轮（持有旧 Arc 继续跑）"
+    );
+    assert_eq!(
+        delegate_run_count(&ctx.disp, "c1").await,
+        1,
+        "在飞副轮注册应保留"
+    );
+    // /stop 仍可中止旧副轮（注册表持有的 AbortHandle 与表重建无关）。
+    ctx.disp.handle(msg("c1", "alice", "/stop")).await;
+    for _ in 0..2000 {
+        if mock.dropped.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        mock.dropped.load(Ordering::SeqCst),
+        1,
+        "重建表后 /stop 仍应中止旧副轮"
+    );
+    tokio::time::timeout(Duration::from_secs(2), h)
+        .await
+        .expect("命令 task 应随副轮中止收尾")
+        .unwrap();
+    drop_db(ctx.db).await;
+}
+
+/// v1.58：LRU 驱逐豁免矩阵扩展——有在飞委托副轮（delegate_run 非空）的
+/// conv 不被驱逐（句柄丢失 = /stop 失去副轮取消入口）；无副轮的静默会话
+/// 照常驱逐。
+#[tokio::test]
+async fn conv_state_lru_exempts_delegate_runs() {
+    let _serial = SERIAL.lock().await;
+    let ctx = build(Auth::new(vec!["alice".into()])).await;
+    ctx.disp
+        .with_conv("c_idle", |cs| cs.idle_override = Some(Duration::ZERO))
+        .await;
+    let jh = tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    });
+    ctx.disp
+        .with_conv("c_del", |cs| {
+            cs.delegate_run.push(DelegateRunHandle {
+                id: next_delegate_run_id(),
+                abort: jh.abort_handle(),
+                name: "review".into(),
+                started: std::time::Instant::now(),
+            });
+            cs.idle_override = Some(Duration::ZERO);
+        })
+        .await;
+    // 回拨 last_touched：两个 conv 都成最旧候选（cap=1 强制二选一）。
+    {
+        let mut map = ctx.disp.conv_states.lock().await;
+        for k in ["c_idle", "c_del"] {
+            if let Some(cs) = map.get_mut(k) {
+                cs.last_touched = cs
+                    .last_touched
+                    .checked_sub(Duration::from_secs(3600))
+                    .unwrap_or(cs.last_touched);
+            }
+        }
+    }
+    let removed = ctx.disp.evict_idle_conv_states(1).await;
+    assert_eq!(removed, 1, "应驱逐 1 个（c_idle）");
+    let map = ctx.disp.conv_states.lock().await;
+    assert!(
+        map.contains_key("c_del"),
+        "有在飞副轮的 conv 应豁免驱逐（句柄丢失 = /stop 失效）"
+    );
+    assert!(!map.contains_key("c_idle"), "静默会话照常驱逐");
+    drop(map);
+    drop_db(ctx.db).await;
+}

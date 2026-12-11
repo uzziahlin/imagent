@@ -852,6 +852,23 @@ impl Dispatcher {
             }
         }
         let running = self.with_conv(&conv.0, |cs| cs.running.take()).await;
+        // v1.58：在飞委托副轮——/stop 同步中止（`/delegate` 命令与 agent 侧
+        // `kind=delegate` socket 路径的注册都在此收口）。DelegateApi 无协议
+        // 中断通道，对齐无能力位 backend 的**立即 abort** 先例（session 侧
+        // v1.37 分流的无能力位分支）：abort → api.run future drop → backend
+        // spawn 的 kill_on_drop 杀副子进程。已结束（is_finished）的收尾竞态
+        // 条目不 abort——结果由副轮自身路径回传/回包。
+        let delegate_runs = self
+            .with_conv(&conv.0, |cs| std::mem::take(&mut cs.delegate_run))
+            .await;
+        let mut d_stopped: Vec<String> = Vec::new();
+        for h in &delegate_runs {
+            if h.abort.is_finished() {
+                continue;
+            }
+            h.abort.abort();
+            d_stopped.push(h.name.clone());
+        }
         // 三态：Aborted（真中断）/ Completed（收尾期竞态——join 已结束，abort 无效
         // 却曾谎报「已中断」）/ None（无在飞任务，走标记/排队分支）。
         // Completed 场景：backend.run 已返回、run_agent_round 还在收尾（卡片
@@ -893,6 +910,8 @@ impl Dispatcher {
             //（typing、store 查询、转录推导等多段 await）内查无在飞句柄。
             // runner 持 conv 锁贯穿整个循环——try_lock 失败 ⇒ runner 活着但
             // 轮未注册：设停止标记，runner 循环在起跑前拦截本批。
+            // v1.58：副轮在飞时同样复查 runner 存活性（副轮与 runner 独立，
+            // 用户 /stop 的意图是停一切在飞任务——主轮可能恰在批窗口）。
             let lock = self.acquire_conv_lock(&conv.0).await;
             if lock.try_lock().is_err() {
                 self.with_conv(&conv.0, |cs| cs.stop_requested = Some(super::now_secs()))
@@ -944,7 +963,7 @@ impl Dispatcher {
         // 真机校准（2026-08）：回执走命令卡（卡片平台渲染卡片，纯文本平台由
         // trait 默认降级文本）——中断时刻本就伴随 ⏹ 终态卡 + 快捷操作卡，夹
         // 一条纯文本 ack 视觉割裂。标题承载结论，正文承载排队语义。
-        let (title, body): (&str, String) = if completed {
+        let (mut title, mut body): (&str, String) = if completed {
             match queued {
                 0 => (
                     "✅ 任务刚已完成（未中断）",
@@ -977,6 +996,29 @@ impl Dispatcher {
                 ),
             }
         };
+        // v1.58：副轮停止信息并入回执——主轮在飞/刚完成时正文附加一行；
+        // 仅副轮在飞（无主轮可中断）时标题改为「已停止委托副轮」（对齐
+        // 「已中断当前任务」口径），排队语义正文保留。
+        if !d_stopped.is_empty() {
+            let d_note = format!(
+                "已停止 {} 个委托副轮（{}）。",
+                d_stopped.len(),
+                d_stopped.join("、")
+            );
+            if aborted || completed {
+                if !body.is_empty() {
+                    body.push(' ');
+                }
+                body.push_str(&d_note);
+            } else {
+                title = "🛑 已停止委托副轮";
+                body = if body.is_empty() {
+                    d_note
+                } else {
+                    format!("{d_note} {body}")
+                };
+            }
+        }
         if let Err(e) = self
             .platform
             .send_command_card(conv, title, &body, &[], hint)

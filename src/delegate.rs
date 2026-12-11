@@ -413,6 +413,7 @@ mod tests {
                 name: "x".into(),
                 prompt: "y".into(),
                 timeout_secs: None,
+                conv_id: None,
             })
             .await
             .unwrap_err();
@@ -534,6 +535,7 @@ timeout_secs = 60
                 name: "bg".into(),
                 prompt: "test".into(),
                 timeout_secs: None,
+                conv_id: None,
             })
             .await
             .expect("副轮应返回 Ok 保留主回复");
@@ -620,6 +622,7 @@ timeout_secs = 60
                 name: "ok".into(),
                 prompt: "test".into(),
                 timeout_secs: None,
+                conv_id: None,
             })
             .await
             .expect("副轮应成功");
@@ -712,6 +715,7 @@ timeout_secs = 60
                 name: "fail".into(),
                 prompt: "test".into(),
                 timeout_secs: None,
+                conv_id: None,
             })
             .await
             .unwrap_err();

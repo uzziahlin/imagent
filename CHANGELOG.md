@@ -2,6 +2,21 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.58.0] — 2026-12-11
+
+> 委托编排批 2——副轮取消传播：用户 /stop 后副轮秒级收口（此前最长再烧 1h 预算）、/delegate 副轮获得取消入口与 /status 在飞可见性。v1.56.0 立项批 1 的既定批 2（CHANGELOG.md 唯一显式遗留）。
+
+### Added
+- **agent 侧 EOF 级联 abort**：handle_delegate_socket 改 select! 三分支（连接 EOF / 副轮完成 / 硬预算兜底）——EOF（调用方死亡级联：/stop 杀主轮子进程 → mcp server stdin EOF → socket 断连）显式 abort 副轮 task，api.run future drop → 既有 kill_on_drop 杀副子进程；**副轮不再跑满 1h 预算（秒级收口）**，硬预算保留为第二道兜底（实现侧超时未生效的 bug 防线）；副轮 task panic 按失败回执不吞
+- **副轮注册与 /stop 取消入口**：ConvState 增 `delegate_run: Vec<DelegateRunHandle>`（进程内单调 id 并发注册/精确摘除防 ABA；**LRU 驱逐豁免 ④**——句柄丢失 = /stop 失效）——/delegate 命令与 agent 侧 socket 路径统一注册；/stop 在飞时全量 take + 立即 abort + 回「🛑 已停止委托副轮（N 个：…）」（对齐 v1.37 立即 abort 先例；/stop all 同样中止）；排队期取消覆盖（Semaphore acquire 等待中取消即终止，无闸位泄漏）
+- **/status 在飞可见性**：本会话任务在跑判定计入副轮；全局明细加副轮行（非 admin 只见本会话条目）
+- 数据通路：DelegateRequest 增 conv_id（parse 不再丢弃报文字段；缺失/空白 = None 兼容旧报文；**trait 签名不动**，RoundContext.conv_id 保持 "delegate" 隔离语义——Off 档审批行为零变化）
+- 测试：+6 用例（EOF 级联 abort / /stop×副轮 socket 回包 / 命令路径中止 / 排队期取消 / SIGHUP 重建回归 / LRU 驱逐豁免）——workspace 1602 绿
+
+### Changed
+- 被中止副轮不计 delegate_errors（/stats 失败率口径=不含用户主动中止；系统失败照计——有意取舍，单列 cancelled 指标可后续迭代）
+
+
 ## [1.57.0] — 2026-12-11
 
 > SPA per-run 后台未完成 mark 消费——驾驶舱现在能看出「哪一条具体回复带了后台未完成」（v1.54.0 侧栏徽标是进程级最近值断面；本批补齐 v1.55.0 CHANGELOG 自述的「SPA 渲染消费可选后补」）。

@@ -569,6 +569,30 @@ pub(super) struct RoundHandle {
     pub(super) snapshot: Arc<std::sync::Mutex<RoundSnapshot>>,
 }
 
+/// v1.58：在飞委托副轮句柄（/stop 中断入口 + /status 在飞可见性）。副轮可
+/// 并发（`/delegate` 连发、与 agent 侧 MCP 调用并存），故 ConvState 持
+/// Vec——单槽顶替会让先到副轮失去取消入口（跑满预算）。`abort` 触发后
+/// `api.run` future drop → backend spawn 的 kill_on_drop 杀副子进程（
+/// [`crate::delegate::DelegateApi`] 契约注明的取消依赖）。
+#[derive(Clone, Debug)]
+pub(super) struct DelegateRunHandle {
+    /// 注册 id（进程内单调；收尾摘除按 id 精确移除，防同名连续两轮的 ABA）。
+    pub(super) id: u64,
+    pub(super) abort: tokio::task::AbortHandle,
+    /// 委托名（/status 展示 + /stop 回执文案）。
+    pub(super) name: String,
+    /// 副轮起跑时刻（/status 已跑时长）。
+    pub(super) started: std::time::Instant,
+}
+
+/// 副轮注册 id 发号器（进程内单调；static 免 Dispatcher 依赖——socket 连接
+/// task 是无 &self 的关联函数）。
+static DELEGATE_RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn next_delegate_run_id() -> u64 {
+    DELEGATE_RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// T8（v13 安全批）：webhook 暴露面摘要——`/doctor` 安全自检的入口面数据源。
 /// core 拿不到 Config 与 webhook server 的绑定事实（server 在 main 装配），
 /// 由 main 在 spawn webhook server 处把判定原料注入 Dispatcher（风格对齐
@@ -803,6 +827,11 @@ pub(crate) struct ConvState {
     /// 在飞 agent 轮次句柄（原 `running` map，`/stop` 中断用；/compact 摘要
     /// 轮同样注册）。同 conv 轮次串行（conv 锁保证），插入/移除无 ABA。
     running: Option<RoundHandle>,
+    /// v1.58：在飞委托副轮句柄集（`/delegate` 命令与 `kind=delegate` socket
+    /// 路径注册；`/stop` 中断入口 + `/status` 可见性）。副轮不占 conv 串行
+    /// 锁、可并发——Vec 按 id 注册/摘除（注册点 [`register_delegate_run`]，
+    /// 收尾摘除 [`unregister_delegate_run`]，/stop 全量 take）。
+    delegate_run: Vec<DelegateRunHandle>,
     /// 批处理队列（原 `queues` map）——runner 在飞期间到达的消息暂存。
     /// **Some = runner 活跃**（含取批后的空 Vec：L4 留空不删语义），None =
     /// 无 runner。入队与取批同锁原子判定，杜绝 lost-wakeup。排队元素：内存
@@ -828,6 +857,7 @@ impl Default for ConvState {
             round_initiator: None,
             queued_hint: None,
             running: None,
+            delegate_run: Vec::new(),
             queue: None,
             last_touched: Instant::now(),
         }
@@ -855,6 +885,7 @@ impl ConvState {
             && self.round_initiator.is_none()
             && self.queued_hint.is_none()
             && self.running.is_none()
+            && self.delegate_run.is_empty()
             && self.queue.is_none()
     }
 }
@@ -862,6 +893,37 @@ impl ConvState {
 /// per-conv 状态表句柄：Dispatcher 持有；需要跨任务共享的读取方（CardSession
 /// patcher 的排队提示快照、权限 socket 任务的发起者锚定）经 Arc clone 拿同表。
 pub(crate) type ConvStates = Arc<Mutex<HashMap<String, ConvState>>>;
+
+/// ConvState 写路径核心（entry 建立与 last_touched 刷新、回空剪除）。独立
+/// 函数形态供无 Dispatcher 引用的共享句柄消费方（socket 连接 task 的副轮
+/// 注册/摘除）复用同一份 entry/剪除语义；[`Dispatcher::with_conv`] 是
+/// &self 薄封装。
+async fn conv_state_write<R>(
+    states: &ConvStates,
+    conv: &str,
+    f: impl FnOnce(&mut ConvState) -> R,
+) -> R {
+    let mut map = states.lock().await;
+    let cs = map.entry(conv.to_string()).or_default();
+    cs.last_touched = Instant::now();
+    let r = f(cs);
+    if cs.is_empty() {
+        map.remove(conv);
+    }
+    r
+}
+
+/// v1.58：在飞副轮注册（`/delegate` 命令与 `kind=delegate` socket 路径共用；
+/// socket 连接 task 无 Dispatcher 引用，经本函数与 with_conv 同语义写表）。
+pub(super) async fn register_delegate_run(states: &ConvStates, conv: &str, h: DelegateRunHandle) {
+    conv_state_write(states, conv, |cs| cs.delegate_run.push(h)).await;
+}
+
+/// v1.58：副轮收尾摘除（按 id 精确移除——同 conv 并发多副轮互不误删；
+/// /stop 已全量 take 时 retain 不命中为 no-op）。
+pub(super) async fn unregister_delegate_run(states: &ConvStates, conv: &str, id: u64) {
+    conv_state_write(states, conv, |cs| cs.delegate_run.retain(|h| h.id != id)).await;
+}
 
 /// T12：Bitable 数据面共享句柄（Dispatcher 与 permission socket accept task
 /// 共享——`kind=bitable` 请求在连接处理里读当前值，SIGHUP 热改即时可见）。
@@ -1243,14 +1305,7 @@ impl Dispatcher {
     /// 回到全空（[`ConvState::is_empty`]）则删 entry（表不积空 entry）。写路径
     /// 入口。
     async fn with_conv<R>(&self, conv: &str, f: impl FnOnce(&mut ConvState) -> R) -> R {
-        let mut map = self.conv_states.lock().await;
-        let cs = map.entry(conv.to_string()).or_default();
-        cs.last_touched = Instant::now();
-        let r = f(cs);
-        if cs.is_empty() {
-            map.remove(conv);
-        }
-        r
+        conv_state_write(&self.conv_states, conv, f).await
     }
 
     /// 只读窥视（无则 None；不建 entry、不触碰 last_touched——读路径不给 LRU
@@ -1268,7 +1323,9 @@ impl Dispatcher {
     ///    改变批处理语义（在内存排队、行还在 store 的消息将等不到下一轮）；
     /// ③ 有挂起审批（PermissionRouter pending）——对齐 feishu 侧 ConvState
     ///    「挂起审批不动」的豁免语义（本表只丢提示去重时间戳，但驱逐活跃
-    ///    等待中的会话徒增噪音）。
+    ///    等待中的会话徒增噪音）；
+    /// ④ v1.58：有在飞委托副轮（delegate_run 非空）——同 ①，句柄丢失会让
+    ///    /stop 失去副轮取消入口。
     /// router 的 pending 查询是 async（临界区内不可调用），故三段式：锁内
     /// 快照候选 → 锁外查 router → 锁内复核（last_touched 未变且仍非豁免）
     /// 再驱逐。被驱逐 conv 再来消息时从干净状态开始（等价重启语义：内存
@@ -1282,7 +1339,9 @@ impl Dispatcher {
                 return 0;
             }
             map.iter()
-                .filter(|(_, cs)| cs.running.is_none() && cs.queue.is_none())
+                .filter(|(_, cs)| {
+                    cs.running.is_none() && cs.queue.is_none() && cs.delegate_run.is_empty()
+                })
                 .map(|(k, cs)| (cs.last_touched, k.clone()))
                 .collect()
         };
@@ -1304,7 +1363,10 @@ impl Dispatcher {
                 break;
             }
             let still_idle = map.get(&conv).is_some_and(|cs| {
-                cs.last_touched == t && cs.running.is_none() && cs.queue.is_none()
+                cs.last_touched == t
+                    && cs.running.is_none()
+                    && cs.queue.is_none()
+                    && cs.delegate_run.is_empty()
             });
             if still_idle {
                 map.remove(&conv);

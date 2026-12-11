@@ -357,7 +357,9 @@ impl Dispatcher {
                 // v1.31：委托编排——name/prompt 转注入的 DelegateApi（main 装配的
                 // 副后端 one-shot 运行器），不进 router（无 IM 交互），结果一行
                 // JSON 回写。长任务：连接挂到副轮跑完（MCP 侧读超时已对齐预算）。
-                Self::handle_delegate_socket(stream, delegate, conv, &req).await;
+                // v1.58：conv_states 传入——副轮 AbortHandle 注册进 ConvState
+                //（/stop 中断入口 + /status 可见性），EOF/超时级联 abort。
+                Self::handle_delegate_socket(stream, delegate, conv_states, conv, &req).await;
             }
             SocketKind::Permission => {
                 Self::handle_permission_kind_socket(
@@ -792,6 +794,15 @@ impl Dispatcher {
     /// `{"kind":"delegate","ok":false,"error":"..."}`。不进 router（无 IM 交互）；
     /// 连接挂到副轮跑完（MCP 侧读超时已对齐委托预算，见 mcp.rs）。
     ///
+    /// v1.58 取消传播：副轮 spawn 成独立 task 并把 AbortHandle 注册进
+    /// ConvState（`/stop` 中断入口 + `/status` 可见性）；select 监听
+    /// 「连接 EOF / 副轮完成 / 硬预算兜底」三路——EOF（调用方死亡：/stop
+    /// abort 主轮 → claude 子进程死 → mcp stdin EOF → server 退出 → 连接
+    /// 关闭）或超时分支完成时显式 abort 副轮 task（JoinHandle drop 是
+    /// detach 不是取消），`api.run` future drop → backend spawn 的
+    /// kill_on_drop 杀副子进程（[`crate::delegate::DelegateApi`] 契约），
+    /// 副轮不再跑满预算。
+    ///
     /// socket 侧硬预算 = 条目预算上限（3600s）+ 120s 余量——实现侧自带的
     /// 超时（min(工具请求, 条目上限)）先于此到达，触达即实现违约（bug 兜底，
     /// 防连接 task 永挂）。
@@ -799,6 +810,7 @@ impl Dispatcher {
     async fn handle_delegate_socket(
         mut stream: tokio::net::UnixStream,
         delegate: super::DelegateHandle,
+        conv_states: super::ConvStates,
         conv: ConvId,
         req: &serde_json::Value,
     ) {
@@ -826,10 +838,77 @@ impl Dispatcher {
             .await;
             return;
         };
+        // v1.58：副轮独立 task + ConvState 注册（同 conv 并发多副轮按 id
+        // 并存）。reg_conv 取报文 conv_id（= 连接 conv，报文即来源），缺省
+        // 兜底连接 conv（旧版报文不带 conv_id 时的关联锚）。
+        let run_task = tokio::spawn({
+            let api = api.clone();
+            let dr = dr.clone();
+            async move { api.run(&dr).await }
+        });
+        let reg_conv = dr.conv_id.clone().unwrap_or_else(|| conv.0.clone());
+        let rid = super::next_delegate_run_id();
+        super::register_delegate_run(
+            &conv_states,
+            &reg_conv,
+            super::DelegateRunHandle {
+                id: rid,
+                abort: run_task.abort_handle(),
+                name: dr.name.clone(),
+                started: std::time::Instant::now(),
+            },
+        )
+        .await;
+        // EOF/超时分支的 abort 用独立 AbortHandle 副本——select 的 run 分支
+        // move JoinHandle，handler 内不能再用它本身（abort_handle 共享同一
+        // registration，多副本 abort 无碍）。
+        let run_abort = run_task.abort_handle();
         const DELEGATE_SOCK_HARD_BUDGET: std::time::Duration =
             std::time::Duration::from_secs(3600 + 120);
-        match tokio::time::timeout(DELEGATE_SOCK_HARD_BUDGET, api.run(&dr)).await {
-            Ok(Ok(text)) => {
+        // EOF 监听：MCP 侧写完请求即等回复，正常期间不再发数据——读到 0 字节
+        //（或读错误）= 对端死亡。协议外的零星数据丢弃继续读（分支只在真 EOF
+        // 完成，防中途数据被误判成断连）。
+        let wait_stream_eof = async {
+            use tokio::io::AsyncReadExt;
+            let mut eof_buf = [0u8; 64];
+            loop {
+                match stream.read(&mut eof_buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => continue,
+                }
+            }
+        };
+        enum DelegateOutcome {
+            /// 副轮跑完（含运行失败——Err 文案透传调用方）。
+            Done(std::result::Result<String, String>),
+            /// /stop 中止副轮（注册表 abort 命中，连接尚在——回错误告知）。
+            Cancelled,
+            /// 连接 EOF（调用方死亡级联）——副轮已中止，对端已断不回包。
+            Eof,
+            /// 硬预算兜底触达（实现侧超时未生效的 bug 兜底）。
+            TimedOut,
+        }
+        let outcome = tokio::select! {
+            _ = wait_stream_eof => {
+                run_abort.abort();
+                DelegateOutcome::Eof
+            }
+            res = run_task => match res {
+                Ok(r) => DelegateOutcome::Done(r),
+                Err(e) if e.is_cancelled() => DelegateOutcome::Cancelled,
+                // 副轮 task panic（DelegateApi 实现 bug）——按失败回包，不吞。
+                Err(_) => DelegateOutcome::Done(Err("委托副轮异常终止（内部错误）".into())),
+            },
+            _ = tokio::time::sleep(DELEGATE_SOCK_HARD_BUDGET) => {
+                run_abort.abort();
+                DelegateOutcome::TimedOut
+            }
+        };
+        // 收尾摘除注册（/stop 已全量 take 时 retain 不命中为 no-op；EOF/
+        // 超时/完成三路统一走此点，防注册残留把已结束副轮误当在飞）。
+        super::unregister_delegate_run(&conv_states, &reg_conv, rid).await;
+        match outcome {
+            DelegateOutcome::Done(Ok(text)) => {
                 info!(
                     target: "imagent::core",
                     conv_id = %conv.0,
@@ -839,7 +918,7 @@ impl Dispatcher {
                 );
                 Self::write_delegate_reply(&mut stream, true, Some(&text)).await;
             }
-            Ok(Err(err)) => {
+            DelegateOutcome::Done(Err(err)) => {
                 warn!(
                     target: "imagent::core",
                     conv_id = %conv.0,
@@ -849,7 +928,29 @@ impl Dispatcher {
                 );
                 Self::write_delegate_reply(&mut stream, false, Some(&err)).await;
             }
-            Err(_) => {
+            DelegateOutcome::Cancelled => {
+                info!(
+                    target: "imagent::core",
+                    conv_id = %conv.0,
+                    delegate = %dr.name,
+                    "delegate 副轮被 /stop 中止（注册表 abort 命中），回错误"
+                );
+                Self::write_delegate_reply(
+                    &mut stream,
+                    false,
+                    Some("委托运行已被用户停止（/stop 中断）"),
+                )
+                .await;
+            }
+            DelegateOutcome::Eof => {
+                warn!(
+                    target: "imagent::core",
+                    conv_id = %conv.0,
+                    delegate = %dr.name,
+                    "delegate 连接 EOF（调用方死亡）——副轮已中止（kill_on_drop 收口），不回包"
+                );
+            }
+            DelegateOutcome::TimedOut => {
                 error!(
                     target: "imagent::core",
                     conv_id = %conv.0,

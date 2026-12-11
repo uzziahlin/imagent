@@ -32,6 +32,11 @@ pub struct DelegateRequest {
     /// 调用方期望的预算（秒）。生效值 = min(本值, 条目上限)——只能调低；
     /// None = 用条目缺省。
     pub timeout_secs: Option<u64>,
+    /// 发起会话（socket 报文 `conv_id` / `/delegate` 命令所在 conv）。None =
+    /// 无关联（旧版 MCP 报文不带）。主进程侧用于在飞副轮的 conv 关联注册
+    ///（/stop 中断入口与 /status 可见性），不透传给副后端执行环境（副轮
+    /// Off 档隔离语义不变）。
+    pub conv_id: Option<String>,
 }
 
 /// 委托名与一句话描述（工具描述 / `/delegate list` 展示用；`agent` 是副后端
@@ -76,10 +81,18 @@ pub fn parse_delegate_request(req: &Value) -> Option<DelegateRequest> {
         .get("timeout_secs")
         .and_then(|v| v.as_u64())
         .filter(|s| *s > 0);
+    // v1.58：报文 conv_id 保留（此前丢弃）——在飞副轮的 conv 关联注册
+    //（/stop 中断 / /status 可见性）需要它；缺失/空白 = None，不拒请求。
+    let conv_id = req
+        .get("conv_id")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     Some(DelegateRequest {
         name,
         prompt,
         timeout_secs,
+        conv_id,
     })
 }
 
@@ -88,7 +101,8 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// 报文解析：name/prompt 必填（空白即拒），timeout_secs 可选（0/缺失=None）。
+    /// 报文解析：name/prompt 必填（空白即拒），timeout_secs 可选（0/缺失=None）；
+    /// v1.58 起 conv_id 保留透传（缺失/空白 = None，不拒请求）。
     #[test]
     fn parse_delegate_request_shape() {
         let req = parse_delegate_request(&json!({
@@ -102,6 +116,11 @@ mod tests {
         assert_eq!(req.name, "review", "name 应 trim");
         assert_eq!(req.prompt, "检查最近一次提交");
         assert_eq!(req.timeout_secs, Some(300));
+        assert_eq!(
+            req.conv_id.as_deref(),
+            Some("feishu:ou_x"),
+            "conv_id 应保留（副轮 conv 关联注册的数据通路）"
+        );
 
         assert_eq!(
             parse_delegate_request(&json!({"name": "a", "prompt": "  "})),
@@ -123,6 +142,19 @@ mod tests {
             parse_delegate_request(&json!({"name": "a", "prompt": "x", "timeout_secs": 0}))
                 .unwrap()
                 .timeout_secs,
+            None
+        );
+        // conv_id 缺失 / 空白 → None（不拒请求——旧版报文兼容）。
+        assert_eq!(
+            parse_delegate_request(&json!({"name": "a", "prompt": "x"}))
+                .unwrap()
+                .conv_id,
+            None
+        );
+        assert_eq!(
+            parse_delegate_request(&json!({"name": "a", "prompt": "x", "conv_id": "   "}))
+                .unwrap()
+                .conv_id,
             None
         );
     }

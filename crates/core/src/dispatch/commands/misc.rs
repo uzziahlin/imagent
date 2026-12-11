@@ -329,9 +329,12 @@ impl Dispatcher {
         // 单表（原 running/queues 两表），一次锁内取齐三份数据（原子快照，
         // 输出与旧版一致）。
         let admin = self.is_admin(sender);
-        let (running_here, queued_here, in_flight, running_detail) = {
+        let (running_here, queued_here, in_flight, running_detail, delegate_detail) = {
             let states = self.conv_states.lock().await;
-            let running_here = states.get(&conv.0).is_some_and(|cs| cs.running.is_some());
+            // v1.58：在飞副轮也算「本会话任务在跑」（用户视角同为进行中任务）。
+            let running_here = states
+                .get(&conv.0)
+                .is_some_and(|cs| cs.running.is_some() || !cs.delegate_run.is_empty());
             let queued_here = states
                 .get(&conv.0)
                 .and_then(|cs| cs.queue.as_ref())
@@ -367,7 +370,37 @@ impl Dispatcher {
                     format!("\n- {digest} · 已跑 {run}{mark}")
                 })
                 .collect::<Vec<_>>();
-            (running_here, queued_here, in_flight, running_detail)
+            // v1.58：在飞委托副轮行（最小面：名 + 已跑时长；过滤口径对齐
+            // running_detail——非 admin 只保留本会话条目）。副轮不占全局轮次
+            // 闸（round_gate），独立于 in_flight 计数展示。
+            let delegate_detail = states
+                .iter()
+                .filter(|(rc, cs)| {
+                    !cs.delegate_run.is_empty() && (admin || rc.as_str() == conv.0.as_str())
+                })
+                .flat_map(|(rc, cs)| cs.delegate_run.iter().map(move |h| (rc.as_str(), h)))
+                .map(|(rc, h)| {
+                    let secs = h.started.elapsed().as_secs();
+                    let run = if secs < 60 {
+                        format!("{secs}s")
+                    } else {
+                        format!("{}m{}s", secs / 60, secs % 60)
+                    };
+                    let mark = if rc == conv.0.as_str() {
+                        "（本会话）"
+                    } else {
+                        ""
+                    };
+                    format!("\n- 🔀 副轮 {} · 已跑 {run}{mark}", h.name)
+                })
+                .collect::<Vec<_>>();
+            (
+                running_here,
+                queued_here,
+                in_flight,
+                running_detail,
+                delegate_detail,
+            )
         };
         // P2（code-review v13）：全局并发护栏——「在飞轮次 X/Y（上限）」；上限 0
         //（不限制）显示 X（无上限）。取实时在飞数而非 gauge（running 表同源）。
@@ -437,13 +470,14 @@ impl Dispatcher {
             None => "\n- 🌙 后台任务：正常".to_string(),
         };
         let text = format!(
-                            "📊 当前状态\n- 🤖 后端：{}（{}）\n- 💬 本会话：{}，排队 {} 条\n- 🔗 会话：{sess_desc}{ctx_line}\n- 📁 工作目录：{}\n- 🏃 全局：{in_flight_line}{}{bg_line}\n- ⏱️ 运行时长：{}",
+                            "📊 当前状态\n- 🤖 后端：{}（{}）\n- 💬 本会话：{}，排队 {} 条\n- 🔗 会话：{sess_desc}{ctx_line}\n- 📁 工作目录：{}\n- 🏃 全局：{in_flight_line}{}{}{bg_line}\n- ⏱️ 运行时长：{}",
                             self.backend.name(),
                             self.platform.name(),
                             if running_here { "任务在跑" } else { "无任务" },
                             queued_here,
                             wd.display(),
                             running_detail.join(""),
+                            delegate_detail.join(""),
                             format_uptime(self.started_at.elapsed()),
                         );
         self.reply(conv, &text, hint).await;
@@ -2255,6 +2289,11 @@ impl Dispatcher {
     ///   【委托·name】前缀回传。**不占主会话轮次与上下文**（副轮独立执行）；
     ///   白名单可用（与普通轮次同级——消耗 token；工具面/预算由 [[delegate]]
     ///   配置收敛，无 IM 审批闭环）。
+    ///
+    /// v1.58：副轮 spawn 成独立 task 并把 AbortHandle 注册进 ConvState
+    ///（`/stop` 中断入口 + `/status` 可见性；同 conv 连发多条 `/delegate`
+    /// 并发并存按 id 并列）——abort → `api.run` future drop → kill_on_drop
+    /// 杀副子进程。
     pub(super) async fn cmd_delegate(&self, conv: &ConvId, hint: &ReplyHint, parts: &[&str]) {
         let api = self.delegate_handle().read().clone();
         let Some(api) = api else {
@@ -2303,6 +2342,9 @@ impl Dispatcher {
             name: name.to_string(),
             prompt,
             timeout_secs: None,
+            // conv 关联透传（注册进 ConvState 的锚；副后端执行环境不透传，
+            // Off 档隔离语义不变）。
+            conv_id: Some(conv.0.clone()),
         };
         // 先回执再跑：副轮可到分钟级，无回执会被当没收到。
         self.reply(
@@ -2311,14 +2353,55 @@ impl Dispatcher {
             hint,
         )
         .await;
-        match api.run(&req).await {
-            Ok(text) => {
+        // v1.58：spawn 副轮 + 注册在飞句柄（/stop 中断入口）。注册紧随 spawn
+        //（副轮秒回时注册后立即摘除，无害）；/stop 抢先 take 时收尾 retain
+        // 不命中为 no-op。
+        let rid = super::super::next_delegate_run_id();
+        let run_task = tokio::spawn({
+            let api = api.clone();
+            let req = req.clone();
+            async move { api.run(&req).await }
+        });
+        super::super::register_delegate_run(
+            &self.conv_states,
+            &conv.0,
+            super::super::DelegateRunHandle {
+                id: rid,
+                abort: run_task.abort_handle(),
+                name: name.to_string(),
+                started: std::time::Instant::now(),
+            },
+        )
+        .await;
+        let res = run_task.await;
+        // 无论成败摘除在飞注册（防残留把已结束副轮误当在飞）。
+        super::super::unregister_delegate_run(&self.conv_states, &conv.0, rid).await;
+        match res {
+            Ok(Ok(text)) => {
                 self.reply(conv, &format!("🔀【委托·{name}】\n{text}"), hint)
                     .await;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 self.reply(conv, &format!("🔀【委托·{name}】失败：{err}"), hint)
                     .await;
+            }
+            // /stop 中止：/stop 已回「已停止」回执，此处静默（不叠加失败文案）。
+            Err(e) if e.is_cancelled() => {
+                info!(
+                    target: "imagent::core",
+                    conv_id = %conv.0,
+                    delegate = %name,
+                    "委托副轮被 /stop 中止（结果不回传）"
+                );
+            }
+            // 副轮 task panic——按失败回执（不吞错）。
+            Err(_) => {
+                self.reply(
+                    conv,
+                    &format!("🔀【委托·{name}】失败：副轮异常终止（内部错误）"),
+                    hint,
+                )
+                .await;
             }
         }
     }
