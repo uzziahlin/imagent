@@ -11,7 +11,7 @@
 
 开始写代码前，**必须先读**：
 1. **`docs/ARCHITECTURE.md`** —— 当前架构总览（crate 划分、数据流、安全不变量；随迭代维护）。
-2. **`docs/` 下编号最大的 `CODE_REVIEW_vN.md`**（当前 **v13**）—— 最新深度审查清单 + 修复进度 + 迭代路线批次。改代码前先看这里，避免重复已知问题；每条 issue 带 `file:line` + 失败场景 + 修复方向（历史版本归档在 `docs/` 与 `docs/internal/`）。
+2. **`docs/` 下编号最大的 `CODE_REVIEW_vN.md`**（当前 **v14**）—— 最新深度审查清单 + 修复进度 + 迭代路线批次。改代码前先看这里，避免重复已知问题；每条 issue 带 `file:line` + 失败场景 + 修复方向（历史版本归档在 `docs/` 与 `docs/internal/`）。
 3. **`docs/DESIGN.md` / `docs/FEISHU_DESIGN.md`** —— 架构设计与飞书平台（一等公民）专项设计。
 4. **`docs/RESEARCH.md`** —— 调研结论归档（iLink 协议/合规、Claude CLI/ACP 接口、竞品对照）。
 5. **`CHANGELOG.md`** —— 各版本交付明细（当前版本以此为准，勿凭记忆）。
