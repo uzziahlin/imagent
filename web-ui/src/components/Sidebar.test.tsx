@@ -537,7 +537,7 @@ describe("Sidebar peer 通道健康徽标（v1.49）", () => {
 
 // ---------------------------------------------------------------------------
 // v1.53 后台任务告警徽标：本地窗口区块 peer 通道健康徽标之下一行（后台任务：
-// <结论>），五变体配色超时类黄 / 退出异常类红；段缺席（网关本进程尚无判定
+// <结论>），六变体配色超时类黄 / 退出异常类红；段缺席（网关本进程尚无判定
 // 记录省键 / 旧网关）不渲染——对齐 peerChannelHealth 的 starting 口径，不在
 // 常驻界面挂常绿噪音。
 // ---------------------------------------------------------------------------
@@ -582,15 +582,22 @@ describe("Sidebar 后台任务告警徽标（v1.53）", () => {
     );
   }
 
-  it("五变体徽标：超时类黄 / 退出与异常类红（文案即结论，title 带提示与判定相对时间）", () => {
-    const cases: [BackgroundTaskState, string, string][] = [
-      ["unconfirmed_timeout", "后台启动未确认", "text-amber-600"],
-      ["exited_while_unconfirmed", "后台未确认即退出", "text-rose-600"],
-      ["exited_while_active", "后台运行中即退出", "text-rose-600"],
-      ["post_zero_timeout", "后台收尾超时", "text-amber-600"],
-      ["post_zero_abnormal_exit", "后台收尾异常退出", "text-rose-600"],
-    ];
-    for (const [state, text, cls] of cases) {
+  it("六变体徽标：超时类黄 / 退出与异常类红（文案即结论，title 带提示与判定相对时间）", () => {
+    // 词表穷举锁定（v14 批B：键类型 = BackgroundTaskState 联合的 Record——
+    // 网关加变体而本表缺臂即 tsc 编译错；Object.keys 断言钉住条目数，
+    // 防误删 / 误增键）。
+    const cases: Record<BackgroundTaskState, [string, string]> = {
+      unconfirmed_timeout: ["后台启动未确认", "text-amber-600"],
+      exited_while_unconfirmed: ["后台未确认即退出", "text-rose-600"],
+      exited_while_active: ["后台运行中即退出", "text-rose-600"],
+      post_zero_timeout: ["后台收尾超时", "text-amber-600"],
+      post_zero_abnormal_exit: ["后台收尾异常退出", "text-rose-600"],
+      bg_active_timeout: ["后台活跃等待超上限", "text-amber-600"],
+    };
+    expect(Object.keys(cases).length, "词表穷举条目数").toBe(6);
+    for (const [state, [text, cls]] of Object.entries(cases) as Array<
+      [BackgroundTaskState, [string, string]]
+    >) {
       cleanup();
       mount({ hookInstalled: true, items: [], backgroundTask: bgOf(state) });
       const el = screen.getByText(`后台任务：${text}`);

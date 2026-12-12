@@ -20,9 +20,11 @@
 //!   不增长 = 目录被清空 / 条目扩展名变了），从不独立触发 degraded。
 //! - hook 链路对账：matched = hook_report_total − unmatched。sdk-cli（网关
 //!   自身会话）的上报天然 unmatched，属 benign——对账差量不直接触发判定，
-//!   判定锚在时序关系上：TurnEnd 已观测（注册表轮询看见跑完一轮）而 matched
-//!   上报迟迟不来 = Stop 钩子链路断（hook 事件改名 / peer-hook 客户端失联 /
-//!   sessionId 反查链断了）。
+//!   判定锚在时序关系上：某窗口 TurnEnd 已观测（注册表轮询看见跑完一轮）而
+//!   该窗口的 matched 上报迟迟不来 = 该窗 Stop 钩子链路断（hook 事件改名 /
+//!   peer-hook 客户端失联 / sessionId 反查链断了）。锚点 per-window 独立
+//!   （2026-12-12 修复：全局单锚会把 A 窗的断链被 B 窗的 matched 掩盖），
+//!   配对方向见 [`HOOK_OBSERVATION_GRACE`]。
 //!
 //! 降级口径（explorer 设计）：断链时看板显式 degraded（帧带状态字面量）+
 //! 一次性 warn（恢复后重新武装，防日志风暴），计数器继续累计——**不静默
@@ -43,13 +45,23 @@ use crate::metrics::METRICS;
 /// 变更）是持续态，多等 10s 无损发现速度。
 pub(crate) const ENTRIES_ZERO_HOLD: Duration = Duration::from_secs(10);
 
-/// hook 断链判定窗：TurnEnd 观测到之后，超过此时长仍没有任何 matched 上报
-///（钩子上报总量都没动 / 来了但反查不到）→ `hook_stale`。正常 TurnEnd →
-/// 钩子上报是亚秒级（Stop 钩子即时触发 + UDS 直投网关）；300s 给钩子客户端
-/// 重试 / 慢机 / 限流留足余量，同时不把「窗口正常闲置几小时」误判成断链
-///（没有 TurnEnd 就不计时）。真机若发现误报再上调（批2 遗留的「阈值待真机
-/// 校准」项，此值是首个可辩护锚点）。
+/// hook 断链判定窗：某窗口 TurnEnd 观测到之后，超过此时长该窗口仍没有覆盖
+/// 本轮的 matched 上报 → `hook_stale`。TurnEnd → 钩子上报本应亚秒级（Stop
+/// 钩子即时触发 + UDS 直投网关）；300s 给钩子客户端重试 / 慢机 / 限流留足
+/// 余量，同时不把「窗口正常闲置几小时」误判成断链（没有 TurnEnd 就不计时）。
+/// 真机若发现误报再上调（批2 遗留的「阈值待真机校准」项，此值是首个可辩护
+/// 锚点）。
 pub(crate) const HOOK_STALE_WINDOW: Duration = Duration::from_secs(300);
+
+/// hook 时序配对容忍窗（2026-12-12 修复 P1-4）：TurnEnd 由注册表轮询观测
+///（3s 一拍，`apply_snapshot` 判定产物），matched 上报由 Stop 钩子经 UDS 即时
+/// 到达（`handle_peer_report`）——**正常链路 matched 几乎恒早于观测到的
+/// turn_end 落账**（「跑完一轮→人离开」形态），判据若要求 `matched >=
+/// turn_end` 会规律性误报 hook_stale（v13 钉错方向的测试在 health.rs:393
+/// 同批更正）。GRACE 取 10s（≥2×轮询间隔 3s）：matched 早于 turn_end 不超过
+/// GRACE 视为覆盖本轮；更早的 matched（属于更早一轮的覆盖）仍判断链——真实
+/// 断链形态保持可触发。
+pub(crate) const HOOK_OBSERVATION_GRACE: Duration = Duration::from_secs(10);
 
 /// peer 通道健康状态（windows 帧 `peerChannelHealth.state` 与 `/health`
 /// peer 段共用的四值契约 + starting，字面量即 serde 输出）。
@@ -68,9 +80,10 @@ pub enum PeerChannelHealthState {
     /// 条目文件扩展名变了（scan 的文件名过滤天然忽略，不计 parse_fail）。
     NoEntries,
     /// hook 链路断链：钩子已安装（hookInstalled=true）且注册表健康（条目在
-    /// 场——看板能看到窗口状态），但 TurnEnd 观测后 [`HOOK_STALE_WINDOW`]
-    /// 内没有任何 matched 上报。轮询路径与钩子路径本就独立，此状态表达
-    /// 「跑完一轮的自动同步不来了」而非「看板瞎了」。
+    /// 场——看板能看到窗口状态），但**任一窗口** TurnEnd 观测后
+    /// [`HOOK_STALE_WINDOW`] 内没有覆盖本轮的 matched 上报（锚点 per-window
+    /// 独立判定，2026-12-12）。轮询路径与钩子路径本就独立，此状态表达
+    /// 「某窗跑完一轮的自动同步不来了」而非「看板瞎了」。
     HookStale,
     /// 不可判定：entries 归零但持续不足 [`ENTRIES_ZERO_HOLD`]（启动首扫前
     /// 的短暂窗口）。windows 帧投影收敛为省略键（见
@@ -114,6 +127,39 @@ impl PeerChannelHealth {
     }
 }
 
+/// 单窗口的 hook 时序锚点（per-window，2026-12-12：全局单锚会把 A 窗的断链
+/// 被 B 窗的 matched 掩盖——「跑完一轮」与「上报到达」必须逐窗配对）。
+#[derive(Debug, Default)]
+struct WindowHookAnchor {
+    /// 该窗口最近一次 TurnEnd 观测时刻（apply_snapshot 产物，push 与否都算）。
+    last_turn_end: Option<Instant>,
+    /// 该窗口最近一次钩子上报 matched（反查到该窗口）时刻。
+    last_matched_report: Option<Instant>,
+}
+
+impl WindowHookAnchor {
+    /// 该窗口的 hook 断链判定：TurnEnd 之后没有覆盖本轮的 matched 上报、且已
+    /// 过 [`HOOK_STALE_WINDOW`]。`matched + GRACE >= turn_end` = 本轮的自动
+    /// 同步已到（matched 允许早于观测到的 turn_end 一个
+    /// [`HOOK_OBSERVATION_GRACE`] 窗——配对方向依据见该常量文档）。
+    ///
+    /// 锚点无 GC（最小改法）：窗口名是注册表自报名，同名窗口重开即覆盖旧锚；
+    /// 正常收尾的锚点恒 covered（`hook_stale` 恒 false），对判定无贡献；仅
+    /// 「断链后窗口又关闭」的锚点保持 stale——链路确实断过，属真实信号。
+    fn hook_stale(&self, now: Instant) -> bool {
+        let Some(turn_end) = self.last_turn_end else {
+            return false;
+        };
+        if self
+            .last_matched_report
+            .is_some_and(|matched| matched + HOOK_OBSERVATION_GRACE >= turn_end)
+        {
+            return false;
+        }
+        now.saturating_duration_since(turn_end) >= HOOK_STALE_WINDOW
+    }
+}
+
 /// 观测簿（判定所需的时序锚点；进程级单例，全局 [`BOOK`] 持有）。字段全部
 /// 由 [`observe_*`](self) 布点写入、[`HealthBook::verdict`] 纯读——方法不绑
 /// 全局静态，单测直接构造本地实例驱动（与其它测试共享的全局态互不干扰）。
@@ -123,10 +169,9 @@ struct HealthBook {
     entries_zero_since: Option<Instant>,
     /// 归零起点时的 parse_fail 值（区分两种断链形态的基线）。
     parse_fail_at_zero_start: u64,
-    /// 最近一次窗口 TurnEnd 观测时刻（apply_snapshot 产物，push 与否都算）。
-    last_turn_end: Option<Instant>,
-    /// 最近一次钩子上报 matched（反查到窗口）时刻。
-    last_matched_report: Option<Instant>,
+    /// per-window hook 时序锚点（窗口名 → 锚）。窗口集合有界（用户手上的
+    /// Claude Code 窗口数），无 GC 必要（见 [`WindowHookAnchor::hook_stale`]）。
+    hook_anchors: std::collections::HashMap<String, WindowHookAnchor>,
     /// 最近一次已知的钩子安装态（PeerState::set_hook_installed 透传——启动
     /// 算一次 + 轮询按 HOOK_STATUS_REFRESH 重算）。
     hook_installed: bool,
@@ -159,13 +204,19 @@ impl HealthBook {
 
     /// 窗口 TurnEnd 观测（注册表轮询判定的跑完一轮，与推送闸门无关——
     /// push=false 也是真实的一轮结束）。
-    fn apply_turn_end(&mut self, now: Instant) {
-        self.last_turn_end = Some(now);
+    fn apply_turn_end(&mut self, window: &str, now: Instant) {
+        self.hook_anchors
+            .entry(window.to_string())
+            .or_default()
+            .last_turn_end = Some(now);
     }
 
     /// 钩子上报 matched（反查到窗口）观测。
-    fn apply_matched_report(&mut self, now: Instant) {
-        self.last_matched_report = Some(now);
+    fn apply_matched_report(&mut self, window: &str, now: Instant) {
+        self.hook_anchors
+            .entry(window.to_string())
+            .or_default()
+            .last_matched_report = Some(now);
     }
 
     /// 钩子安装态观测（每次重算都透传，值不变时也是幂等写）。
@@ -195,20 +246,12 @@ impl HealthBook {
         PeerChannelHealthState::Ok
     }
 
-    /// hook 断链判定：TurnEnd 之后没有 matched 上报、且已过
-    /// [`HOOK_STALE_WINDOW`]。matched ≥ TurnEnd = 该轮的自动同步已到（钩子
-    /// 链路工作正常）。
+    /// hook 断链判定（per-window）：**任一**窗口的锚点判 stale 即断链——
+    /// 各窗 matched 相互独立，B 窗正常不得掩盖 A 窗断链（2026-12-12
+    /// per-window 化的动机形态）；单窗配对方向见
+    /// [`WindowHookAnchor::hook_stale`]。
     fn hook_stale(&self, now: Instant) -> bool {
-        let Some(turn_end) = self.last_turn_end else {
-            return false;
-        };
-        if self
-            .last_matched_report
-            .is_some_and(|matched| matched >= turn_end)
-        {
-            return false;
-        }
-        now.saturating_duration_since(turn_end) >= HOOK_STALE_WINDOW
+        self.hook_anchors.values().any(|a| a.hook_stale(now))
     }
 }
 
@@ -236,13 +279,13 @@ pub(crate) fn observe_scan(entries: i64, parse_fail_total: u64, now: Instant) {
 }
 
 /// TurnEnd 观测布点（apply_snapshot 判定出 TurnEnd 事件处，push 与否都算）。
-pub(crate) fn observe_turn_end(now: Instant) {
-    BOOK.lock().apply_turn_end(now);
+pub(crate) fn observe_turn_end(window: &str, now: Instant) {
+    BOOK.lock().apply_turn_end(window, now);
 }
 
 /// 钩子上报 matched 观测布点（handle_peer_report 反查到窗口处）。
-pub(crate) fn observe_matched_report(now: Instant) {
-    BOOK.lock().apply_matched_report(now);
+pub(crate) fn observe_matched_report(window: &str, now: Instant) {
+    BOOK.lock().apply_matched_report(window, now);
 }
 
 /// 钩子安装态观测布点（PeerState::set_hook_installed 每次透传）。
@@ -387,40 +430,115 @@ mod tests {
         );
     }
 
-    /// hook 断链：钩子已安装 + TurnEnd 观测后 300s 无 matched 上报 →
-    /// hook_stale；matched 到了（哪怕晚）即解除。
+    /// hook 断链 GRACE 双形态之一（正常链路，P1-4 2026-12-12 修复回归）：
+    /// matched（UDS 即时）先于 turn_end 观测（3s 轮询滞后）落账、且差量在
+    /// [`HOOK_OBSERVATION_GRACE`] 内——「跑完一轮→人离开」这一最常见形态在
+    /// 300s 判定窗之后仍恒 ok，不得规律性误报。
+    #[test]
+    fn hook_grace_tolerates_polling_lag_without_false_positive() {
+        let t = t0();
+        let mut book = HealthBook::default();
+        book.apply_hook_installed(true);
+        book.apply_scan(16, 0, t);
+        // 真实事件序：Stop 钩子 t+8 到达（亚秒级 UDS），TurnEnd 下一次轮询
+        // t+10 才被观测——GRACE（10s）内覆盖本轮。
+        book.apply_matched_report("win", t + Duration::from_secs(8));
+        book.apply_turn_end("win", t + Duration::from_secs(10));
+        assert_eq!(
+            book.verdict(16, 0, t + Duration::from_secs(400)),
+            PeerChannelHealthState::Ok,
+            "matched 早于 turn_end 但差量 ≤ GRACE：覆盖本轮，不误报"
+        );
+        // 边界：matched 恰在 turn_end − GRACE 处（含等号）覆盖。
+        let mut book = HealthBook::default();
+        book.apply_hook_installed(true);
+        book.apply_scan(16, 0, t);
+        book.apply_matched_report("win", t);
+        book.apply_turn_end("win", t + Duration::from_secs(10));
+        assert_eq!(
+            book.verdict(16, 0, t + Duration::from_secs(400)),
+            PeerChannelHealthState::Ok,
+            "matched + GRACE == turn_end 边界仍覆盖"
+        );
+    }
+
+    /// hook 断链 GRACE 双形态之二（真实断链，夹具按真实事件序构造——旧版
+    /// 本测试按 `matched >= turn_end` 的错误方向钉夹具，同批更正）：matched
+    /// 远早于本轮 turn_end（属于上一轮的覆盖，本轮上报持续不来）→
+    /// turn_end + 300s 判 hook_stale；该轮上报最终到达（哪怕迟到）即解除。
     #[test]
     fn turn_end_without_matched_report_goes_hook_stale() {
         let t = t0();
         let mut book = HealthBook::default();
         book.apply_hook_installed(true);
         book.apply_scan(16, 0, t);
-        book.apply_turn_end(t + Duration::from_secs(10));
+        // 上一轮正常收尾：matched t+8（UDS 即时）、turn_end t+10（轮询观测）。
+        book.apply_matched_report("win", t + Duration::from_secs(8));
+        book.apply_turn_end("win", t + Duration::from_secs(10));
         assert_eq!(
             book.verdict(16, 0, t + Duration::from_secs(200)),
             PeerChannelHealthState::Ok,
             "窗内（<300s）不判 stale"
         );
-        assert_eq!(
-            book.verdict(16, 0, t + Duration::from_secs(400)),
-            PeerChannelHealthState::HookStale,
-            "TurnEnd 后 300s 无 matched 上报 = hook_stale"
-        );
-        // 该轮上报迟到（matched > TurnEnd）→ 解除。
-        book.apply_matched_report(t + Duration::from_secs(410));
-        assert_eq!(
-            book.verdict(16, 0, t + Duration::from_secs(500)),
-            PeerChannelHealthState::Ok
-        );
-        // 新一轮 TurnEnd 后再次断链：matched < 新 TurnEnd，重新计时。
-        book.apply_turn_end(t + Duration::from_secs(600));
+        // 新一轮 turn_end 观测在 t+600，该轮 matched 迟迟不来：t+8 的旧
+        // matched 距 turn_end 592s ≫ GRACE，不覆盖——从新 turn_end 重新计时。
+        book.apply_turn_end("win", t + Duration::from_secs(600));
         assert_eq!(
             book.verdict(16, 0, t + Duration::from_secs(700)),
-            PeerChannelHealthState::Ok
+            PeerChannelHealthState::Ok,
+            "断链窗内（<300s）不判 stale"
         );
         assert_eq!(
             book.verdict(16, 0, t + Duration::from_secs(950)),
-            PeerChannelHealthState::HookStale
+            PeerChannelHealthState::HookStale,
+            "turn_end 后 300s 仍无覆盖本轮的 matched = hook_stale（真实断链）"
+        );
+        // 该轮上报迟到到达 → 解除。
+        book.apply_matched_report("win", t + Duration::from_secs(960));
+        assert_eq!(
+            book.verdict(16, 0, t + Duration::from_secs(1000)),
+            PeerChannelHealthState::Ok
+        );
+    }
+
+    /// per-window 锚点（2026-12-12）：A 窗断链不被 B 窗的正常 matched 掩盖
+    /// ——全局单锚时代 B 窗的 matched ≥ A 窗 turn_end 会把整条通道判 ok，
+    /// 断链被掩盖；per-window 后任一窗 stale 即 hook_stale。
+    #[test]
+    fn per_window_broken_link_not_masked_by_other_window() {
+        let t = t0();
+        let mut book = HealthBook::default();
+        book.apply_hook_installed(true);
+        book.apply_scan(16, 0, t);
+        // B 窗健康链路：matched t+20 / turn_end t+22（真实事件序，GRACE 覆盖）。
+        book.apply_matched_report("B", t + Duration::from_secs(20));
+        book.apply_turn_end("B", t + Duration::from_secs(22));
+        // A 窗断链：turn_end t+10 后 matched 持续不来。
+        book.apply_turn_end("A", t + Duration::from_secs(10));
+        assert_eq!(
+            book.verdict(16, 0, t + Duration::from_secs(400)),
+            PeerChannelHealthState::HookStale,
+            "A 窗断链（t+10 后 390s 无 matched）不得被 B 窗 matched 掩盖"
+        );
+        // 对照：只有 B 窗锚点时恒 ok（健康链路本身不触发）。
+        let mut book = HealthBook::default();
+        book.apply_hook_installed(true);
+        book.apply_scan(16, 0, t);
+        book.apply_matched_report("B", t + Duration::from_secs(20));
+        book.apply_turn_end("B", t + Duration::from_secs(22));
+        assert_eq!(
+            book.verdict(16, 0, t + Duration::from_secs(400)),
+            PeerChannelHealthState::Ok
+        );
+        // 对照：只有 matched（无 turn_end）的锚点不参与 stale（没有预期流量
+        // 就没有「断」可言——窗口从未被轮询看见跑完一轮）。
+        let mut book = HealthBook::default();
+        book.apply_hook_installed(true);
+        book.apply_scan(16, 0, t);
+        book.apply_matched_report("B", t);
+        assert_eq!(
+            book.verdict(16, 0, t + Duration::from_secs(3600)),
+            PeerChannelHealthState::Ok
         );
     }
 
@@ -432,7 +550,7 @@ mod tests {
         let mut book = HealthBook::default();
         book.apply_hook_installed(false);
         book.apply_scan(16, 0, t);
-        book.apply_turn_end(t);
+        book.apply_turn_end("win", t);
         assert_eq!(
             book.verdict(16, 0, t + Duration::from_secs(600)),
             PeerChannelHealthState::Ok,
@@ -463,7 +581,7 @@ mod tests {
         let mut book = HealthBook::default();
         book.apply_hook_installed(true);
         book.apply_scan(16, 0, t);
-        book.apply_turn_end(t + Duration::from_secs(10));
+        book.apply_turn_end("win", t + Duration::from_secs(10));
         book.apply_scan(0, 0, t + Duration::from_secs(20));
         assert_eq!(
             book.verdict(0, 13, t + Duration::from_secs(400)),

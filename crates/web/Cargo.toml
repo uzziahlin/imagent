@@ -57,3 +57,7 @@ hkdf = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
 rand = { workspace = true }
+# 批 A（code-review v14）回归测试用 `#[tokio::test(start_paused = true)]`
+# （mock 时钟驱动建连超时 / 入站失活判定 / 退避节律，测试瞬时完成）——
+# test-util 不进生产构建。
+tokio = { workspace = true, features = ["test-util"] }

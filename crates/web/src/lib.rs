@@ -4,10 +4,11 @@
 //! 是网关侧**出站** WS 客户端（连 `wss://…/imagent/gateway`，hello 首帧
 //! 认证并自报 machine 身份，Mac 零监听端口）+ [`Platform`](imagent_core::Platform)
 //! 实现：
-//! - [`client`]：WS 客户端任务——重连（指数退避 1s→封顶 30s，成功建连重置）、
-//!   心跳（30s 协议层 Ping，对齐 relay 90s idle 超时）、停机
-//!   （CancellationToken，平台 drop 即退出）。把浏览器帧分拣进 inbound /
-//!   sync channel，把出站帧写回 relay。
+//! - [`client`]：WS 客户端任务——重连（指数退避 1s→封顶 30s，断开时若本轮
+//!   已通过 hello_ack 认证则归位重置）、建连/认证段超时、入站失活检测
+//!   （>90s 无入站帧判半开主动重连）、心跳（30s 协议层 Ping，对齐 relay
+//!   90s idle 超时）、停机（CancellationToken，平台 drop 即退出）。把浏览器
+//!   帧分拣进 inbound / sync channel，把出站帧写回 relay。
 //! - [`platform`]：`WebPlatform`——`recv`/`send_*` 覆写为帧收发，含审批闭环
 //!   （approval_request / approval_resolved）与 sync 重发（D6 会话恢复）。
 //! - [`key`]：网关认证凭证（v1.3）——ed25519 密钥文件

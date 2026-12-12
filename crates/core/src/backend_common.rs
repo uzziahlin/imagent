@@ -613,10 +613,30 @@ const BG_UNCONFIRMED_WAIT: std::time::Duration = std::time::Duration::from_secs(
 /// 有界收尾窗口（期间收到通知轮实质进展事件会刷新该窗口）。
 const BG_POST_ZERO_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 
+/// (code-review v14 批B) P1-5：主轮 Final 后 Active 态的 stdout 保活节拍——
+/// 等待后台完成期间每此时长发空 Thought 喂狗（round 层 idle 时钟 `since_chunk`
+/// 对任意 chunk 重置，与既有 keepalive 同款），后台任务静默超过 idle_timeout
+/// 缺省 1200s 不再被看门狗误杀。取 5min = 看门狗缺省窗的 1/4：单拍丢失仍有
+/// 3 拍余量，同时不会把静默期打成 chunk 洪流。
+const BG_ACTIVE_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// (code-review v14 批B) P1-5：主轮 Final 后 Active 态等待的总上限（Active
+/// 持续总时长自权威快照确认活跃起算）——keepalive 节律消除看门狗误杀后，
+/// 等待不能重新变回无界（keepalive 无限循环只是把无界藏进节拍里）。超限显式
+/// 收尾，产出第六变体 [`BackgroundTaskIssue::ActiveTimeout`] 走既定判定面。
+/// 默认 2h（远大于 idle_timeout 1200s：正常后台任务完成通知远早于此）。
+/// config 可调接线待后续批补（config.rs 注入 `BgWaitPolicy.active_max`——
+/// 字段即注入面，本常量为缺省档；生产路径现走 [`BgWaitPolicy::default`]）。
+const BG_ACTIVE_MAX: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+
 #[derive(Debug, Clone, Copy)]
 struct BgWaitPolicy {
     unconfirmed_wait: std::time::Duration,
     post_zero_wait: std::time::Duration,
+    /// bg-Active 保活节拍（见 [`BG_ACTIVE_KEEPALIVE`]）。
+    active_keepalive: std::time::Duration,
+    /// bg-Active 等待总上限（见 [`BG_ACTIVE_MAX`]）。
+    active_max: std::time::Duration,
 }
 
 impl Default for BgWaitPolicy {
@@ -624,6 +644,8 @@ impl Default for BgWaitPolicy {
         Self {
             unconfirmed_wait: BG_UNCONFIRMED_WAIT,
             post_zero_wait: BG_POST_ZERO_WAIT,
+            active_keepalive: BG_ACTIVE_KEEPALIVE,
+            active_max: BG_ACTIVE_MAX,
         }
     }
 }
@@ -657,6 +679,9 @@ enum LoopExit {
     Eof,
     ReadError,
     BgWaitTimeout,
+    /// (code-review v14 批B) P1-5：主轮 Final 后 Active 态等待超总上限
+    ///（`BG_ACTIVE_MAX`）——keepalive 保活窗的显式收尾出口。
+    ActiveTimeout,
 }
 
 impl LoopExit {
@@ -666,6 +691,7 @@ impl LoopExit {
             Self::Eof => "eof",
             Self::ReadError => "read_error",
             Self::BgWaitTimeout => "bg_wait_timeout",
+            Self::ActiveTimeout => "active_timeout",
         }
     }
 }
@@ -685,6 +711,12 @@ struct BgTaskTracker {
     main_final_seen: bool,
     bg_notification_final_seen: bool,
     post_zero_activity: bool,
+    /// (code-review v14 批B) P1-5：当前 Active episode 的起点（权威快照确认
+    /// 活跃的时刻，Idle 清零即清锚）——Active 持续总时长上限的计时锚。不变
+    /// 量：`state == Active(_) ⟹ active_since.is_some()`（进入 Active 只有
+    /// `on_bg_tasks_changed` 一条路，进门即记锚；同 episode 内活跃数变化不重
+    /// 计时，防止高频快照把上限无限续命）。
+    active_since: Option<tokio::time::Instant>,
     last_result_kind: &'static str,
     policy: BgWaitPolicy,
 }
@@ -697,6 +729,7 @@ impl BgTaskTracker {
             main_final_seen: false,
             bg_notification_final_seen: false,
             post_zero_activity: false,
+            active_since: None,
             last_result_kind: "none",
             policy,
         }
@@ -766,6 +799,21 @@ impl BgTaskTracker {
         }
     }
 
+    /// (code-review v14 批B) P1-5：主轮 Final 后 Active 态是否需要保活读取
+    /// ——该窗口此前无界（`wait_phase = None` 由 dispatch 看门狗兜底），后台
+    /// 任务静默超过 idle_timeout 被看门狗误杀（Final 权威文本永不发送、usage
+    /// 不入账、bg 判定面全部缺席）。Unconfirmed / PostZeroDrain 走各自的有界
+    /// 等待窗（远小于 idle_timeout），不需要保活。
+    fn needs_bg_active_keepalive(&self) -> bool {
+        self.main_final_seen && matches!(self.state, BgSnapshotState::Active(_))
+    }
+
+    /// Active 持续总时长上限时刻（自确认活跃起算，见
+    /// [`BG_ACTIVE_MAX`]）；锚点缺失（非 Active）不设限。
+    fn bg_active_deadline(&self) -> Option<tokio::time::Instant> {
+        self.active_since.map(|s| s + self.policy.active_max)
+    }
+
     /// 收到权威快照 `background_tasks_changed`。
     fn on_bg_tasks_changed(&mut self, active: usize, now: tokio::time::Instant) {
         let prev = self.state;
@@ -775,12 +823,17 @@ impl BgTaskTracker {
             if prev != BgSnapshotState::Active(active) {
                 self.bg_notification_final_seen = false;
             }
+            if !matches!(prev, BgSnapshotState::Active(_)) {
+                // P1-5：新 Active episode 起点（同 episode 活跃数变化不重计时）。
+                self.active_since = Some(now);
+            }
             if self.main_final_seen {
-                // 取消短等待窗，回归 dispatch 看门狗等待后台完成。
+                // 取消短等待窗，回归保活等待（P1-5：定时喂狗 + 总上限）。
                 self.wait_phase = BgWaitPhase::None;
             }
         } else {
             self.state = BgSnapshotState::Idle;
+            self.active_since = None;
             // 仅从 Active / Unconfirmed 清零才开启收尾窗；重复 0 快照保持原 deadline，绝不续命。
             if self.main_final_seen && !matches!(prev, BgSnapshotState::Idle) {
                 self.post_zero_activity = false;
@@ -862,6 +915,9 @@ impl BgTaskTracker {
         let status_ok = status.as_ref().is_ok_and(|s| s.success());
         match loop_exit {
             LoopExit::TerminalBreak => None,
+            // (code-review v14 批B) P1-5：Active 总上限超限——后台任务始终未
+            // 收尾，主动收口（只在本态可能发生：读循环 Active 保活窗专属出口）。
+            LoopExit::ActiveTimeout => Some(BackgroundTaskIssue::ActiveTimeout),
             LoopExit::BgWaitTimeout => match self.wait_phase {
                 BgWaitPhase::UnconfirmedSnapshot { .. } => {
                     Some(BackgroundTaskIssue::UnconfirmedTimeout)
@@ -922,7 +978,7 @@ fn exit_signal(status: &std::io::Result<std::process::ExitStatus>) -> Option<i32
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackgroundTaskInfo {
-    /// 判定结论（五变体之一；serde 输出即变体名）。
+    /// 判定结论（六变体之一；serde 输出即变体名）。
     pub state: BackgroundTaskIssue,
     /// 判定时刻（epoch 秒；SPA 相对时间与 /status 「N 前判定」共用口径）。
     pub at: i64,
@@ -935,6 +991,58 @@ pub struct BackgroundTaskInfo {
 /// 点，peer::health 观测簿同款「观测布点 + 纯读评估」形态）。
 static LAST_BG_ISSUE: LazyLock<parking_lot::Mutex<Option<BackgroundTaskInfo>>> =
     LazyLock::new(|| parking_lot::Mutex::new(None));
+
+/// (code-review v14 批B) P1-5：bg-Active 保活窗的 stdout 进度等待——主轮
+/// Final 后仍 Active（[`BgTaskTracker::needs_bg_active_keepalive`]）时，读
+/// 循环先经本函数等待数据：数据未到期间每 `tick` 发一次空 Thought 喂狗
+/// （round 层 idle 时钟 `since_chunk` 对任意 chunk 重置，与既有 keepalive
+/// 同款——后台任务静默不再被判挂死误杀）；`active_deadline`（Active 总上限
+/// 时刻）到点返回 `false`，调用方以 [`LoopExit::ActiveTimeout`] 收尾走既定
+/// 判定面。返回 `true` = 已有数据可读（或 EOF / IO 错可判定），交给
+/// `read_line_capped` 统一处理。
+///
+/// 实现纪律：**不用** `tokio::time::timeout(tick, read_line_capped(..))` 包
+/// 一层再 continue——`read_line_capped` 非 cancel-safe（行内容已消费进其本地
+/// buf，超时 drop 即丢字节，半行残段会喂坏后续解析）。本函数只竞速
+/// `fill_buf`（取消安全：取消时数据留 BufReader 缓冲不消费），行组装仍完整
+/// 复用 `read_line_capped`，不存在丢半行形态。
+async fn wait_stdout_progress_or_tick<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    tick: std::time::Duration,
+    active_deadline: Option<tokio::time::Instant>,
+    chunks: &tokio::sync::mpsc::Sender<AgentChunk>,
+) -> bool {
+    use tokio::io::AsyncBufReadExt;
+    // 进入即判超限（Final 落账可能晚于上限时刻——总上限不因 Final 推迟）。
+    if active_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+        return false;
+    }
+    loop {
+        let sleep = tokio::time::sleep(tick);
+        tokio::pin!(sleep);
+        // biased + fill_buf 在前：数据已在缓冲时必走数据分支——keepalive 拍
+        // 只在「整个 tick 内确实无数据」时发（随机轮询序下，runtime 线程长
+        // 停顿后 elapsed 的 sleep 分支可能先于 Ready 的 fill_buf 被轮到，
+        // 凭空多一拍）。数据持续在流时 sleep 永不接管——忙碌期不需要喂狗。
+        tokio::select! {
+            biased;
+            r = reader.fill_buf() => {
+                // Ok（有数据或 EOF）/Err 一律交回调用方走 read_line_capped：
+                // fill_buf 不消费数据，重入结果一致（EOF → Ok(None)）。
+                let _ = r;
+                return true;
+            }
+            _ = &mut sleep => {
+                if active_deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                    return false;
+                }
+                // 空 Thought 与既有 keepalive 同款：不进正文/卡片，仅重置
+                // dispatch 层 idle 计时（round.rs since_chunk 对任意 chunk 重置）。
+                let _ = chunks.send(AgentChunk::Thought(String::new())).await;
+            }
+        }
+    }
+}
 
 /// 判定出口单点记录（判定 issue 出现即覆盖写——单槽语义，保留最近一次）。
 fn record_bg_issue(issue: BackgroundTaskIssue) {
@@ -1125,12 +1233,28 @@ async fn spawn_cli_backend_with_bg_policy(
     // 并发读 stderr，避免子进程 stderr 写满管道缓冲（~64KB）导致死锁。
     // P2-9：读到共享缓冲（逐行增量，见 read_stderr_into）——正常路径 join 后
     // 取全文；join 超时放弃时仍能从 sink 取已读快照作告警的截断头部。
+    // P2-6（code-review v14）：读取 task 自持 run 生命周期信号——取消路径
+    //（/stop / 看门狗 / v1.58 EOF 级联）run future 被 drop，没人再对它 join
+    // / abort（下方 wait 阶段的 5s 帽只盖 happy path）：逃逸进程组的孙进程
+    // 持有写端时读取永不 EOF，每取消轮泄 1 fd + 1 task。oneshot 发送端留在
+    // 本函数作用域，run future 无论 return 还是 drop（所有退出路径）发送端
+    // 即 drop，task 的 select 立即自终止并随 task 结束 drop 读端 fd（逃逸
+    // 孙进程后续写得到 EPIPE）。不用裸总时长 deadline（如 60s 硬帽）：读取
+    // task 的职责是**运行期持续 drain**（上段注释的管道写满死锁防护对长跑
+    // 会话全程有效），60s 硬帽会让 drain 提前退役、复死锁面——run 生命周期
+    // 信号对取消路径等效「即时到点」，对活跃 run 零影响。
+    // `_` 前缀绑定保活到函数作用域末（run future drop / return 都会触发；
+    // 若提前手动 drop 会误杀活跃 run 的 drain——勿改名为下划线弃置形式之外
+    // 的早释放形态）。
+    let (_run_alive_tx, run_alive_rx) = tokio::sync::oneshot::channel::<()>();
     let stderr_sink: Arc<parking_lot::Mutex<String>> =
         Arc::new(parking_lot::Mutex::new(String::new()));
     let stderr_sink_reader = stderr_sink.clone();
-    let mut stderr_handle = tokio::spawn(async move {
-        read_stderr_into(stderr, &stderr_sink_reader).await;
-    });
+    let mut stderr_handle = tokio::spawn(read_stderr_until_run_done(
+        stderr,
+        stderr_sink_reader,
+        run_alive_rx,
+    ));
 
     let mut reader = BufReader::new(stdout);
     let mut session_id = String::new();
@@ -1197,7 +1321,27 @@ async fn spawn_cli_backend_with_bg_policy(
                     }
                 }
             }
-            None => read_line_capped(&mut reader, MAX_STDOUT_LINE_BYTES).await,
+            None => {
+                // (code-review v14 批B) P1-5：主轮 Final 后 Active 态——此前
+                // wait_phase=None 无界（「由 dispatch 看门狗兜底」），后台任务
+                // 静默 > idle_timeout 被看门狗 abort。两件套修复：①保活节律
+                // （每 active_keepalive 发空 Thought 喂狗——round 层 since_chunk
+                // 对任意 chunk 重置，round.rs 零改动）；②Active 持续总时长超
+                // active_max 显式收尾，产出第六变体 ActiveTimeout 走既定判定面。
+                if bg_tracker.needs_bg_active_keepalive()
+                    && !wait_stdout_progress_or_tick(
+                        &mut reader,
+                        bg_policy.active_keepalive,
+                        bg_tracker.bg_active_deadline(),
+                        &chunks,
+                    )
+                    .await
+                {
+                    loop_exit = LoopExit::ActiveTimeout;
+                    break;
+                }
+                read_line_capped(&mut reader, MAX_STDOUT_LINE_BYTES).await
+            }
         };
         let line = match read_res {
             Ok(Some(l)) => l,
@@ -1807,6 +1951,21 @@ fn diagnose(
     }
 }
 
+/// (code-review v14 批B) P2-6：stderr 读取 task 本体——读到 EOF / IO 错，或
+/// `run_alive` 触发（run future 终结）即自终止。select 竞速下取消读取分支会
+/// 连同其持有的读端一起 drop（逃逸孙进程后续写得到 EPIPE），取消路径不再泄
+/// fd + task。发送端由调用方留在 run future 作用域内（见 spawn 点注释）。
+pub(crate) async fn read_stderr_until_run_done<R: tokio::io::AsyncRead + Unpin>(
+    stderr: R,
+    sink: Arc<parking_lot::Mutex<String>>,
+    run_alive: tokio::sync::oneshot::Receiver<()>,
+) {
+    tokio::select! {
+        _ = read_stderr_into(stderr, &sink) => {}
+        _ = run_alive => {}
+    }
+}
+
 /// 把子进程 stderr 读到字符串（非阻断）。三 CLI backend 共享。
 ///
 /// S-5：双层上限防 OOM——
@@ -1828,9 +1987,12 @@ pub async fn read_stderr_to_string(stderr: tokio::process::ChildStderr) -> Strin
 
 /// [`read_stderr_to_string`] 的共享 sink 变体：每接受一行即追加进 sink（P2-9：
 /// 读取任务超时被放弃/中止时，调用方仍能从 sink 取到已读部分作诊断快照）。
-/// 输出与逐行 `Vec::join("\n")` 逐字节一致（首元素前无分隔符）。
-pub async fn read_stderr_into(
-    stderr: tokio::process::ChildStderr,
+/// 输出与逐行 `Vec::join("\n")` 逐字节一致（首元素前无分隔符）。泛型化
+///（P2-6，2026-12-12）：读取源抽象为 `AsyncRead`，让
+/// [`read_stderr_until_run_done`] 可复用同一读取本体（测试以内存管道驱动，
+/// 不必真 spawn 子进程）。
+pub async fn read_stderr_into<R: tokio::io::AsyncRead + Unpin>(
+    stderr: R,
     sink: &Arc<parking_lot::Mutex<String>>,
 ) {
     let mut reader = BufReader::new(stderr);
@@ -3072,6 +3234,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(1200),
             post_zero_wait: Duration::from_millis(500),
+            ..Default::default()
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3117,6 +3280,7 @@ mod bg_task_tests {
             BgWaitPolicy {
                 unconfirmed_wait: Duration::from_millis(300),
                 post_zero_wait: Duration::from_millis(300),
+                ..Default::default()
             },
         )
         .await
@@ -3155,6 +3319,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_secs(5),
             post_zero_wait: Duration::from_secs(5),
+            ..Default::default()
         };
         let started = std::time::Instant::now();
         let outcome = spawn_cli_backend_with_bg_policy(
@@ -3197,6 +3362,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(500),
             post_zero_wait: Duration::from_millis(1200),
+            ..Default::default()
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3232,6 +3398,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(500),
             post_zero_wait: Duration::from_millis(200),
+            ..Default::default()
         };
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
@@ -3279,6 +3446,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(500),
             post_zero_wait: Duration::from_millis(200),
+            ..Default::default()
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(3),
@@ -3312,6 +3480,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_secs(5),
             post_zero_wait: Duration::from_secs(5),
+            ..Default::default()
         };
         let started = std::time::Instant::now();
         let outcome = spawn_cli_backend_with_bg_policy(
@@ -3349,6 +3518,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(200),
             post_zero_wait: Duration::from_millis(500),
+            ..Default::default()
         };
         let started = std::time::Instant::now();
         let outcome = tokio::time::timeout(
@@ -3388,6 +3558,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(500),
             post_zero_wait: Duration::from_millis(500),
+            ..Default::default()
         };
         let outcome = spawn_cli_backend_with_bg_policy(
             cmd,
@@ -3421,6 +3592,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(500),
             post_zero_wait: Duration::from_millis(500),
+            ..Default::default()
         };
         let outcome = spawn_cli_backend_with_bg_policy(
             cmd,
@@ -3460,6 +3632,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_millis(1200),
             post_zero_wait: Duration::from_millis(500),
+            ..Default::default()
         };
         let outcome = tokio::time::timeout(
             Duration::from_secs(5),
@@ -3491,6 +3664,7 @@ mod bg_task_tests {
         let policy = BgWaitPolicy {
             unconfirmed_wait: Duration::from_secs(5),
             post_zero_wait: Duration::from_secs(15),
+            ..Default::default()
         };
         let t0 = tokio::time::Instant::now();
 
@@ -3592,6 +3766,7 @@ mod bg_task_tests {
                 BgWaitPolicy {
                     unconfirmed_wait: Duration::from_millis(500),
                     post_zero_wait: Duration::from_millis(250),
+                    ..Default::default()
                 },
             ),
         )
@@ -3636,6 +3811,7 @@ mod bg_task_tests {
                 BgWaitPolicy {
                     unconfirmed_wait: Duration::from_millis(500),
                     post_zero_wait: Duration::from_millis(180),
+                    ..Default::default()
                 },
             ),
         )
@@ -3680,6 +3856,7 @@ mod bg_task_tests {
                 BgWaitPolicy {
                     unconfirmed_wait: Duration::from_millis(500),
                     post_zero_wait: Duration::from_millis(500),
+                    ..Default::default()
                 },
             ),
         )
@@ -3713,6 +3890,7 @@ mod bg_task_tests {
             BgWaitPolicy {
                 unconfirmed_wait: Duration::from_millis(500),
                 post_zero_wait: Duration::from_millis(500),
+                ..Default::default()
             },
         )
         .await
@@ -3742,6 +3920,7 @@ mod bg_task_tests {
             BgWaitPolicy {
                 unconfirmed_wait: Duration::from_millis(500),
                 post_zero_wait: Duration::from_millis(500),
+                ..Default::default()
             },
         )
         .await
@@ -3808,6 +3987,7 @@ mod bg_task_tests {
                 BgWaitPolicy {
                     unconfirmed_wait: Duration::from_millis(500),
                     post_zero_wait: Duration::from_millis(200),
+                    ..Default::default()
                 },
             ),
         )
@@ -3831,5 +4011,202 @@ mod bg_task_tests {
             background_task_info().is_some(),
             "判定 issue 出现后单槽记录应在场"
         );
+    }
+
+    /// [P1-5] bg-Active 保活节律：主轮 Final 后 Active 态静默期间（后台任务
+    /// 跑 25min 无任何事件的形态，此处以 400ms 缩短档等比复现），读循环每
+    /// `active_keepalive` 拍发一次空 Thought 喂狗——round 层 since_chunk 对
+    /// 任意 chunk 重置（round.rs 零改动接线），静默不再被 idle 看门狗误杀；
+    /// 且静默后的权威快照 / 通知轮仍完整接收（keepalive 不丢半行）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_active_silent_period_gets_keepalive_thought_chunks() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "IFS= read -r _init; \
+             printf 'BG:1\\nMAIN:主回复\\n'; \
+             sleep 0.4; \
+             printf 'BG:0\\nNOTIF_FINAL:后台摘要\\n'; \
+             cat >/dev/null",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                BgWaitPolicy {
+                    unconfirmed_wait: Duration::from_millis(500),
+                    post_zero_wait: Duration::from_millis(500),
+                    // 缩短档：80ms 拍（≈400ms 静默期 5 拍），上限远超测试窗。
+                    active_keepalive: Duration::from_millis(80),
+                    active_max: Duration::from_secs(30),
+                },
+            ),
+        )
+        .await
+        .expect("应在 5s 内完成")
+        .expect("保活期间读循环不得误退出");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        assert_eq!(outcome.final_text, "主回复\n\n后台摘要");
+        // 静默期 keepalive：Final 落账喂狗 1 次 + 静默期 ≥2 拍（400ms / 80ms
+        // 减时钟抖动余量）。
+        let mut keepalives = 0usize;
+        while let Ok(c) = rx.try_recv() {
+            if let AgentChunk::Thought(t) = c {
+                if t.is_empty() {
+                    keepalives += 1;
+                }
+            }
+        }
+        assert!(
+            keepalives >= 3,
+            "Final 喂狗 + 静默期拍应 ≥3 次空 Thought：{keepalives}"
+        );
+    }
+
+    /// [P1-5] bg-Active 总上限：Active 持续总时长超 `active_max` → 显式收尾，
+    /// 产出第六变体 ActiveTimeout 走既定判定面（主回复保留、terminal 不变、
+    /// 卡片 mark / metrics / 单槽由收尾汇聚点自动继承）。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn bg_active_over_max_reports_active_timeout() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("IFS= read -r _init; printf 'BG:1\\nMAIN:主回复保留\\n'; cat >/dev/null");
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                BgWaitPolicy {
+                    unconfirmed_wait: Duration::from_millis(500),
+                    post_zero_wait: Duration::from_millis(500),
+                    // 缩短档：60ms 拍 + 200ms 上限——保活窗内第一个拍即超限。
+                    active_keepalive: Duration::from_millis(60),
+                    active_max: Duration::from_millis(200),
+                },
+            ),
+        )
+        .await
+        .expect("超限收尾不得挂死")
+        .expect("超限收尾应保留主回复返回 Ok");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "Active 上限应有界收尾: {:?}",
+            started.elapsed()
+        );
+        assert!(outcome.terminal);
+        assert_eq!(outcome.final_text, "主回复保留");
+        assert_eq!(
+            outcome.background_incomplete,
+            Some(BackgroundTaskIssue::ActiveTimeout),
+            "超上限应产出第六变体"
+        );
+    }
+
+    /// [P1-5] 保活门只开在主轮 Final 后的 Active 无界窗：主轮进行中（Final
+    /// 未到）的 Active 静默**不**发 keepalive 拍——那会把看门狗对主轮长工具
+    /// 静默的防挂死语义一并关掉（P4-3 既有语义）。空 Thought 的既有三个固定
+    /// 来源仍在：BgTasksChanged 快照 ×2（BG:1 / BG:0 各喂一次）+ 主轮 Final
+    /// 落账喂狗 ×1；若保活门漏开（Final 前也拍），800ms 静默窗（100ms 拍）
+    /// 会额外多出 ≥7 拍。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_keepalive_ticks_before_main_final() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c").arg(
+            "IFS= read -r _init; \
+             printf 'BG:1\\n'; \
+             sleep 0.8; \
+             printf 'MAIN:主回复\\nBG:0\\nNOTIF_FINAL:后台摘要\\n'; \
+             cat >/dev/null",
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            spawn_cli_backend_with_bg_policy(
+                cmd,
+                test_parse,
+                tx,
+                "test-bg",
+                &[],
+                Some(test_control_io()),
+                Vec::new(),
+                None,
+                BgWaitPolicy {
+                    unconfirmed_wait: Duration::from_millis(500),
+                    post_zero_wait: Duration::from_millis(500),
+                    active_keepalive: Duration::from_millis(100),
+                    active_max: Duration::from_secs(30),
+                },
+            ),
+        )
+        .await
+        .expect("应在 5s 内完成")
+        .expect("run 应成功");
+        assert!(outcome.terminal);
+        assert_eq!(outcome.background_incomplete, None);
+        // 主轮静默窗（800ms，100ms 拍下 ≥7 拍窗口）不得产生任何拍。
+        let mut keepalives = 0usize;
+        while let Ok(c) = rx.try_recv() {
+            if let AgentChunk::Thought(t) = c {
+                if t.is_empty() {
+                    keepalives += 1;
+                }
+            }
+        }
+        assert_eq!(
+            keepalives, 3,
+            "恰 3 次既有喂狗（BG:1 / 主轮 Final / BG:0）；主轮 Final 前不发拍"
+        );
+    }
+
+    /// [P2-6] stderr 读取 task 自终止：run 存活信号（oneshot 发送端）drop 后，
+    /// 即使写端仍被持有（无 EOF、无数据——逃逸孙进程持写端静默的取消路径
+    /// 形态），读取 task 必须立即结束并 drop 读端（取消路径不再泄 fd + task）。
+    #[tokio::test]
+    async fn stderr_task_terminates_when_run_future_dies() {
+        let (writer, reader) = tokio::io::duplex(64);
+        let sink: Arc<parking_lot::Mutex<String>> =
+            Arc::new(parking_lot::Mutex::new(String::new()));
+        let (run_alive_tx, run_alive_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut handle = tokio::spawn(read_stderr_until_run_done(
+            reader,
+            sink.clone(),
+            run_alive_rx,
+        ));
+        // 写端保活不写（写端 drop 会 EOF，测不出信号路径）。
+        let writer = parking_lot::Mutex::new(Some(writer));
+        // run 存活期间（发送端在场）读取 task 不得自行结束。
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut handle)
+                .await
+                .is_err(),
+            "run 存活期间 stderr 读取 task 应保持 drain"
+        );
+        // run future 终结（发送端随作用域 drop）→ 读取 task 立即自终止。
+        drop(run_alive_tx);
+        let _writer_alive = writer; // 保活到断言后
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("发送端 drop 后 stderr 读取 task 应立即自终止")
+            .expect("读取 task 无 panic");
+        assert!(sink.lock().is_empty(), "无数据写入，sink 应为空");
     }
 }

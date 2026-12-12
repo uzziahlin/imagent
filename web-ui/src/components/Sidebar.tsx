@@ -97,7 +97,7 @@ const PEER_HEALTH_BADGE: Record<PeerChannelHealthState, { text: string; cls: str
 const PEER_HEALTH_HINT =
   "peer 通道健康：网关对注册表条目与钩子上报链路对账的结论；断链时窗口状态可能停止自动更新";
 
-/** v1.53 后台任务告警徽标的文案与配色（Record 穷举五变体——网关加新变体即
+/** v1.53 后台任务告警徽标的文案与配色（Record 穷举六变体——网关加新变体即
  *  编译错，逼着同步这条映射）：超时类黄（amber，语义=有界等待到点收尾，随
  *  等待色）/ 退出与异常类红（rose，随危险色）。段缺席（网关本进程尚无判定
  *  记录省键 / 旧网关）不渲染徽标——对齐 peerChannelHealth 的 starting 口径，
@@ -108,6 +108,9 @@ const BG_TASK_BADGE: Record<BackgroundTaskState, { text: string; cls: string }> 
   exited_while_active: { text: "后台运行中即退出", cls: "text-rose-600 dark:text-rose-300" },
   post_zero_timeout: { text: "后台收尾超时", cls: "text-amber-600 dark:text-amber-300" },
   post_zero_abnormal_exit: { text: "后台收尾异常退出", cls: "text-rose-600 dark:text-rose-300" },
+  // v14 批B 第六变体（Active 态等待超 BG_ACTIVE_MAX 上限的主动收尾）：超时类
+  // amber。文案短形对齐 /status bg_issue_text 的「后台任务活跃等待超上限」。
+  bg_active_timeout: { text: "后台活跃等待超上限", cls: "text-amber-600 dark:text-amber-300" },
 };
 
 /** v1.53 告警徽标行的提示：讲清这行在说什么（对齐健康徽标行的 title 惯例）；

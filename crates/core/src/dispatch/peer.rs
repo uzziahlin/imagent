@@ -163,8 +163,9 @@ impl Dispatcher {
         let window = entry.name;
         let now = Instant::now();
         // I4 批3：hook 断链判定的 matched 锚点（上报反查到窗口 = 钩子送达与
-        // 注册表反查两段都通）。unmatched（无头会话等 benign 基线）不算。
-        crate::peer::health::observe_matched_report(now);
+        // 注册表反查两段都通；2026-12-12 起锚点 per-window 独立）。
+        // unmatched（无头会话等 benign 基线）不算。
+        crate::peer::health::observe_matched_report(&window, now);
         // 去重：归一化只用于比较，注入用的是 trim 后的原文（见函数注释）。
         let normalized = normalize_ws(message);
         if !normalized.is_empty() && state.inbound_duplicate(&window, &normalized, now) {

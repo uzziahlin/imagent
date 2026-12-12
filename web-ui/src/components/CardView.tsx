@@ -24,7 +24,7 @@ const TERMINAL_META: Record<CardTerminal, { label: string; cls: string }> = {
   error: { label: "出错", cls: "text-err" },
 };
 
-/** v1.56 终态卡 🌙 后台未完成 mark 的文案与配色（Record 穷举五变体——网关加
+/** v1.56 终态卡 🌙 后台未完成 mark 的文案与配色（Record 穷举六变体——网关加
  *  新变体即编译错，逼着同步这条映射）：人话短语与 /status 的 bg_issue_text 词表
  *  逐字对齐（core dispatch/commands/misc.rs，飞书卡面同源）；配色语义对齐侧栏
  *  BG_TASK_BADGE——超时类 amber（有界等待到点收尾）/ 退出异常类 rose。
@@ -52,6 +52,12 @@ const BG_ISSUE_MARK: Record<BackgroundTaskState, { text: string; cls: string }> 
   post_zero_abnormal_exit: {
     text: "后台收尾期间进程异常退出",
     cls: "text-rose-600 dark:text-rose-300",
+  },
+  // v14 批B 第六变体（Active 态等待超 BG_ACTIVE_MAX 上限的主动收尾）：超时类
+  // amber。人话短语与 /status bg_issue_text（misc.rs）逐字对齐。
+  bg_active_timeout: {
+    text: "后台任务活跃等待超上限（主动收尾）",
+    cls: "text-amber-600 dark:text-amber-300",
   },
 };
 

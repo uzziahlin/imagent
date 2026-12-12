@@ -102,10 +102,11 @@ pub struct Metrics {
     /// "imagent"，探测在其注册之前跑，不含它。
     pub peer_claude_version_info: IntGaugeVec,
     /// v1.53：后台任务判定 issue 计数，label `issue` = [`BackgroundTaskIssue`]
-    /// 的 snake_case 变体名五值（`variant_name()`）。BgTaskTracker 判定出口
+    /// 的 snake_case 变体名六值（`variant_name()`；2026-12-12 P1-5 增
+    /// `active_timeout`）。BgTaskTracker 判定出口
     /// （`spawn_cli_backend_with_bg_policy` 收尾汇聚点）单点 inc——主回复
     /// 已完成但后台任务未完成或状态未确认的聚合可观测信号（此前仅两条
-    /// 文本消费路径各 warn 一次，无聚合口径）。label 基数 = 五变体，有界。
+    /// 文本消费路径各 warn 一次，无聚合口径）。label 基数 = 六变体，有界。
     pub bg_task_issue: IntCounterVec,
     /// v1.56：委托编排（delegate）副轮调用数——过闸启动时 inc（含后续超时/
     /// 失败/空输出的全量已启动副轮）。未配置的委托名与并发闸关闭的早退不计

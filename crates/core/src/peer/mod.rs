@@ -1385,8 +1385,8 @@ impl PeerState {
                 && w.status_updated_at > prev.status_updated_at);
             if turn_end {
                 // I4 批3：hook 断链判定的时序锚点（push 与否都算——未关注窗口
-                // 的一轮结束也是真实一轮）。
-                health::observe_turn_end(now);
+                // 的一轮结束也是真实一轮；2026-12-12 起锚点 per-window 独立）。
+                health::observe_turn_end(&w.name, now);
                 let push = inner.turn_end_push_allowed(&w.name, now);
                 events.push(WindowEvent {
                     name: w.name.clone(),

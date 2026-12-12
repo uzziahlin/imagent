@@ -281,10 +281,12 @@ pub(crate) fn format_run_len(secs: u64) -> String {
     }
 }
 
-/// v1.55：bg mark 的人话短语（五变体穷举 match——加变体即编译错，逼着同步
+/// v1.55：bg mark 的人话短语（六变体穷举 match——加变体即编译错，逼着同步
 /// 文案）。与 /status 的 `bg_issue_text`（core dispatch/commands/misc.rs）词表
 /// 逐字对齐——跨 crate 不能复用 core 私有 fn，本地实现，漂移即双端口径分裂；
 /// 机器变体名（variant_name）不加进卡面，排查走 /status 与 metrics label。
+/// web-ui（SPA）侧的人话词表已同步（2026-12-12 v1.59.0：Sidebar 短形/CardView
+/// 全形同源六变体，Record 穷举编译锁定）。
 fn bg_issue_text(issue: BackgroundTaskIssue) -> &'static str {
     match issue {
         BackgroundTaskIssue::UnconfirmedTimeout => "后台启动未确认（等待权威快照超时）",
@@ -292,6 +294,7 @@ fn bg_issue_text(issue: BackgroundTaskIssue) -> &'static str {
         BackgroundTaskIssue::ExitedWhileActive => "后台任务仍在跑时进程已退出",
         BackgroundTaskIssue::PostZeroTimeout => "后台收尾超时（未等到最后一轮通知）",
         BackgroundTaskIssue::PostZeroAbnormalExit => "后台收尾期间进程异常退出",
+        BackgroundTaskIssue::ActiveTimeout => "后台任务活跃等待超上限（主动收尾）",
     }
 }
 
@@ -3648,7 +3651,7 @@ mod tests {
     }
 
     /// v1.55：bg mark 终态段——Done 卡带 background_incomplete 时 footer 末尾
-    /// 追加 `🌙 {人话短语}`（五变体穷举，与 /status 的 bg_issue_text 词表对齐）；
+    /// 追加 `🌙 {人话短语}`（六变体穷举，与 /status 的 bg_issue_text 词表对齐）；
     /// 无 mark 的 footer 不含 🌙；Running 态即便误带字段也不渲染（终态专属）。
     #[test]
     fn done_footer_carries_bg_mark() {
@@ -3658,13 +3661,14 @@ mod tests {
             phrase,
             "与 /status 的 bg_issue_text 词表逐字对齐"
         );
-        // 五变体穷举：短语均以「后台」开头（🌙 段自解释）。
+        // 六变体穷举：短语均以「后台」开头（🌙 段自解释）。
         for issue in [
             BackgroundTaskIssue::UnconfirmedTimeout,
             BackgroundTaskIssue::ExitedWhileUnconfirmed,
             BackgroundTaskIssue::ExitedWhileActive,
             BackgroundTaskIssue::PostZeroTimeout,
             BackgroundTaskIssue::PostZeroAbnormalExit,
+            BackgroundTaskIssue::ActiveTimeout,
         ] {
             assert!(
                 bg_issue_text(issue).starts_with("后台"),

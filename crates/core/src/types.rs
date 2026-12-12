@@ -337,6 +337,11 @@ pub enum BackgroundTaskIssue {
     PostZeroTimeout,
     /// 权威快照清零后等待最后一轮通知收尾期间，子进程异常退出或流中断。
     PostZeroAbnormalExit,
+    /// (code-review v14 批B) P1-5：主轮 Final 后 Active 态等待超总上限
+    ///（`BG_ACTIVE_MAX`，默认 2h）——keepalive 节律消除「静默后台任务被看门狗
+    /// 误杀」后的显式有界兜底：后台任务始终未收尾，主动收口走既定判定面
+    ///（此前该态唯一无界，生命周期由不知情的看门狗裁决）。
+    ActiveTimeout,
 }
 
 impl BackgroundTaskIssue {
@@ -348,6 +353,7 @@ impl BackgroundTaskIssue {
             Self::ExitedWhileActive => "eof_while_bg_active",
             Self::PostZeroTimeout => "bg_post_zero_timeout",
             Self::PostZeroAbnormalExit => "bg_post_zero_abnormal_exit",
+            Self::ActiveTimeout => "bg_active_timeout",
         }
     }
 
@@ -362,6 +368,7 @@ impl BackgroundTaskIssue {
             Self::ExitedWhileActive => "exited_while_active",
             Self::PostZeroTimeout => "post_zero_timeout",
             Self::PostZeroAbnormalExit => "post_zero_abnormal_exit",
+            Self::ActiveTimeout => "active_timeout",
         }
     }
 

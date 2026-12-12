@@ -10,8 +10,10 @@
 //! 机器，新网关版本不走）→ 等 relay 回的 `hello_ack`（回显 machine，
 //! 校验与自报一致——不一致按认证失败重连）→ 收发帧循环；任意环节断开/
 //! 出错即返回 `Err`，外层 [`WebClient::run`] 按指数退避重连（1s → 2s → …
-//! 封顶 30s，成功建连重置）。每步握手等待 10s 超时（不空转发——对齐
-//! wecom R-5「认证失败必须重连」纪律）。
+//! 封顶 30s；断开时若本轮已通过 hello_ack 认证则归位重置——健康长连接
+//! 断开不等满额退避）。建连段（SOCKS5 隧道 / TLS+WS 握手）与认证步同样
+//! 10s 超时（不空转发——对齐 wecom R-5「认证失败必须重连」纪律）；连接
+//! 内超 [`INBOUND_STALE_LIMIT`] 无任何入站帧判半开，主动 `Err` 重连。
 //!
 //! 与 [`crate::platform::WebPlatform`] 通过六条 channel 解耦：
 //! - `inbound_tx`：浏览器业务帧映射成的 [`InboundMessage`] → platform.recv；
@@ -91,6 +93,21 @@ type WsStream = Either<DirectWsStream, ProxiedWsStream>;
 /// 步计时）：relay 立即回帧，超时按认证失败重连（不空转发——对齐 wecom
 /// R-5「认证失败必须重连」纪律）。
 const HANDSHAKE_STEP_TIMEOUT: Duration = Duration::from_secs(10);
+/// 建连段超时（v14 P1-1，与认证步 [`HANDSHAKE_STEP_TIMEOUT`] 同档 10s）：
+/// SOCKS5 隧道第一段——TCP 连代理 + RFC1928 认证/CONNECT 握手。代理 TCP
+/// 可达但应用层握手挂起（黑洞/半开/DPI 静默吞包）时裸 await 的 connect
+/// future 永不 Err → 无退避重试、零日志、online 恒 false；超时 Err 走
+/// 既有指数退避重连。
+const SOCKS5_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 建连段超时（v14 P1-1）：TLS + WS 握手——直连 [`connect_async`]（TCP+
+/// TLS+WS 一体）与 SOCKS5 隧道流上的 [`client_async_tls`] 共用同档 10s。
+const WS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 入站失活阈值（v14 P2-1）：超过此时长无**任何**入站帧（业务帧 / 协议层
+/// Ping·Pong）判半开（NAT 超时 / 静默丢包——读侧永挂、online 恒 true、
+/// 出站排满后 send 才 Err），心跳 tick 处主动 Err 走既有重连。与 relay
+/// idle 超时 90s 同档（= 3 个心跳周期无回音；判定在 30s 心跳节律上执行，
+/// 最迟 120s 触发重连）。
+const INBOUND_STALE_LIMIT: Duration = Duration::from_secs(90);
 /// 心跳间隔：relay idle 超时 90s，30s 协议层 Ping 保活。
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 /// 重连退避上限。
@@ -228,7 +245,10 @@ fn parse_hello_ack(text: &str) -> Result<String> {
 
 impl WebClient {
     /// 主循环：重连外层 loop。`connect_and_serve` 正常态永不返回，一旦返回
-    /// （Err 或 Ok）即按指数退避 sleep 后重连；退避在成功建连后重置。
+    /// （Err 或 Ok）即按指数退避 sleep 后重连；断开时若本轮已通过 hello_ack
+    /// 认证（[`WebClient::connect_and_serve`] 的 `authenticated` 置位）则退避
+    /// 归位——健康长连接断开不等满额退避（v14 P2-2：Ok 分支实际不可达，
+    /// client 自持 outbound sender，出站通道不会关闭，归位由 Err 分支承担）。
     /// `reconnect`（`/reconnect`）：notify_one 唤醒 select 丢弃
     /// connect_and_serve future（连接随 future drop 关闭）→ 退避后重连。
     /// `shutdown`（平台 Drop 时 cancel）：迭代开头 / 连接保持态 / 退避 sleep
@@ -246,18 +266,28 @@ impl WebClient {
                 info!(target: TARGET, "停机信号已置位，client run 退出");
                 return;
             }
+            // 本轮是否通过 hello_ack 认证（connect_and_serve 认证成功处置
+            // 位）：每轮开头清零，只认「最近一轮」——连续建连失败仍按指数
+            // 退避升档，不因更早的成功轮而误归位。
+            let mut authenticated = false;
             tokio::select! {
-                res = self.connect_and_serve(&mut outbound_rx, &mut push_rx) => {
+                res = self.connect_and_serve(&mut outbound_rx, &mut push_rx, &mut authenticated) => {
                     // connect_and_sserve 被 select drop（reconnect/shutdown 分支）
                     // 不会走到这里；正常返回即连接已断，在线标志统一在这里
                     // 熄灭（无论 Ok/Err 路径）。
                     self.online.store(false, Ordering::Relaxed);
                     match res {
                         Ok(()) => {
-                            // 出站 channel 关闭（platform 退出）——正常收尾。
+                            // 出站 channel 关闭（platform 退出）——正常收尾
+                            //（实际不可达：client 自持 outbound sender，见上）。
                             backoff = Duration::from_secs(1);
                         }
                         Err(e) => {
+                            if authenticated {
+                                // 本轮曾通过 hello_ack（真实建连成功过）——退避
+                                // 归位，对齐「成功建连重置」声明（v14 P2-2）。
+                                backoff = Duration::from_secs(1);
+                            }
                             warn!(
                                 target: TARGET,
                                 error = %e,
@@ -291,25 +321,25 @@ impl WebClient {
     }
 
     /// 一次完整的「建连 → 认证（v1.3：key 三帧 / token 一步 + hello_ack）
-    /// → 收发」循环。返回 Err 触发外层重连。
+    /// → 收发」循环。返回 Err 触发外层重连。`authenticated`（v14 P2-2）：
+    /// hello_ack 校验通过即置位，run 的 Err 分支据此把退避归位；每轮由
+    /// run 开头清零。
     async fn connect_and_serve(
         &self,
         outbound_rx: &mut mpsc::Receiver<String>,
         push_rx: &mut mpsc::Receiver<PushEvent>,
+        authenticated: &mut bool,
     ) -> Result<()> {
         let req = build_request(&self.relay_url)?;
         info!(target: TARGET, url = %self.relay_url, machine = %self.machine_id, "连接 relay 中");
         // 建连分流（v1.53）：未配代理走 connect_async 原路径（对既有用户零
         // 感）；配置 web_socks5_proxy 时先经 Socks5Stream 建 CONNECT 隧道，
         // TLS + WS 握手在隧道流上完成（client_async_tls 与 connect_async 的
-        // TLS/WS 层同源）。任一路径失败 → Err → 外层既有指数退避重连。
+        // TLS/WS 层同源）。两路径建连段均 10s 超时（v14 P1-1：黑洞/半开
+        // 挂起不再无限期占用重连循环）。任一路径失败 → Err → 外层既有指数
+        // 退避重连。
         let mut ws: WsStream = match self.socks5_proxy.as_deref() {
-            None => {
-                let (ws, _resp) = connect_async(req)
-                    .await
-                    .map_err(|e| CoreError::Platform(TARGET, format!("relay connect: {e}")))?;
-                Either::Left(ws)
-            }
+            None => Either::Left(connect_direct(req).await?),
             Some(proxy) => {
                 info!(target: TARGET, proxy, "经 SOCKS5 代理连接 relay");
                 Either::Right(connect_via_socks5(proxy, &self.relay_url, req).await?)
@@ -402,6 +432,7 @@ impl WebClient {
             }
         }
         self.online.store(true, Ordering::Relaxed);
+        *authenticated = true;
         info!(target: TARGET, machine = %self.machine_id, "relay 已连接（hello_ack 确认身份），开始收发");
 
         // E2E 会话表（协议 v1.4）：per-relay-连接重建——网关重连即清空全部
@@ -411,6 +442,13 @@ impl WebClient {
         // 退场（见 e2e 模块头「多标签页」）。
         let mut e2e_sessions = E2eSessions::new();
 
+        // 入站失活锚点（v14 P2-1）：最近一次收到任何入站帧的时刻，hello_ack
+        // 即建连后的首个入站帧，此刻重置。tokio 时钟（`tokio::time::Instant`）
+        // ——生产语义与 `std::time::Instant` 同为单调时钟，回归测试可用
+        // paused 时钟快进（对齐 core/wecom v14 回归测试形态）。收发循环内
+        // 同任务单点更新/读取，无需跨任务共享。
+        let mut last_inbound = tokio::time::Instant::now();
+
         // 收发循环。interval 首 tick 立即触发，先吃掉避免开局立刻发 ping。
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.tick().await;
@@ -418,6 +456,11 @@ impl WebClient {
         loop {
             tokio::select! {
                 msg = ws.next() => {
+                    // 任何入站帧（文本 / 协议层 Ping、Pong——对端活跃的直接
+                    // 证据）刷新失活锚点；Err / None 分支在下方各自返回 Err。
+                    if let Some(Ok(_)) = msg.as_ref() {
+                        last_inbound = tokio::time::Instant::now();
+                    }
                     let raw = match msg {
                         Some(Ok(Message::Text(t))) => t.to_string(),
                         // WS 协议层 Ping：显式回 Pong（tungstenite stream API
@@ -480,10 +523,21 @@ impl WebClient {
                     debug!(target: TARGET, kind = ev.kind.as_str(), conv = %ev.conv_id, "已发 push_notify 帧");
                 }
 
-                // 心跳：协议层 Ping（relay idle 90s，30s 保活）+ 顺带执行 E2E
-                // 密钥清理（半开 60s TTL + v1.44 已确认密钥空闲 600s 回收，
-                // 无需独立定时器）。
+                // 心跳：协议层 Ping（relay idle 90s，30s 保活）+ 入站失活
+                // 检测（v14 P2-1：发 Ping 前先查——超 INBOUND_STALE_LIMIT
+                // 无任何入站帧判半开，主动 Err 走既有重连，不再读侧永挂/
+                // 出站排满后 send 才报错）+ 顺带执行 E2E 密钥清理（半开
+                // 60s TTL + v1.44 已确认密钥空闲 600s 回收，无需独立定时器）。
                 _ = heartbeat.tick() => {
+                    if last_inbound.elapsed() > INBOUND_STALE_LIMIT {
+                        return Err(CoreError::Platform(
+                            TARGET,
+                            format!(
+                                "连接失活：超过 {}s 无入站帧/Pong（Ping 无回音，判半开），按失败重连",
+                                INBOUND_STALE_LIMIT.as_secs()
+                            ),
+                        ));
+                    }
                     e2e_sessions.prune(Instant::now());
                     if let Err(e) = ws.send(Message::Ping(Vec::new().into())).await {
                         return Err(CoreError::Platform(TARGET, format!("ws send ping: {e}")));
@@ -933,27 +987,71 @@ fn target_host_port(relay_url: &str) -> Result<(String, u16)> {
     }
 }
 
+/// 直连建连（v14 P1-1 加界）：`connect_async` = TCP + TLS + WS 握手一体，
+/// 整段 [`WS_HANDSHAKE_TIMEOUT`] 10s 超时——TCP 可达但握手无响应（黑洞/
+/// 半开/DPI 静默吞包）时不再无限期挂起。失败 → Err（文案点名建连段）→
+/// 外层既有重连退避（与 relay 不可达同一表现形态，无新增分支）。
+async fn connect_direct(req: Request<()>) -> Result<DirectWsStream> {
+    let (ws, _resp) = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, connect_async(req))
+        .await
+        .map_err(|_| {
+            CoreError::Platform(
+                TARGET,
+                format!(
+                    "relay 建连超时（{}s，直连 TCP/TLS/WS 握手无响应）",
+                    WS_HANDSHAKE_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|e| CoreError::Platform(TARGET, format!("relay connect: {e}")))?;
+    Ok(ws)
+}
+
 /// SOCKS5 隧道建连（v1.53）：`Socks5Stream::connect` 完成 RFC1928 no-auth
 /// 握手与 CONNECT（目标域名不本地解析，ATYP=domain 交给代理解析——走代理
-/// 的部署通常本就 DNS 受限）；随后 TLS + WS 握手由 `client_async_tls` 在
-/// 隧道流上完成（与 connect_async 同一套 rustls/WS 层，仅 TCP 段换成隧道）。
-/// 失败 → Err → 外层既有重连退避（与 relay 不可达同一表现形态，无新增分支）。
+/// 的部署通常本就 DNS 受限），段超时 [`SOCKS5_CONNECT_TIMEOUT`]；随后
+/// TLS + WS 握手由 `client_async_tls` 在隧道流上完成（与 connect_async
+/// 同一套 rustls/WS 层，仅 TCP 段换成隧道），段超时 [`WS_HANDSHAKE_TIMEOUT`]
+///（v14 P1-1：代理 TCP 可达但握手挂起是黑洞主场景，裸 await 永不 Err →
+/// 无退避重试、零日志）。任一段失败 → Err（文案点名所在段）→ 外层既有
+/// 重连退避（与 relay 不可达同一表现形态，无新增分支）。
 async fn connect_via_socks5(
     proxy_addr: &str,
     relay_url: &str,
     req: Request<()>,
 ) -> Result<ProxiedWsStream> {
     let (host, port) = target_host_port(relay_url)?;
-    let stream = Socks5Stream::connect(proxy_addr, (host.as_str(), port))
+    let stream = tokio::time::timeout(
+        SOCKS5_CONNECT_TIMEOUT,
+        Socks5Stream::connect(proxy_addr, (host.as_str(), port)),
+    )
+    .await
+    .map_err(|_| {
+        CoreError::Platform(
+            TARGET,
+            format!(
+                "SOCKS5 建连超时（{}s，proxy={proxy_addr} → {host}:{port}）——代理握手/CONNECT 无响应",
+                SOCKS5_CONNECT_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| {
+        CoreError::Platform(
+            TARGET,
+            format!("SOCKS5 建连失败（proxy={proxy_addr} → {host}:{port}）：{e}"),
+        )
+    })?;
+    let (ws, _resp) = tokio::time::timeout(WS_HANDSHAKE_TIMEOUT, client_async_tls(req, stream))
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             CoreError::Platform(
                 TARGET,
-                format!("SOCKS5 建连失败（proxy={proxy_addr} → {host}:{port}）：{e}"),
+                format!(
+                    "relay TLS/WS 握手超时（{}s，经 SOCKS5 隧道 {proxy_addr}）——隧道已建立但对端无握手响应",
+                    WS_HANDSHAKE_TIMEOUT.as_secs()
+                ),
             )
-        })?;
-    let (ws, _resp) = client_async_tls(req, stream)
-        .await
+        })?
         .map_err(|e| CoreError::Platform(TARGET, format!("relay connect (via socks5): {e}")))?;
     Ok(ws)
 }
@@ -972,6 +1070,12 @@ mod tests {
         assert!(HEARTBEAT_INTERVAL.as_secs() > 0);
         assert!(BACKOFF_CAP >= Duration::from_secs(30));
         assert!(HANDSHAKE_STEP_TIMEOUT.as_secs() > 0);
+        // v14 批 A：建连段与认证步同档 10s；失活阈值 = relay idle 超时同档
+        // 90s（= 3 个心跳周期，判定在 30s 心跳节律上执行、最迟 120s 触发）。
+        assert_eq!(SOCKS5_CONNECT_TIMEOUT, HANDSHAKE_STEP_TIMEOUT);
+        assert_eq!(WS_HANDSHAKE_TIMEOUT, HANDSHAKE_STEP_TIMEOUT);
+        assert_eq!(INBOUND_STALE_LIMIT, Duration::from_secs(90));
+        assert!(INBOUND_STALE_LIMIT > HEARTBEAT_INTERVAL * 2);
     }
 
     /// host 提取：带路径 / 不带 / 无 scheme 均不 panic。
@@ -1670,5 +1774,497 @@ mod tests {
         token.cancel();
         let joined = tokio::time::timeout(Duration::from_secs(2), handle).await;
         assert!(joined.is_ok(), "cancel 须及时打断退避等待并退出");
+    }
+
+    // ---- v14 批 A：web 连接韧性三件套（P1-1 建连超时 / P2-1 入站失活 /
+    // P2-2 退避归位）。时序型回环一律 `#[tokio::test(start_paused = true)]`
+    // + `freeze_clock`：tokio 在「运行时空闲」时会把冻结的虚拟钟自动拨到
+    // 下一个定时器期限，而 macOS kqueue 的 IO 完成事件可能延迟一拍到——
+    // 若放任自动拨钟，握手等待会被抢先跳过 10s 超时（把「认证成功」的轮
+    // 误判成超时轮，退避测试已实测踩中）。因此挂一个 blocking 任务抑制
+    // 自动拨钟（tokio 文档口径：blocking task 运行期间 inhibited），虚拟钟
+    // 只经显式 `advance` 小步推进；真实 IO（TCP/WS 握手、EOF、Pong 往返）
+    // 在真实事件循环上照常完成，虚拟钟静止、零竞态。
+
+    /// 测试用 hello_ack 帧（machine 与 run_rig 自报一致）。
+    const HELLO_ACK: &str = r#"{"v":1,"type":"hello_ack","machine":"test-mac"}"#;
+
+    /// run / connect_and_serve 层回环测试的 client + 通道对。outbound_rx /
+    /// push_rx 由测试喂给 run / connect_and_serve；`_push_tx` 保活 push 通道
+    ///（drop 即平台退出，收发循环以 Ok 收尾）——outbound 通道由 client 自持
+    /// sender（v1.44），无需额外保活。`online` 由测试注入共享（wait_online
+    /// 观察 hello_ack 通过时刻）。
+    struct RunRig {
+        client: WebClient,
+        outbound_rx: mpsc::Receiver<String>,
+        push_rx: mpsc::Receiver<PushEvent>,
+        _push_tx: mpsc::Sender<PushEvent>,
+    }
+
+    fn run_rig(relay_url: &str, online: Arc<AtomicBool>) -> RunRig {
+        let (inbound_tx, _inbound_rx) = mpsc::channel::<InboundMessage>(8);
+        let (outbound_tx, outbound_rx) = mpsc::channel::<String>(8);
+        let (sync_tx, _sync_rx) = mpsc::channel::<SyncRequest>(8);
+        let (workspace_tx, _workspace_rx) = mpsc::channel::<InboundAction>(8);
+        let (media_tx, _media_rx) = mpsc::channel::<InboundAction>(8);
+        let (history_tx, _history_rx) = mpsc::channel::<InboundAction>(8);
+        let (asr_tx, _asr_rx) = mpsc::channel::<InboundAction>(8);
+        let (push_tx, push_rx) = mpsc::channel::<PushEvent>(8);
+        RunRig {
+            client: WebClient {
+                relay_url: relay_url.into(),
+                socks5_proxy: None,
+                credential: GatewayCredential::Token("t".into()),
+                machine_id: "test-mac".into(),
+                default_session: "default".into(),
+                online,
+                e2e: None,
+                inbound_tx,
+                outbound_tx,
+                sync_tx,
+                workspace_tx,
+                media_tx,
+                history_tx,
+                asr_tx,
+                peer_state: Arc::new(std::sync::Mutex::new(None)),
+            },
+            outbound_rx,
+            push_rx,
+            _push_tx: push_tx,
+        }
+    }
+
+    /// 冻结虚拟钟（抑制 tokio 自动拨钟）：挂一个 blocking 任务等待释放——
+    /// tokio 口径「blocking task 运行期间 auto-advance 被抑制」（
+    /// runtime/blocking/schedule.rs：BlockingSchedule::new → inhibit）。
+    /// 返回释放端：drop 即解除抑制（blocking 任务收 None 退出）。手动
+    /// `tokio::time::advance` 不受抑制影响，拨钟一律显式进行。
+    async fn freeze_clock() -> mpsc::Sender<()> {
+        let (release_tx, mut release_rx) = mpsc::channel::<()>(1);
+        let (started_tx, mut started_rx) = mpsc::channel::<()>(1);
+        tokio::task::spawn_blocking(move || {
+            let _ = started_tx.blocking_send(());
+            let _ = release_rx.blocking_recv();
+        });
+        started_rx
+            .recv()
+            .await
+            .expect("blocking 任务应启动（自动拨钟已抑制）");
+        release_tx
+    }
+
+    /// 有界等待在线标志翻真（真实钟 5s 兜底，不受虚拟钟冻结影响）：
+    /// hello_ack 校验通过的时刻——标志在收发循环入口前置位，此刻本轮
+    /// 握手定时器已注销、心跳定时器已登记，显式拨钟自此安全。
+    async fn wait_online(online: &AtomicBool, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !online.load(Ordering::Relaxed) {
+            assert!(
+                Instant::now() < deadline,
+                "{what}：5s（真实钟）内未见 hello_ack 通过"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// 逐秒显式拨钟直至任务完成（真实钟 5s 兜底）：拨钟步绕开「定时器
+    /// 登记时机」竞态——登记点的虚拟钟位任意，逐秒推进终会越过其 10s
+    /// 期限；每步一次 yield 让步间 IO（发 Ping / Pong 往返）真实完成。
+    async fn advance_until_finished<T: Send + 'static>(
+        handle: tokio::task::JoinHandle<T>,
+        what: &str,
+    ) -> T {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "{what}：任务 5s（真实钟）内未完成——超时/失活修复失效？"
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+            if handle.is_finished() {
+                return handle.await.expect("任务应正常结束");
+            }
+        }
+    }
+
+    /// 黑洞监听端（P1-1 回环）：只 bind 永不 accept——TCP 握手由内核
+    /// backlog 完成（「TCP 可达」形态），应用层无任何应答（RFC1928 / WS
+    /// 升级挂起的黑洞形态）。listener 由测试持有到结束（drop 会 RST
+    /// backlog 里的连接、破坏黑洞）。
+    async fn spawn_blackhole_listener() -> (SocketAddr, TcpListener) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        (addr, listener)
+    }
+
+    /// RFC1928 前半程应答后**永久沉默**的 SOCKS5 mock（P1-1 隧道握手段
+    /// 回环）：greeting → 选 no-auth → success reply → 读到隧道上客户端的
+    /// 首个字节（WS 升级请求——「SOCKS5 段已走完、客户端正挂在 TLS/WS
+    /// 握手读上」的直接证据）→ 经 `established` 回传信号 → 永不读、永不写。
+    async fn spawn_socks5_stall_mock(established: mpsc::Sender<()>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut client, _)) = listener.accept().await else {
+                    return;
+                };
+                let established = established.clone();
+                tokio::spawn(async move {
+                    // greeting：VER(1) + NMETHODS(1) + methods，回选 no-auth。
+                    let mut head = [0u8; 2];
+                    if client.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; head[1] as usize];
+                    if client.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    if client.write_all(&[0x05, 0x00]).await.is_err() {
+                        return;
+                    }
+                    // success reply（CONNECT request 不读——mock 只需让
+                    // tokio-socks 走到「隧道已建立」）。
+                    if client
+                        .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    // 隧道首字节到达 = 客户端已进入 TLS/WS 握手段（其 10s
+                    // 超时已登记）——此后拨钟只会越过握手段期限。
+                    let mut probe = [0u8; 1];
+                    if client.read_exact(&mut probe).await.is_err() {
+                        return;
+                    }
+                    let _ = established.send(()).await;
+                    // 永久持流：client 被 move 进永不完成的 poll_fn 闭包——
+                    // 直接对它挂 pending 会在 park 时把它 drop（未跨 await
+                    // 引用的局部不进生成器状态），FIN 会把客户端以 EOF 收场
+                    // 而非超时，测不到握手段超时通路。
+                    std::future::poll_fn(move |_cx| {
+                        let _hold_open = &mut client;
+                        std::task::Poll::<()>::Pending
+                    })
+                    .await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// WS 升级 + hello_ack 后**永久静默**的 mock relay 端（P2-1 失活回环）：
+    /// 之后永不读——tungstenite 读到 Ping 会自动回 Pong（protocol/mod.rs
+    /// Ping 分支 set_additional + 读路径自动 flush），读即破功；也永不写。
+    /// 连接保持打开，对客户端呈现「socket 活着但无任何入站帧」的半开形态
+    ///（NAT 超时 / 静默丢包）。
+    async fn spawn_silent_ack_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(stream).await else {
+                return;
+            };
+            let _ = ws.send(Message::text(HELLO_ACK)).await;
+            // 永久持流（同 spawn_socks5_stall_mock：直接挂 pending 会把 ws
+            // drop 成 FIN，客户端以 EOF 收场而非失活超时）。
+            std::future::poll_fn(move |_cx| {
+                let _hold_open = &mut ws;
+                std::task::Poll::<()>::Pending
+            })
+            .await;
+        });
+        addr
+    }
+
+    /// hello_ack + 逐 Ping 回 Pong 的 mock relay 端（P2-1 不误杀对照）：
+    /// 协议层保活往返健康——锚点随每个 Pong 刷新，连接不得被判失活。
+    async fn spawn_pong_ack_server() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut ws) = accept_async(stream).await else {
+                return;
+            };
+            let _ = ws.send(Message::text(HELLO_ACK)).await;
+            // 保活往返：协议层 Ping → Pong（tungstenite 读侧本会自动回一份，
+            // 显式再回幂等无害——mock 不依赖该实现细节）。
+            while let Some(Ok(msg)) = ws.next().await {
+                if let Message::Ping(p) = msg {
+                    if ws.send(Message::Pong(p)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        addr
+    }
+
+    /// 每轮「认证成功即断开」的 mock relay 端（P2-2 退避归位回环）：
+    /// accept → WS 升级 → hello_ack → 立即 drop（FIN，人为 Err）——每轮
+    /// 连接都以 authenticated Err 收场。每轮 hello_ack 时刻（tokio 虚拟钟）
+    /// 经 mpsc 回传，测试据此断言轮间隔。
+    async fn spawn_ack_then_close_server(stamps: mpsc::Sender<tokio::time::Instant>) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                let _ = stamps.send(tokio::time::Instant::now()).await;
+                let _ = ws.send(Message::text(HELLO_ACK)).await;
+                // 立即断开：drop 即 FIN——客户端以「ws stream 结束」Err
+                // 收场，authenticated=true → run 应把退避归位。
+                drop(ws);
+            }
+        });
+        addr
+    }
+
+    /// P1-1 SOCKS5 建连黑洞：代理 TCP 可达但 RFC1928 握手无响应（修复前裸
+    /// await 永不 Err → 无退避重试、零日志、online 恒 false）。修复后
+    /// [`SOCKS5_CONNECT_TIMEOUT`] 10s 以「SOCKS5 建连超时」Err 收场，走
+    /// 既有指数退避重连。
+    #[tokio::test(start_paused = true)]
+    async fn socks5_connect_blackhole_times_out() {
+        let _freeze = freeze_clock().await;
+        let (addr, _listener) = spawn_blackhole_listener().await;
+        let relay_url = "ws://127.0.0.1:1/gateway";
+        let handle = tokio::spawn(async move {
+            let req = build_request(relay_url).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                connect_via_socks5(&addr.to_string(), relay_url, req),
+            )
+            .await
+        });
+        // 首轮 poll：任务发起 TCP 连接并登记 10s 隧道超时——拨钟前必须已
+        // 登记，否则 advance 落在登记点之前、定时器按拨后钟位重算而永不
+        // 触发。
+        tokio::task::yield_now().await;
+        let res = advance_until_finished(handle, "SOCKS5 黑洞建连").await;
+        let err = res
+            .expect("60s 护栏内应返回——超时修复失效？")
+            .expect_err("黑洞 mock（代理握手无响应）须以建连超时 Err 收场");
+        assert!(
+            err.to_string().contains("SOCKS5 建连超时"),
+            "错误文案须点名 SOCKS5 建连段：{err}"
+        );
+    }
+
+    /// P1-1 隧道握手段黑洞：RFC1928 走到成功（隧道已建立）但 TLS/WS 握手
+    /// 无响应——[`WS_HANDSHAKE_TIMEOUT`] 10s 以「TLS/WS 握手超时」Err 收
+    /// 场，且不得误报为 SOCKS5 建连段。
+    #[tokio::test(start_paused = true)]
+    async fn socks5_tunnel_handshake_stall_times_out() {
+        let _freeze = freeze_clock().await;
+        let (established_tx, mut established_rx) = mpsc::channel::<()>(1);
+        let addr = spawn_socks5_stall_mock(established_tx).await;
+        let relay_url = "ws://127.0.0.1:1/gateway";
+        let handle = tokio::spawn(async move {
+            let req = build_request(relay_url).unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                connect_via_socks5(&addr.to_string(), relay_url, req),
+            )
+            .await
+        });
+        tokio::task::yield_now().await;
+        // 等隧道段真实走完（mock 读到 WS 升级首字节——客户端已完成 SOCKS5
+        // 段、TLS/WS 握手 10s 定时器已登记），此后拨钟只越过握手段期限。
+        established_rx
+            .recv()
+            .await
+            .expect("mock 应回传隧道已建立信号");
+        let res = advance_until_finished(handle, "SOCKS5 隧道握手").await;
+        let err = res
+            .expect("60s 护栏内应返回——超时修复失效？")
+            .expect_err("隧道建成但握手无响应的 mock 须以握手超时 Err 收场");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("TLS/WS 握手超时"),
+            "错误文案须点名隧道上的握手段：{msg}"
+        );
+        assert!(
+            !msg.contains("SOCKS5 建连超时"),
+            "RFC1928 已成功，不得误报 SOCKS5 建连段：{msg}"
+        );
+    }
+
+    /// P1-1 直连黑洞：relay TCP 可达但 WS 升级无响应——[`WS_HANDSHAKE_TIMEOUT`]
+    /// 10s 以「relay 建连超时」Err 收场（connect_async 的 TCP+TLS+WS 一体
+    /// 段，v1.52 原路径）。
+    #[tokio::test(start_paused = true)]
+    async fn direct_connect_blackhole_times_out() {
+        let _freeze = freeze_clock().await;
+        let (addr, _listener) = spawn_blackhole_listener().await;
+        let relay_url = format!("ws://{addr}/gateway");
+        let handle = tokio::spawn(async move {
+            let req = build_request(&relay_url).unwrap();
+            tokio::time::timeout(Duration::from_secs(60), connect_direct(req)).await
+        });
+        tokio::task::yield_now().await;
+        let res = advance_until_finished(handle, "直连黑洞建连").await;
+        let err = res
+            .expect("60s 护栏内应返回——超时修复失效？")
+            .expect_err("黑洞 mock（握手无响应）须以建连超时 Err 收场");
+        assert!(
+            err.to_string().contains("relay 建连超时"),
+            "错误文案须点名直连建连段：{err}"
+        );
+    }
+
+    /// P2-1 入站失活检测（判定通路）：hello_ack 后 mock 永久静默（无任何
+    /// 入站帧），心跳节律逐秒拨钟推进——第 120s 拍 elapsed=120s > 90s →
+    /// connect_and_serve 以「失活」Err 收场，走既有重连，不再读侧永挂。
+    #[tokio::test(start_paused = true)]
+    async fn inbound_silence_triggers_reconnect_err() {
+        let _freeze = freeze_clock().await;
+        let addr = spawn_silent_ack_server().await;
+        let online = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn({
+            let online = online.clone();
+            async move {
+                let mut r = run_rig(&format!("ws://{addr}/gateway"), online);
+                let mut authenticated = false;
+                let inner = r
+                    .client
+                    .connect_and_serve(&mut r.outbound_rx, &mut r.push_rx, &mut authenticated)
+                    .await;
+                (inner, authenticated)
+            }
+        });
+        // 握手在真实 IO 上完成（虚拟钟静止）——hello_ack 通过后本轮握手
+        // 定时器已注销、心跳定时器已登记，拨钟自此安全。
+        wait_online(&online, "失活测试").await;
+        let (inner, authenticated) = advance_until_finished(handle, "失活判定").await;
+        let err = inner.expect_err("无入站帧的连接应判失活返回 Err");
+        assert!(
+            err.to_string().contains("失活"),
+            "错误文案须点名入站失活：{err}"
+        );
+        assert!(authenticated, "失活判定发生在 hello_ack 认证成功之后");
+    }
+
+    /// P2-1 入站失活检测（不误杀）：mock 逐 Ping 回 Pong（协议层保活往返
+    /// 健康），锚点随每个 Pong 刷新——逐秒拨 180s（6 个心跳周期）连接
+    /// 保持活跃，任务不提前退出（误判失活即回归）。
+    #[tokio::test(start_paused = true)]
+    async fn pong_traffic_keeps_connection_alive() {
+        let _freeze = freeze_clock().await;
+        let addr = spawn_pong_ack_server().await;
+        let online = Arc::new(AtomicBool::new(false));
+        let handle = tokio::spawn({
+            let online = online.clone();
+            async move {
+                let mut r = run_rig(&format!("ws://{addr}/gateway"), online);
+                let mut authenticated = false;
+                let inner = r
+                    .client
+                    .connect_and_serve(&mut r.outbound_rx, &mut r.push_rx, &mut authenticated)
+                    .await;
+                (inner, authenticated)
+            }
+        });
+        wait_online(&online, "失活不误杀测试").await;
+        // 每秒一步推进 180s：30/60/…/180 拍各发一次 Ping、各回一份 Pong
+        // （拍间 yield 让往返在真实 IO 上完成），锚点随拍刷新（elapsed
+        // 恒 ≈30s < 90s）。
+        for _ in 0..180 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !handle.is_finished(),
+            "180s 虚拟钟内健康 Pong 连接不得被判失活/断开"
+        );
+        // 收尾：中止任务（连接随 future drop 关闭）。
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    /// P2-2 退避成功重置：每轮「hello_ack 认证成功→立即断开」都以
+    /// authenticated Err 收场——退避应每轮归位（轮间隔 ≈1s）。判定用
+    /// 8 轮总时长：归位后每轮 = 1s 睡眠 + 不可精确界的少量拨钟过冲
+    ///（EOF 处理前的步进，≤8 轮合计 ≤ ~14s）；未归位则按 1→2→4→8→
+    /// 16→30 封顶爬升，8 轮 ≥91s——总时长断言 3 倍裕度判别，每轮
+    /// ≥900ms 下界钉住「退避睡眠未被跳过」。
+    #[tokio::test(start_paused = true)]
+    async fn authenticated_disconnect_resets_backoff() {
+        let _freeze = freeze_clock().await;
+        let (stamp_tx, mut stamp_rx) = mpsc::channel::<tokio::time::Instant>(16);
+        let addr = spawn_ack_then_close_server(stamp_tx).await;
+        let token = CancellationToken::new();
+        let handle = tokio::spawn({
+            let token = token.clone();
+            async move {
+                let r = run_rig(
+                    &format!("ws://{addr}/gateway"),
+                    Arc::new(AtomicBool::new(false)),
+                );
+                r.client
+                    .run(
+                        r.outbound_rx,
+                        r.push_rx,
+                        Arc::new(tokio::sync::Notify::new()),
+                        token,
+                    )
+                    .await
+            }
+        });
+        let mut stamps = Vec::new();
+        // 第 0 轮 accept 在冻结期真实完成（拨钟尚未开始）。
+        stamps.push(stamp_rx.recv().await.expect("第 0 轮 accept 未到达"));
+        for _round in 0..7 {
+            // EOF Err → 退避睡眠（归位 1s）→ 下轮建连：250ms/步显式拨钟。
+            // 拨钟对本轮握手定时器安全：stamp 在 accept_async 完成后发出，
+            // 此时 101 应答/hello_ack 数据已在内核缓冲，tokio timeout 为
+            // inner-first（数据就绪优先于到期的定时器），挂起定时器不会
+            // 抢在缓冲数据之前触发；步累积 ≈1-2s 也远小于 10s 期限。
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let next = loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "下一轮建连 5s（真实钟）未到达——退避/重连回归？"
+                );
+                tokio::time::advance(Duration::from_millis(250)).await;
+                tokio::task::yield_now().await;
+                if let Ok(t) = stamp_rx.try_recv() {
+                    break t;
+                }
+            };
+            stamps.push(next);
+        }
+        assert_eq!(stamps.len(), 8);
+        for (i, w) in stamps.windows(2).enumerate() {
+            let gap = w[1].saturating_duration_since(w[0]);
+            assert!(
+                gap >= Duration::from_millis(900),
+                "第 {}→{} 轮建连间隔 {:?} 不得小于归位后的 1s 睡眠下界",
+                i,
+                i + 1,
+                gap
+            );
+        }
+        assert!(
+            stamps[7].saturating_duration_since(stamps[0]) <= Duration::from_secs(30),
+            "8 轮建连应在 30s 虚拟时间内完成（退避未归位则 1+2+4+8+16+30+30=91s 起步）"
+        );
+        // 停机收尾：cancel 让 run 退出，不留孤儿重连任务。
+        token.cancel();
+        let joined = tokio::time::timeout(Duration::from_secs(60), handle).await;
+        assert!(joined.is_ok(), "cancel 后 run 应及时退出");
     }
 }

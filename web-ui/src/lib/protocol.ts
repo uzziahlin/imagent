@@ -247,7 +247,7 @@ export type CardPayload = {
   usage_display?: string;
   task_digest?: string;
   /** v1.56 加性可选段（照 windows 帧 backgroundTask 先例）：本轮 run 的后台
-   *  子任务未完成判定，五变体 snake_case 字面量复用 BackgroundTaskState 词表
+   *  子任务未完成判定，六变体 snake_case 字面量复用 BackgroundTaskState 词表
    *  （与网关 serde 输出逐字一致）。与 backgroundTask 的语义差：windows 帧
    *  是**进程级**最近判定断面（全局单槽、旧值跨 run 复用、重启清零），本字段
    *  是**本轮 run** 的精确判定（finalize 时随卡写入、每轮独立）——侧栏徽标答
@@ -1260,15 +1260,18 @@ export type PeerChannelHealth = {
   hookMatched: number;
 };
 
-/** v1.53 后台任务判定状态（windows 帧 backgroundTask.state 的五值字面量，
+/** v1.53 后台任务判定状态（windows 帧 backgroundTask.state 的六值字面量，
  *  与网关 serde 输出（snake_case 变体名）逐字一致；网关本进程尚无判定记录时
- *  省整段——缺席即「启动以来没有后台任务判定 issue」，语义见 BackgroundTaskInfo）。 */
+ *  省整段——缺席即「启动以来没有后台任务判定 issue」，语义见 BackgroundTaskInfo）。
+ *  v14 批B：新增第六值 bg_active_timeout（Active 态等待超 BG_ACTIVE_MAX 上限的
+ *  显式收尾，2026-12-12 P1-5——网关侧第六变体同批落地）。 */
 export type BackgroundTaskState =
   | "unconfirmed_timeout"
   | "exited_while_unconfirmed"
   | "exited_while_active"
   | "post_zero_timeout"
-  | "post_zero_abnormal_exit";
+  | "post_zero_abnormal_exit"
+  | "bg_active_timeout";
 
 /** v1.53 后台任务最近判定断面（windows 帧可选段 backgroundTask，字段名与网关
  *  契约逐字一致）：这是**断面**而非逐轮状态——网关进程级单槽，保留最近一次

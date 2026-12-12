@@ -243,7 +243,7 @@ describe("CardView 执行链 diff 渲染", () => {
 // （每轮独立），回答「哪条具体回复带了后台未完成」——同一轮 run 两者取值
 // 相同，但不同轮次下侧栏可能残留旧值而卡面 mark 精确归属。
 //
-// 词表对齐：五变体人话短语与 /status 的 bg_issue_text（core
+// 词表对齐：六变体人话短语与 /status 的 bg_issue_text（core
 // dispatch/commands/misc.rs）逐字一致；配色语义对齐侧栏——超时类 amber /
 // 退出异常类 rose。缺席（本轮无告警 / 旧网关）不渲染。
 describe("CardView 后台未完成 mark 渲染", () => {
@@ -272,15 +272,22 @@ describe("CardView 后台未完成 mark 渲染", () => {
     expect(screen.getByText("🌙 后台任务仍在跑时进程已退出").className).toBe(ROSE);
   });
 
-  it("五变体词表锁定：逐变体渲染与 /status bg_issue_text 对齐的短语（配色按超时 amber / 退出异常 rose）", () => {
-    const CASES: Array<[BackgroundTaskState, string, string]> = [
-      ["unconfirmed_timeout", "后台启动未确认（等待权威快照超时）", AMBER],
-      ["exited_while_unconfirmed", "后台启动未确认时进程已退出", ROSE],
-      ["exited_while_active", "后台任务仍在跑时进程已退出", ROSE],
-      ["post_zero_timeout", "后台收尾超时（未等到最后一轮通知）", AMBER],
-      ["post_zero_abnormal_exit", "后台收尾期间进程异常退出", ROSE],
-    ];
-    for (const [issue, text, cls] of CASES) {
+  it("六变体词表锁定：逐变体渲染与 /status bg_issue_text 对齐的短语（配色按超时 amber / 退出异常 rose）", () => {
+    // 词表穷举锁定（v14 批B：键类型 = BackgroundTaskState 联合的 Record——
+    // 网关加变体而本表缺臂即 tsc 编译错；Object.keys 断言钉住条目数，
+    // 防误删 / 误增键）。
+    const CASES: Record<BackgroundTaskState, [string, string]> = {
+      unconfirmed_timeout: ["后台启动未确认（等待权威快照超时）", AMBER],
+      exited_while_unconfirmed: ["后台启动未确认时进程已退出", ROSE],
+      exited_while_active: ["后台任务仍在跑时进程已退出", ROSE],
+      post_zero_timeout: ["后台收尾超时（未等到最后一轮通知）", AMBER],
+      post_zero_abnormal_exit: ["后台收尾期间进程异常退出", ROSE],
+      bg_active_timeout: ["后台任务活跃等待超上限（主动收尾）", AMBER],
+    };
+    expect(Object.keys(CASES).length, "词表穷举条目数").toBe(6);
+    for (const [issue, [text, cls]] of Object.entries(CASES) as Array<
+      [BackgroundTaskState, [string, string]]
+    >) {
       const { unmount } = render(
         <CardView entry={makeEntry(makeCard({ text: "完成", backgroundIssue: issue }), "done")} />,
       );

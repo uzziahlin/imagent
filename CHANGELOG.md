@@ -2,6 +2,29 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.59.0] — 2026-12-12
+
+> CODE_REVIEW_v14 修复批 A+B 双批并行（docs/CODE_REVIEW_v14.md §一/§五，P1 级四项用户级可见故障）：web 连接韧性三件套（建连无超时/Pong 失活/退避滞留）+ hook_stale 反向误报时序更正 + bg-Active 无界收口。批 A=crates/web，批 B=crates/core+feishu+web-ui，文件面零重叠并行交付。
+
+### Added（批 A：web 连接韧性三件套）
+- **建连超时三段覆盖**（client.rs）：直连路径 `connect_direct` 包 10s timeout；SOCKS5 隧道段 `SOCKS5_CONNECT_TIMEOUT`；TLS+WS 握手段 `WS_HANDSHAKE_TIMEOUT`——此前三段均无超时，代理不通/网络黑洞时 web 会话永久卡在建连；错误文案点名具体建连段（直连/SOCKS5 隧道/TLS 握手），排查不再盲猜
+- **入站失活检测**：`last_inbound` 锚点，心跳 tick 判 `elapsed > INBOUND_STALE_LIMIT`（90s）主动 Err 走重连——TCP 半开/对端假死时不再无限等 Pong（心跳照发、回包永不上报的死局面）
+
+### Fixed（批 A）
+- **退避只升不降**：`authenticated` 局部标志于 hello_ack 置位，Err 分支退避成功后归位 1s——此前置位代码在不可达的 Ok 分支，指数退避永不重置，一次网络抖动后重连间隔永久滞留高位
+- 测试 +6（start_paused 形态：三段超时各自触发/退避归位/失活判定；blocking-task inhibit 冻结自动拨钟避免 kqueue 拨钟竞态）
+
+### Fixed（批 B：hook_stale 反向误报，P1-2）
+- **hook 墙钟配对时序更正**：真实事件序是 TurnEnd 先观测、matched 报告后到——判据改 `matched + HOOK_OBSERVATION_GRACE`（10s）`>= turn_end`，消除把「正常的迟到 matched」判成断链的反向误报
+- **HealthBook per-window 化**：matched 锚点从全局单值改 per-window 独立（`observe_matched_report(&window, now)`）——A 窗断链不再被 B 窗 matched 掩盖；测试夹具按真实事件序更正
+
+### Fixed（批 B：bg-Active 无界收口，P1-5）
+- **Active 态 keepalive**：5min 空 Thought 喂狗（biased select 竞速 fill_buf——防 `read_line_capped` 非 cancel-safe 丢半行），静默后台任务不再被看门狗误杀
+- **`BackgroundTaskIssue::ActiveTimeout` 第六变体**：Active 超 `BG_ACTIVE_MAX`（默认 2h）主动收尾走既定判定面——此前该态唯一无界，生命周期由不知情的看门狗裁决；serde `bg_active_timeout`，metrics `bg_task_issue` label 五→六值
+- **词表三端口径同步**：feishu 卡面 + Sidebar 徽标（短形「后台活跃等待超上限」amber——Sidebar.tsx 直索引不再命中 undefined）+ CardView 🌙 全形「后台任务活跃等待超上限（主动收尾）」amber；protocol.ts `BackgroundTaskState` 补第六值、两处 Record 穷举编译锁定 + 测试词表穷举锁定（条目数=6）
+- **stderr task 生命周期信号**（P2-6 裁决）：自持 run 生命周期信号（oneshot 随 run future drop 闭合）替代 60s 死帽——stderr 早停不再有固定 60s 窗口的两态风险
+
+
 ## [1.58.0] — 2026-12-11
 
 > 委托编排批 2——副轮取消传播：用户 /stop 后副轮秒级收口（此前最长再烧 1h 预算）、/delegate 副轮获得取消入口与 /status 在飞可见性。v1.56.0 立项批 1 的既定批 2（CHANGELOG.md 唯一显式遗留）。

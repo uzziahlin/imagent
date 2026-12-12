@@ -304,7 +304,7 @@ pub(crate) fn doctor_size_line(db_bytes: u64, media_bytes: u64) -> String {
     )
 }
 
-/// v1.53：/status 后台行的人话短语（五变体穷举 match——加变体即编译错，逼着
+/// v1.53：/status 后台行的人话短语（六变体穷举 match——加变体即编译错，逼着
 /// 同步文案；机器变体名单独展示，供对 metrics label / windows 帧 state 排查）。
 fn bg_issue_text(issue: crate::types::BackgroundTaskIssue) -> &'static str {
     match issue {
@@ -315,6 +315,9 @@ fn bg_issue_text(issue: crate::types::BackgroundTaskIssue) -> &'static str {
         crate::types::BackgroundTaskIssue::ExitedWhileActive => "后台任务仍在跑时进程已退出",
         crate::types::BackgroundTaskIssue::PostZeroTimeout => "后台收尾超时（未等到最后一轮通知）",
         crate::types::BackgroundTaskIssue::PostZeroAbnormalExit => "后台收尾期间进程异常退出",
+        // (code-review v14 批B) P1-5 第六变体。web-ui（SPA）侧的人话词表不在
+        // 本批——待同步（其 state 字面量 active_timeout 由 serde 自动继承）。
+        crate::types::BackgroundTaskIssue::ActiveTimeout => "后台任务活跃等待超上限（主动收尾）",
     }
 }
 
