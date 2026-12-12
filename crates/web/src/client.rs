@@ -1869,7 +1869,9 @@ mod tests {
 
     /// 逐秒显式拨钟直至任务完成（真实钟 5s 兜底）：拨钟步绕开「定时器
     /// 登记时机」竞态——登记点的虚拟钟位任意，逐秒推进终会越过其 10s
-    /// 期限；每步一次 yield 让步间 IO（发 Ping / Pong 往返）真实完成。
+    /// 期限。每步一次 yield 只是给被唤醒任务让出一步；调用方（黑洞/失活
+    /// 判定）的 Err 均为纯虚拟钟定时器行为，不依赖真实 IO 往返在固定拍内
+    /// 闭环——收敛循环缺拍只多走几步（真实钟 5s 兜底），无正确性影响。
     async fn advance_until_finished<T: Send + 'static>(
         handle: tokio::task::JoinHandle<T>,
         what: &str,
@@ -2179,12 +2181,24 @@ mod tests {
             }
         });
         wait_online(&online, "失活不误杀测试").await;
-        // 每秒一步推进 180s：30/60/…/180 拍各发一次 Ping、各回一份 Pong
-        // （拍间 yield 让往返在真实 IO 上完成），锚点随拍刷新（elapsed
-        // 恒 ≈30s < 90s）。
+        // 每秒一步推进 180s：30/60/…/180 拍各发一次 Ping、各回一份 Pong，
+        // 锚点随拍刷新（elapsed 恒 ≈30s < 90s）。
+        //
+        // 拍间收割循环（每步 50 次 yield）：advance 只拨动虚拟钟（Clock::
+        // advance 不触发定时器），定时器唤醒与真实 IO 就绪发现都只发生在
+        // 驱动器轮询（park）点；yield_now 经调度器 defer 队列、每轮恰好
+        // 换来一次 0ms 驱动器轮询。Ping→Pong 往返跨三段（客户端写 → mock
+        // 读+写 → 客户端读），每段就绪交付都要求下一次轮询时事件已挂起
+        // ——kqueue/epoll 交付时机不同，单次 yield 只给往返 ~1 次轮询预算，
+        // Linux 上轮询点错过就绪即欠账跨拍累积，锚点越过 90s 阈值误杀健康
+        // 连接（CI 实测踩中）。每步收割 50 次 yield ≈ 50 次轮询，往返在
+        // 每拍头几步内必然闭环（预算 ~17 倍于往返所需的 2-3 次），与平台
+        // 交付时序解耦；180×50 次 yield 微秒级成本。
         for _ in 0..180 {
             tokio::time::advance(Duration::from_secs(1)).await;
-            tokio::task::yield_now().await;
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
         }
         assert!(
             !handle.is_finished(),
