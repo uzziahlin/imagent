@@ -303,17 +303,38 @@ pub fn resolve_machine_id(configured: Option<&str>) -> String {
 // 出站帧（网关 → 浏览器）
 // ---------------------------------------------------------------------------
 
-/// relay 单帧上限 256KB（M1 §4.4）；出站软限取 180KB——v1.4 E2E 会话活跃
-/// 时业务帧以 `enc` 包装：box = base64(nonce24 || 密文 || tag16)，base64 膨胀
-/// 4/3，180KB 明文 → ~246KB enc 帧 < 256KB（信封字段余量已含）。软限统一下
-/// 调（明文路径一并收紧——无 E2E 部署只在超巨帧边界上略早截断，语义不变），
-/// 避免「按模式选阈值」在 platform（编码方）与 client（加密方）间泄漏模式
-/// 感知。超限即截断 text 字段（见 [`encode_text_frame`] / [`encode_card_frame`]）。
+/// 出站帧软限 180KB。出身：v1.4 时 relay 单帧上限 256KB（M1 §4.4），E2E 会话
+/// 活跃时业务帧以 `enc` 包装（box = base64(nonce24 || 密文 || tag16)，4/3 膨胀），
+/// 180KB 明文 → ~246KB enc 帧 < 256KB。v1.40 起 relay 放宽到 8MB（见
+/// crates/relay/src/lib.rs 的 MAX_WS_MESSAGE_BYTES），本软限不再由 relay 上限
+/// 推导，保留为帧卫生阈值（超巨 text 截断——SPA 渲染与中继转发的体积档，值
+/// 与截断行为均不变）。明文路径同限——避免「按模式选阈值」在 platform（编码
+/// 方）与 client（加密方）间泄漏模式感知。超限即截断 text 字段（见
+/// [`encode_text_frame`] / [`encode_card_frame`]）；v1.59 起落盘与 history 重放
+/// 以 [`frame_text_of`] 复刻同一软限分支取文（三方同文，SPA 按 (text, at) 精
+/// 确去重命中）。
 pub(crate) const FRAME_SOFT_LIMIT_BYTES: usize = 180 * 1024;
 /// 超限截断的头部保窗（char，先例 src/delegate.rs 头尾窗）。
 pub(crate) const TRUNC_HEAD_CHARS: usize = 18_000;
 /// 超限截断的尾部保窗（结论通常在尾部）。
 pub(crate) const TRUNC_TAIL_CHARS: usize = 6_000;
+/// history 帧字节护栏（v1.59）：history 是唯一可超 relay 单帧上限的出站帧族
+/// ——store 侧只封条数（[`imagent_store::OUTBOUND_RETAIN`] = 500）不封字节，
+/// 大库/大卡场景整帧可超 8MB，relay 以 1009 断开 → SPA 重连→重发→再断连风暴。
+/// 上限推导：relay 单帧上限 8MB（MAX_WS_MESSAGE_BYTES，v1.40 起）；E2E 会话
+/// 活跃时 history 帧经 `enc` 包装（4/3 base64 膨胀），8MB × 3/4 = 6MB 为明文
+/// 预算；enc 信封（v/type/machine/sid/fp 固定字段 + base64 进位）与 history
+/// 帧自身信封（v/type/machine/convId/lastSeq/trimmed + entries 括号）合计数百
+/// 字节，以 [`HISTORY_FRAME_ENVELOPE_ALLOWANCE`] 从预算中显式扣除——组帧前
+/// 逐条累计条目序列化字节（含逗号，见 platform.rs 的 build_history_entries），
+/// 超 `上限 - 信封余量` 即停止追加并置 trimmed=true
+///（SPA mergeHistory 丢弃本地缓存以返回集重建；水位恒报全量 lastSeq，不触发
+/// 重拉，无风暴循环）。
+pub(crate) const HISTORY_FRAME_MAX_BYTES: usize = 6 * 1024 * 1024;
+/// history 帧信封余量（推导见 [`HISTORY_FRAME_MAX_BYTES`]）：history 帧自身
+/// 信封（≤200B）+ E2E enc 信封与 base64 进位（≈200B），从 6MB 明文预算中
+/// 显式扣除——entries 累计预算 = 上限 - 本余量，逐条逗号开销计入条目体积。
+pub(crate) const HISTORY_FRAME_ENVELOPE_ALLOWANCE: usize = 512;
 
 /// 文本帧（send_text 药化）。`machine` 为本机身份（v1.1 起全部出站帧必带，
 /// SPA 据此区分多台终端）；`hint` 为协议预留位（web 无 context token，
@@ -569,7 +590,7 @@ pub(crate) fn truncate_text(text: &str) -> String {
     format!("{head}\n…[已截断]…\n{tail}")
 }
 
-/// 序列化 + 超限截断守卫（出站帧公共出口，§4.3）：序列化后 > 240KB 时把
+/// 序列化 + 超限截断守卫（出站帧公共出口，§4.3）：序列化后 > 180KB 软限时把
 /// `raw_text`（text 帧的正文 / card 帧的 card.text）头尾窗截断后经 `rebuild`
 /// 重建帧再序列化，并 log warn。截断只针对 text 类字段——其余字段（工具
 /// 记录/思考片段）有 CardSession 累积上限兜底，不构成超限主因。
@@ -586,11 +607,29 @@ where
     tracing::warn!(
         target: TARGET,
         orig_bytes = json.len(),
-        "出站帧超 240KB（relay 单帧上限 256KB），截断 text 后重发"
+        "出站帧超软限 180KB，截断 text 后重发"
     );
     let truncated = truncate_text(raw_text);
     serde_json::to_string(&rebuild(&truncated))
         .map_err(|e| CoreError::Platform(TARGET, format!("出站帧截断后序列化失败：{e}")))
+}
+
+/// 实时 text 帧实际下发的正文（v1.59 三方同文口径的事实源）：从发出的帧
+/// `json` 里取回 `text` 字段——帧 ≤ [`FRAME_SOFT_LIMIT_BYTES`] 时即原文，超
+/// 限即 [`encode_frame`] 截断支路（同一 [`truncate_text`]、同一入参）的产出，
+/// **逐字节等于 SPA 将解码的内容**：截断是帧级分支，不能按正文长度判——
+/// 中间带（text > 头尾窗合计但整帧未超软限）实时帧发原文，落盘/重放同样保
+/// 原文（无条件截断会让该频段 (text, at) 去重反而 miss）；从帧本体取文则
+/// encode 路径日后调整阈值/形态时落盘自动跟随，无口径漂移面。落盘
+/// （log_outbound_* 家族）与 history 重放（[`history_entry_from_row`] 的软限
+/// 分支）都以此为准——三方逐字节同文（SPA 按 (text, at) 精确去重命中）。
+/// `json` 为 [`encode_text_frame`] / [`encode_user_text_frame`] 的返回值；
+/// 解析失败兜底原文（encode 产物恒为合法 JSON 且必带 text 键，理论不可达）。
+pub(crate) fn frame_text_of(json: &str, text: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(json)
+        .ok()
+        .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string))
+        .unwrap_or_else(|| text.to_string())
 }
 
 /// text 帧药化（send_text）。`at` 为该次 send_text 取的出站时刻（unix 毫秒），
@@ -1211,9 +1250,15 @@ pub(crate) fn encode_error_frame(machine: &str, code: &str, message: &str) -> Re
 
 /// history 帧的 entries 元素：行记录 → 契约 JSON（纯函数便于单测）。
 /// - text 行：`{"kind":"text","key":"h:<seq>","text","at"}`（key 的 seq 用
-///   行 seq；text/at 取自落盘 payload）；payload 带 `"self":true`（v1.41.8
-///   用户自发文本镜像的落盘行，见 [`encode_user_text_frame`]）时条目追加
-///   同名键 `"self":true`——缺席 / false / 非布尔不输出键（旧行形态不变）；
+///   行 seq；at 取自落盘 payload；text 按实时帧同一软限分支取文——v1.59 三方
+///   同文化：实时帧=落盘行=重放条目三方同文（SPA 按 (text, at) 精确去重），
+///   落盘行存 [`frame_text_of`] 口径的文（帧未超软限即原文，超限即
+///   truncate_text 产出），重放在此复刻同一分支：条目序列化 > 软限 ⟹ 当时
+///   实时帧必已超限截断（条目信封小于 TextFrame 信封——无 machine/convId
+///   ——故新行恒恒等幂等；唯一残差是存量行旧帧恰在软限上下 ~30B 刃口窗内
+///   可能误判为不截，概率可忽略）；payload 带 `"self":true`（v1.41.8 用户
+///   自发文本镜像的落盘行，见 [`encode_user_text_frame`]）时条目追加同名键
+///   `"self":true`——缺席 / false / 非布尔不输出键（旧行形态不变）；
 /// - card 行：`{"kind":"card","key":"h:<seq>","messageId","card","state":
 ///   "done"}`（card 为落盘的 CardPayload 完整 JSON 原样内嵌；state 恒
 ///   "done"——只有终态帧落盘）。
@@ -1226,17 +1271,26 @@ pub(crate) fn history_entry_from_row(
     let payload: serde_json::Value = serde_json::from_str(&row.payload).ok()?;
     match row.kind.as_str() {
         "text" => {
-            let text = payload.get("text").and_then(|t| t.as_str())?;
+            let stored = payload.get("text").and_then(|t| t.as_str())?;
             let at = payload.get("at").and_then(|a| a.as_i64())?;
             let mut entry = serde_json::json!({
                 "kind": "text",
                 "key": format!("h:{}", row.seq),
-                "text": text,
+                "text": stored,
                 "at": at,
             });
             // v1.41.8：仅布尔 true 透传（false / 非布尔按缺席——不输出键）。
             if payload.get("self").and_then(|s| s.as_bool()) == Some(true) {
                 entry["self"] = serde_json::Value::Bool(true);
+            }
+            // v1.59 三方同文兜底（口径见函数注）：复刻实时帧软限分支——条目
+            // 序列化 > 软限（当时 TextFrame 必更大、实时帧已截断）→ 以同一
+            // truncate_text 对齐；条目 ≤ 软限 → 落盘文原样（新行恒等幂等）。
+            if serde_json::to_string(&entry)
+                .map(|s| s.len() > FRAME_SOFT_LIMIT_BYTES)
+                .unwrap_or(false)
+            {
+                entry["text"] = serde_json::Value::String(truncate_text(stored));
             }
             Some(entry)
         }
@@ -1281,7 +1335,10 @@ pub(crate) struct HistoryFrame {
     trimmed: bool,
 }
 
-/// history 帧组帧（无截断面：entries 量级由 store GC 封顶 500 条）。
+/// history 帧组帧。截断面在生成侧组帧前逐条累计（v1.59 帧级字节护栏
+/// [`HISTORY_FRAME_MAX_BYTES`]，platform.rs build_history_entries——保最新
+/// 连续尾部并置 trimmed=true；条数量级另由 store GC 封顶 500 条），本函数
+/// 只负责信封序列化，entries 原样内嵌。
 pub(crate) fn encode_history_frame(
     machine: &str,
     conv_id: &str,
@@ -2862,6 +2919,63 @@ mod tests {
             "card 恰好 2 键"
         );
         assert_eq!(e1["state"], "done", "card 条目 state 恒 done");
+    }
+
+    /// v1.59 三方同文兜底（v14 修复批 C）：history_entry_from_row 按实时帧
+    /// 同一软限分支取文——存量库旧行存的是 v1.59 前的落盘原文，重放时对齐
+    /// 「当时实时帧实际下发的文」（>180KB 帧必截断 → 重放同截断文，SPA
+    /// (text, at) 去重命中；中间带帧未超软限 → 重放保原文，不得误截）。
+    /// truncate_text 对短文恒等 → 新口径落盘行二次判定幂等。
+    #[test]
+    fn history_entry_text_rollover_follows_frame_soft_limit_branch() {
+        use imagent_store::OutboundRow;
+
+        let row = |seq: i64, text: &str| OutboundRow {
+            conv_id: "web:work".into(),
+            seq,
+            ts: 1_000 + seq,
+            kind: "text".into(),
+            payload: serde_json::json!({"text": text, "at": 1_000 + seq}).to_string(),
+        };
+
+        // 存量长行（200_000 char 原文——当时实时帧 > 180KB 软限必截断）：
+        // 重放条目 text 与 truncate_text(原文) 逐字节一致（头尾窗 + 中段标记）。
+        let raw = "x".repeat(200_000);
+        let entry = history_entry_from_row(&row(1, &raw)).expect("text 行应组装条目");
+        let expected = truncate_text(&raw);
+        assert_eq!(
+            entry["text"].as_str(),
+            Some(expected.as_str()),
+            "重放文 = truncate_text(落盘原文)（存量超限行兜底对齐）"
+        );
+        // 截断文必然低于软限（重放条目不再是帧体量风险源）。
+        assert!(
+            expected.len() < FRAME_SOFT_LIMIT_BYTES,
+            "截断文 {} 应低于软限 {}",
+            expected.len(),
+            FRAME_SOFT_LIMIT_BYTES
+        );
+        // 幂等：对新口径落盘文（已是截断文）再判定不变。
+        let entry = history_entry_from_row(&row(2, &expected)).expect("截断文行应组装条目");
+        assert_eq!(
+            entry["text"].as_str(),
+            Some(expected.as_str()),
+            "截断文幂等"
+        );
+
+        // 中间带（100_000 char：条目 < 180KB 软限，当时实时帧发的是原文）：
+        // 重放保原文——无条件截断会让该频段 (text, at) 去重 miss（回归钉）。
+        let mid = "y".repeat(100_000);
+        let entry = history_entry_from_row(&row(3, &mid)).expect("中间带行应组装条目");
+        assert_eq!(
+            entry["text"].as_str(),
+            Some(mid.as_str()),
+            "帧未超软限的存量行重放保原文"
+        );
+
+        // 短文恒等：v1.59 前后落盘的短行重放字节不变（既有行为零感知）。
+        let entry = history_entry_from_row(&row(4, "你好")).expect("短 text 行应组装条目");
+        assert_eq!(entry["text"], "你好");
     }
 
     /// v1.6 出站工作空间帧**键序无关逐字段断言**（与任务契约逐字段一致，SPA

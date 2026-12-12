@@ -798,10 +798,32 @@ fn default_delegate_tools() -> Vec<String> {
 }
 
 /// v1.31 委托单次运行预算缺省（10 分钟——委托轮是「子任务」量级，不该继承
-/// 主轮的 1 小时缺省；上限见 load 期校验 DELEGATE_TIMEOUT_MAX_SECS）。
+/// 主轮的 1 小时缺省；上限见 [`DELEGATE_TIMEOUT_MAX_SECS`]）。
 fn default_delegate_timeout_secs() -> u64 {
     600
 }
+
+/// v14 P1-7（委托预算同源化）：条目预算上限——`[[delegate]] timeout_secs`
+/// 的 load 期校验上限（1..=此值，见下方校验块）。**同一常量被三处消费，
+/// 改动此值必须同步核对另两处**（契约）：
+/// - `dispatch/socket.rs` 硬预算 select 兜底 = 此值 + [`DELEGATE_REPLY_MARGIN_SECS`]；
+/// - `mcp.rs` delegate 客户端读等待 = min(请求值或此值, 此值) + 余量——
+///   与 runner 生效预算 `min(请求或条目缺省, 条目上限)`（delegate.rs）同构，
+///   客户端不知道条目配置值，缺省/超上限都按此上限计。
+pub const DELEGATE_TIMEOUT_MAX_SECS: u64 = 3600;
+
+/// 预算到期回执写出 + socket 往返的宽限余量：runner 条目预算先到期回错误
+/// 回执，消费方的等待须多留此余量保证回执先于己方超时到达。
+pub const DELEGATE_REPLY_MARGIN_SECS: u64 = 120;
+
+/// socket 侧硬预算 = 上限 + 回执余量 = 3720s：runner 侧 select 的最后一道
+/// 兜底（实现侧超时未生效的 bug 兜底，先于客户端等待到期回错误回执）；
+/// mcp 客户端读等待的封顶值与之同源。v14 P1-7：此前客户端缺省 600+120=720s
+/// 与 runner 硬预算脱节，条目配长预算（如 1800s）且 agent 不带 timeout_secs
+/// 时客户端先烧断 → stream drop → socket EOF 级联 abort 副轮（长任务 token
+/// 白烧、结果丢弃）。
+pub const DELEGATE_SOCK_HARD_BUDGET_SECS: u64 =
+    DELEGATE_TIMEOUT_MAX_SECS + DELEGATE_REPLY_MARGIN_SECS;
 
 /// 模型菜单官方回退列表（per-backend）：各 agent 后端的最末层菜单项。
 /// claude 系消费 `claude`、codex-app 消费 `codex`（链路分发在 imagent-web
@@ -1458,8 +1480,9 @@ impl Config {
         // v1.31 委托编排校验：名称归一 + 唯一、后端白名单（one-shot 系）、
         // 预算边界、模型 trim。fail-fast 与 [[webhook]] 同款（配置拼错立即报错，
         // 不静默半启用——agent 靠工具描述里的名单调用，坏名 = 静默 404）。
+        // 预算上限用模块级 DELEGATE_TIMEOUT_MAX_SECS（v14 P1-7 同源化：与
+        // socket 硬预算 / mcp 客户端读等待共用一份，值与旧局部常量一致）。
         {
-            const DELEGATE_TIMEOUT_MAX_SECS: u64 = 3600;
             let mut seen = std::collections::HashSet::new();
             for d in &mut cfg.delegates {
                 d.name = d.name.trim().to_string();

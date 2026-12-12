@@ -2,7 +2,28 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.60.0] — 2026-12-12
+
+> CODE_REVIEW_v14 修复批 C + 批 D 方案 B 双批并行（docs/CODE_REVIEW_v14.md §五）：history 帧级字节护栏（消除唯一可超 relay 8MB 单帧上限的出站帧族——断连风暴根因）+ text 落盘三方同文化（修复长文本重放重复显示的既有缺口）+ 委托客户端读预算与 socket 硬预算同源化（消除长预算条目下副轮被客户端早断白烧 token 的失败链）。批 C=crates/web，批 D-B=crates/core，文件面零重叠并行交付。
+
+### Added（批 C：history 帧级字节护栏）
+- **组帧前逐条计量**（`build_history_entries`）：自新到旧逐条精确计量（serde_json 实测字节数 + 逗号保守计入），超 `HISTORY_FRAME_MAX_BYTES`（6MB = relay 8MB ÷ 4/3 base64 膨胀 − 信封余量 512B）停止追加置 `trimmed=true`——**保最新连续尾部**（SPA 水位恒以 lastSeq 推进，前缀截断会让未发出的最新条目被水位永久跳过；自新到旧恰好对齐 trimmed「丢弃本地缓存以返回集重建」契约，不引发重拉循环）；单条超限 text 截断后可放入仍放入、card 跳过置 trimmed；畸形行照旧静默跳过不占预算
+- 逐条量完即弃（峰值内存 = 最大单条），不发生「整帧编码后才知道超限」的内存尖峰
+- 连接稳定性换数据面完整性的显式取舍：被护栏跳过的条目在 SPA 重放视图中缺失（水位已过不重拉），换连接不再被 8MB 单帧击穿
+
+### Fixed（批 C：text 三方同文化）
+- **落盘/重放对齐实时帧实发正文**：`send_text`/`send_user_text`/`handle_conv_delete` 落盘改存 `frame_text_of`（从发出的那帧解析 text——帧 ≤ 软限即原文，超限即截断文），`history_entry_from_row` 按同一软限分支复刻兜底存量库旧行——实时帧=落盘行=重放条目三方同文，修复 >180KB 文本重放 `(text,at)` 精确去重 miss（同一条消息显示两次）
+- **中间带保原文防回归**：截断是帧级分支（整帧 >180KB 才截），无条件截断会把「整帧未超软限但文本 >24k 字节」的中间带从三方原文变两文——实发正文口径使全部频段同文，且 encode 路径日后调阈值自动跟随
+- 顺车：帧软限注释刷新 relay 8MB 现实口径（原「256KB」依据已过期）
+
+### Fixed（批 D 方案 B：委托客户端读预算同源化）
+- **客户端读等待 = `min(请求 timeout_secs 或上限缺省, DELEGATE_TIMEOUT_MAX_SECS) + DELEGATE_REPLY_MARGIN_SECS`**——与 runner 生效预算 `min(请求或条目缺省, 条目上限)` 同构：任何配置下 runner 先到期回错误回执，客户端超时仅剩 bug 兜底（此前缺省 600+120=720s：条目配长预算如 1800s 且 agent 不带 timeout_secs 时客户端先烧断 → stream drop → socket EOF 级联 abort 副轮——长任务 token 白烧、结果丢弃）
+- **预算三常量收口 config.rs 单一事实源**：`DELEGATE_TIMEOUT_MAX_SECS=3600`（原 load 校验块局部 const 迁模块级 pub）/ `DELEGATE_REPLY_MARGIN_SECS=120` / `DELEGATE_SOCK_HARD_BUDGET_SECS=3720`（派生表达式杜绝漂移）；socket.rs 硬预算常量改引用同源（行为零变化）
+- 显式短超时语义保留：agent 显式带 timeout_secs 时等待仍为请求值+余量（快速失败语义不变），仅缺省与封顶对齐硬预算
+- 测试：新增 2 个 paused 钟用例（freeze_clock + spawn_blocking park 收割、禁 yield_now——2026-12-12 CI 教训形态）：①不带 timeout_secs 长预算（1800s mock 回包）不再 720s 早断、回执先到 ②超 3720 被兜底封顶；回归抓红验证（还原旧实现复跑即红）实证用例有效性
+
 ## [1.59.0] — 2026-12-12
+
 
 > CODE_REVIEW_v14 修复批 A+B 双批并行（docs/CODE_REVIEW_v14.md §一/§五，P1 级四项用户级可见故障）：web 连接韧性三件套（建连无超时/Pong 失活/退避滞留）+ hook_stale 反向误报时序更正 + bg-Active 无界收口。批 A=crates/web，批 B=crates/core+feishu+web-ui，文件面零重叠并行交付。
 

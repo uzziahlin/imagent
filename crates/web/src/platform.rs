@@ -79,9 +79,10 @@ use crate::{
     encode_ack_frame, encode_approval_request_frame, encode_approval_resolved_frame,
     encode_approvals_frame, encode_asr_result_frame, encode_card_frame, encode_conv_workdir_frame,
     encode_error_frame, encode_history_frame, encode_text_frame, encode_user_text_frame,
-    encode_windows_frame, encode_workspaces_frame, history_entry_from_row, push_notify_title,
-    session_title, AckStatus, CardPayload, GatewayCredential, InboundAction, PushEvent,
-    PushNotifyKind, SessionEntryFrame, WorkspaceEntryFrame, TARGET,
+    encode_windows_frame, encode_workspaces_frame, frame_text_of, history_entry_from_row,
+    push_notify_title, session_title, truncate_text, AckStatus, CardPayload, GatewayCredential,
+    InboundAction, PushEvent, PushNotifyKind, SessionEntryFrame, WorkspaceEntryFrame,
+    HISTORY_FRAME_ENVELOPE_ALLOWANCE, HISTORY_FRAME_MAX_BYTES, TARGET,
 };
 
 const PLATFORM: &str = "web";
@@ -1078,20 +1079,24 @@ async fn handle_conv_delete(
     }
     lock_or_recover(cards).remove(conv);
     info!(target: TARGET, conv = %conv, "conv_delete：已删除会话（sessions + outbound_log + 卡片缓存）");
-    // 回执文本帧 + 落盘（encode_text_frame 内截断不影响落盘原文契约——落盘
-    // 走原文，与 send_text 同形；best-effort 失败不影响删除本体）。
+    // 回执文本帧 + 落盘（v1.59 三方同文化：落盘取实时帧同文——frame_text_of
+    // 口径，与 send_text 一致；回执文本恒短，帧不超软限 → 即原文；best-effort
+    // 失败不影响删除本体）。
     let at = unix_ms_now() as u64;
     let text = format!("已删除会话 {conv}");
     match encode_text_frame(machine, WEB_DEFAULT_CONV, &text, at) {
-        Ok(json) => enqueue_best_effort(outbound_tx, json),
+        Ok(json) => {
+            enqueue_best_effort(outbound_tx, json.clone());
+            let frame_text = frame_text_of(&json, &text);
+            let payload = serde_json::json!({"text": frame_text, "at": at}).to_string();
+            if let Err(e) = store
+                .append_outbound(WEB_DEFAULT_CONV, "text", &payload)
+                .await
+            {
+                warn!(target: TARGET, error = %e, "conv_delete 回执落盘失败（不影响删除）");
+            }
+        }
         Err(e) => warn!(target: TARGET, error = %e, "conv_delete 回执帧序列化失败"),
-    }
-    let payload = serde_json::json!({"text": text, "at": at}).to_string();
-    if let Err(e) = store
-        .append_outbound(WEB_DEFAULT_CONV, "text", &payload)
-        .await
-    {
-        warn!(target: TARGET, error = %e, "conv_delete 回执落盘失败（不影响删除）");
     }
 }
 
@@ -1137,6 +1142,10 @@ async fn serve_history_queries(
 /// 处理一条 history_query 并回 history 帧（契约 v1.8 语义）：
 /// - `seq > since` 的行 → entries（升序，≤[`OUTBOUND_RETAIN`] 条；超限截
 ///   最近 N 条 + trimmed=true）；行 payload 畸形单条跳过（best-effort）。
+/// - 帧级字节护栏（v1.59）：组帧前逐条累计（[`build_history_entries`]），
+///   超 [`HISTORY_FRAME_MAX_BYTES`] 停止追加并置 trimmed=true——自新到旧保
+///   最新连续尾部（水位恒报全量 lastSeq，SPA 以返回集重建、不重拉，无风暴
+///   循环）；单条超限 text 截断后放入、card 跳过（语义详见该函数注）。
 /// - lastSeq = 该 conv 当前最大 seq（无任何记录 0——entries 空时浏览器只
 ///   更新水位）。
 /// - 查库/组帧失败仅 warn 不回帧（SPA 下次切会话/重连的 history_query 兜底，
@@ -1148,7 +1157,10 @@ async fn handle_history_query(
     since: i64,
     outbound_tx: &mpsc::Sender<String>,
 ) {
-    let OutboundPage { rows, trimmed } = match store
+    let OutboundPage {
+        rows,
+        trimmed: store_trimmed,
+    } = match store
         .list_outbound_since(conv, since, OUTBOUND_RETAIN)
         .await
     {
@@ -1165,7 +1177,21 @@ async fn handle_history_query(
             return;
         }
     };
-    let entries: Vec<serde_json::Value> = rows.iter().filter_map(history_entry_from_row).collect();
+    // v1.59 帧级字节护栏：组条目与字节累计一步完成（组帧前逐条，防整帧编码
+    // 内存尖峰）。store 条数截断与字节截断任一发生都置 trimmed。
+    let (entries, byte_trimmed) = build_history_entries(conv, &rows);
+    let trimmed = store_trimmed || byte_trimmed;
+    if byte_trimmed {
+        warn!(
+            target: TARGET,
+            conv = %conv,
+            since,
+            kept = entries.len(),
+            rows = rows.len(),
+            last_seq,
+            "history 帧超字节预算截断（trimmed=true，SPA 以返回集重建）"
+        );
+    }
     debug!(
         target: TARGET,
         conv = %conv,
@@ -1185,6 +1211,97 @@ async fn handle_history_query(
         Ok(json) => enqueue_best_effort(outbound_tx, json),
         Err(e) => warn!(target: TARGET, conv = %conv, error = %e, "history 帧序列化失败"),
     }
+}
+
+/// history 条目组装 + 帧级字节护栏（v1.59，纯函数便于单测）。seq 升序 rows
+/// 逐行组条目（[`history_entry_from_row`]），**自新到旧**累计各条的序列化体
+/// 积——精确计量（`serde_json::to_string` 的字节数，JSON 转义膨胀一并计入；
+/// 逗号按条 +1 计入），每条组完即量即弃，峰值内存为最大单条，不发生整帧编
+/// 码尖峰。entries 累计预算 = [`HISTORY_FRAME_MAX_BYTES`] -
+/// [`HISTORY_FRAME_ENVELOPE_ALLOWANCE`]：
+/// - 累计超限（该条可独立放入预算、加入后超出）：**停止追加**，更早的行不
+///   入帧——返回集恒为「最新连续尾部」，对齐 store trimmed 的既有契约语义
+///   （客户端丢弃本地缓存以返回集重建；trimmed=true 不触发 SPA 重拉，水位
+///   恒报全量 lastSeq）。自新到旧（而非升序遇到超限即停的前缀截断）是正确
+///   性要求：水位随帧 lastSeq 推进，前缀截断会让未发出的最新条目被水位跳
+///   过、永久丢失。
+/// - 单条超限（该条自身序列化 > 预算）：text 条目以 [`truncate_text`] 截断
+///   后可放入则放入并继续（截断本身不置 trimmed——无行被丢弃，且与实时帧
+///   同文，(text, at) 去重天然命中；`history_entry_from_row` 已按实时帧软限
+///   分支兜底截断——text 条目恒 ≤ 软限 < 6MB 预算，本支路对 text 不可达，
+///   纯防御不依赖上游截断的存在性），仍放不下则跳过；card 条目无文本窗可
+///   截，单条超限即跳过。跳过的条目在该 conv 的 SPA 重放视图中缺失
+///   （trimmed=true 重建后亦无）——以连接稳定换数据面完整性的显式取舍，
+///   水位已过、不重拉。
+///
+/// 返回（条目升序集，字节护栏是否置 trimmed）。条数上限仍由 store 侧
+/// [`OUTBOUND_RETAIN`] 封顶（500），畸形行照旧静默跳过（不置 trimmed）。
+fn build_history_entries(
+    conv: &str,
+    rows: &[imagent_store::OutboundRow],
+) -> (Vec<serde_json::Value>, bool) {
+    let budget = HISTORY_FRAME_MAX_BYTES - HISTORY_FRAME_ENVELOPE_ALLOWANCE;
+    // 自新到旧累计：accepted 以倒序收集，返回前反转为升序。
+    let mut accepted_rev: Vec<serde_json::Value> = Vec::new();
+    let mut cumulative = 0usize;
+    let mut byte_trimmed = false;
+    for row in rows.iter().rev() {
+        let Some(mut entry) = history_entry_from_row(row) else {
+            continue; // 畸形行：既有语义跳过，不置 trimmed、不占预算
+        };
+        let mut size = match serde_json::to_string(&entry) {
+            Ok(s) => s.len() + 1, // +1 = 条目间逗号（保守计入每条）
+            Err(e) => {
+                warn!(target: TARGET, conv = %conv, seq = row.seq, error = %e, "history 条目序列化失败，跳过");
+                continue;
+            }
+        };
+        if size > budget && entry.get("kind").and_then(|k| k.as_str()) == Some("text") {
+            // 单条超限 text：截断后重测（防御路，见函数注）。
+            if let Some(truncated) = entry
+                .get("text")
+                .and_then(|t| t.as_str())
+                .map(truncate_text)
+            {
+                entry["text"] = serde_json::Value::String(truncated);
+                if let Ok(s) = serde_json::to_string(&entry) {
+                    size = s.len() + 1;
+                }
+            }
+        }
+        if size > budget {
+            // 单条超限且截断无效（card 无截断面 / text 极端不可达支路）：跳过。
+            warn!(
+                target: TARGET,
+                conv = %conv,
+                seq = row.seq,
+                kind = %row.kind,
+                bytes = size,
+                "history 单条超帧预算，跳过该条并置 trimmed"
+            );
+            byte_trimmed = true;
+            continue;
+        }
+        if cumulative + size <= budget {
+            cumulative += size;
+            accepted_rev.push(entry);
+            continue;
+        }
+        // 累计超限：停止追加（该条及更早的行全部不入帧）——返回集 = 最新
+        // 连续尾部，对齐 trimmed 既有语义（见函数注）。
+        debug!(
+            target: TARGET,
+            conv = %conv,
+            dropped_from_seq = row.seq,
+            kept = accepted_rev.len(),
+            budget,
+            "history 帧字节超限，停止追加"
+        );
+        byte_trimmed = true;
+        break;
+    }
+    accepted_rev.reverse();
+    (accepted_rev, byte_trimmed)
 }
 
 /// unix 毫秒（v1.8 出站落盘 payload.at / outbound_log.ts 粒度契约）。
@@ -2078,20 +2195,23 @@ impl WebPlatform {
 
     // —— v1.8 出站落盘（outbound_log）：send 成功后异步写库，不阻塞热路径 ——
 
-    /// text 帧出站成功后落盘（契约：kind='text'，payload=`{"text":<原文>,
-    /// "at":<unix_ms>}`——落盘取 encode 截断前的原文；`at` 由调用方传入，
-    /// 与实时帧同源同值，不再单独取时刻——v1.36 起 SPA 靠它跨帧去重）。
-    /// spawn 短任务写库：出站队列是 try_send 语义，落盘绝不在 dispatch
-    /// 热路径上 await。
+    /// text 帧出站成功后落盘（契约：kind='text'，payload=`{"text":<实时帧
+    /// 同文>,"at":<unix_ms>}`——v1.59 三方同文化：`text` 由调用方经
+    /// [`crate::frame_text_of`] 从发出的那帧解析（帧 ≤ 软限即原文，超限即
+    /// encode_frame 截断支路的 truncate_text 产出）。v1.8 原口径「落盘取截断
+    /// 前原文」在 >180KB 单条上与实时帧不同文，SPA (text, at) 精确去重 miss
+    /// → 重放显示两次。`at` 由调用方传入，与实时帧同源同值，不再单独取时刻
+    /// ——v1.36 起 SPA 靠它跨帧去重）。spawn 短任务写库：出站队列是 try_send
+    /// 语义，落盘绝不在 dispatch 热路径上 await。
     fn log_outbound_text(&self, conv: &str, text: &str, at: u64) {
         let payload = serde_json::json!({"text": text, "at": at}).to_string();
         self.spawn_outbound_log(conv.to_string(), "text", payload);
     }
 
     /// v1.41.8 用户自发文本镜像帧出站成功后落盘（契约：kind='text'，payload
-    /// = `{"text":<原文>,"at":<unix_ms>,"self":true}`——与 [`Self::log_outbound_text`]
-    /// 同形、仅多 `self` 标记；[`history_entry_from_row`] 透传该键，重放条目
-    /// 仍按用户气泡渲染）。
+    /// = `{"text":<实时帧同文>,"at":<unix_ms>,"self":true}`——与
+    /// [`Self::log_outbound_text`] 同形同口径、仅多 `self` 标记；
+    /// [`history_entry_from_row`] 透传该键，重放条目仍按用户气泡渲染）。
     fn log_outbound_user_text(&self, conv: &str, text: &str, at: u64) {
         let payload = serde_json::json!({"text": text, "at": at, "self": true}).to_string();
         self.spawn_outbound_log(conv.to_string(), "text", payload);
@@ -2208,23 +2328,29 @@ impl Platform for WebPlatform {
         // (text, at) 精确去重防 history 重放重复；unix 毫秒恒非负，u64 契约）。
         let at = unix_ms_now() as u64;
         let json = encode_text_frame(&self.machine_id, &conv.0, text, at)?;
+        // v1.59 三方同文：落盘取实时帧实际下发的正文（frame_text_of——帧未
+        // 超软限即原文，超限即同一 truncate_text 产出），实时帧行为不变。
+        let frame_text = frame_text_of(&json, text);
         self.enqueue(json)?;
-        // v1.8：出站成功后异步落盘（原文；不阻塞 try_send 热路径）。
-        self.log_outbound_text(&conv.0, text, at);
+        // v1.8：出站成功后异步落盘（实时帧同文；不阻塞 try_send 热路径）。
+        self.log_outbound_text(&conv.0, &frame_text, at);
         Ok(())
     }
 
     /// v1.41.8 用户自发文本镜像（peer 通道两处镜像调用，语义见 trait 文档）：
     /// 出站 `self: true` 的 text 帧 + 落盘 payload 同带 `"self":true`（history
     /// 重放后仍是用户气泡）。与 [`Self::send_text`] 同款：`at` 一次取值同源
-    /// （实时帧与落盘行共享）、落盘取截断前原文、try_send 热路径不阻塞。
+    /// （实时帧与落盘行共享）、落盘与实时帧同文（v1.59 三方同文化，见
+    /// log_outbound_user_text）、try_send 热路径不阻塞。
     /// 走同一出站 channel——E2E 会话活跃时随 `send_business` 逐 sid 加密，
     /// 中继盲化不受新字段影响。
     async fn send_user_text(&self, conv: &ConvId, text: &str, _hint: &ReplyHint) -> Result<()> {
         let at = unix_ms_now() as u64;
         let json = encode_user_text_frame(&self.machine_id, &conv.0, text, at)?;
+        // v1.59 三方同文：落盘取实时帧实际下发的正文（与 send_text 同款）。
+        let frame_text = frame_text_of(&json, text);
         self.enqueue(json)?;
-        self.log_outbound_user_text(&conv.0, text, at);
+        self.log_outbound_user_text(&conv.0, &frame_text, at);
         Ok(())
     }
 
@@ -4472,23 +4598,27 @@ mod tests {
         panic!("等待 outbound_log 落盘 {want} 行超时（5s）");
     }
 
-    /// 落盘写入点（任务验收项）：text 帧落 kind=text（原文 + at 毫秒）；
-    /// card 流式中间帧（state=streaming）不落；card 终态帧（state=done）落
-    /// kind=card 且同 messageId 幂等（重复终态只落一次）。
+    /// 落盘写入点（任务验收项）：text 帧落 kind=text（truncate_text 截断文 +
+    /// at 毫秒——v1.59 三方同文口径，短文与原文逐字节一致）；card 流式中间帧
+    ///（state=streaming）不落；card 终态帧（state=done）落 kind=card 且同
+    /// messageId 幂等（重复终态只落一次）。
     #[tokio::test]
     async fn outbound_log_persists_text_and_terminal_card_idempotently() {
         let store = test_store().await;
         let p = offline_platform_with_store(store.clone()).await;
         let conv = ConvId("web:log".into());
 
-        // text 出站成功 → 异步落一行 kind=text（payload 含原文与 at）。
+        // text 出站成功 → 异步落一行 kind=text（payload 含正文与 at）。
         p.send_text(&conv, "你好，世界", &ReplyHint::None)
             .await
             .unwrap();
         let rows = wait_outbound_rows(&store, &conv.0, 1).await;
         assert_eq!(rows[0].kind, "text");
         let payload: serde_json::Value = serde_json::from_str(&rows[0].payload).unwrap();
-        assert_eq!(payload["text"], "你好，世界", "落盘取 encode 前原文");
+        assert_eq!(
+            payload["text"], "你好，世界",
+            "落盘 = truncate_text 产出（短文恒等，与实时帧同文）"
+        );
         assert!(
             payload["at"].as_i64().is_some_and(|a| a > 0),
             "at 为 unix 毫秒"
@@ -4690,7 +4820,10 @@ mod tests {
             mirror["self"], true,
             "落盘 payload 带 self（history 重放仍为用户气泡）"
         );
-        assert_eq!(mirror["text"], "帮我跑下构建", "落盘取 encode 前原文");
+        assert_eq!(
+            mirror["text"], "帮我跑下构建",
+            "落盘 = truncate_text 产出（短文恒等，v1.59 三方同文口径）"
+        );
         assert_eq!(
             mirror["at"].as_u64(),
             Some(at),
@@ -5476,9 +5609,10 @@ mod tests {
 
     /// history_query 处理回帧（任务验收项）：全量（since=0）/ 增量（since=
     /// 水位）/ 空（新会话 entries=[] + lastSeq=0，浏览器只更新水位）。条目
-    /// 形态与帧字段逐字断言（字节级契约）；trimmed 分支在此不可达——查询
-    /// 上限与 GC 保留同为 500 条，`since 之后超过 500 行` 需保留量 > 500，
-    /// 由 store 层（小 limit 参数）与 encode 层（lib.rs）分别钉住。
+    /// 形态与帧字段逐字断言（字节级契约）；store 条数维的 trimmed 分支在此
+    /// 不可达——查询上限与 GC 保留同为 500 条，`since 之后超过 500 行` 需保
+    /// 留量 > 500，由 store 层（小 limit 参数）钉住；字节维 trimmed（v1.59）
+    /// 由 history_frame_byte_guard_* 组钉住。
     #[tokio::test]
     async fn history_query_replies_full_incremental_and_empty() {
         let store = test_store().await;
@@ -5546,6 +5680,227 @@ mod tests {
         assert_eq!(v["entries"].as_array().map(Vec::len), Some(0));
         assert_eq!(v["lastSeq"], 0);
         assert_eq!(v["trimmed"], false);
+    }
+
+    // ---- v1.59 帧级字节护栏 + 三方同文（v14 修复批 C）。既有测试 doc 注释
+    // 里「trimmed 分支在此不可达」指 store 条数维（500 条与 GC 同参）；字节维
+    // 的 trimmed 由下面 history_frame_byte_guard_* 组覆盖。----
+
+    /// 每条 card 行 payload 的 card.text 用 `n` 个重复 char（1.2MB 量级）——
+    /// history_entry_from_row 对 card 无截断面，条目序列化体积 ≈ n + 包裹。
+    fn big_card_row_payload(message_id: &str, n: usize) -> String {
+        serde_json::json!({
+            "messageId": message_id,
+            "card": {"text": "c".repeat(n), "terminal": "done"}
+        })
+        .to_string()
+    }
+
+    /// ① 帧级字节护栏（体积累计触发）：10 条 ~1.2MB card 行（累计 ~12MB ≫
+    /// 6MB 预算）→ 只保**最新** 5 条（自新到旧累计，返回集 = 最新连续尾部），
+    /// trimmed=true，lastSeq 恒报全量水位（SPA 水位推进与重拉语义不变——
+    /// 不引发循环重拉）。
+    #[tokio::test]
+    async fn history_frame_byte_guard_keeps_newest_tail_and_trims() {
+        let store = test_store().await;
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        for i in 1..=10i64 {
+            store
+                .append_outbound(
+                    "web:big",
+                    "card",
+                    &big_card_row_payload(&format!("m{i}"), 1_200_000),
+                )
+                .await
+                .unwrap();
+        }
+
+        handle_history_query(TEST_MACHINE, &store, "web:big", 0, &tx).await;
+        let json = rx.recv().await.expect("history 帧应入出站通道");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let entries = v["entries"].as_array().expect("entries 为数组");
+        // 5 × (1.2MB + 包裹 + 逗号) ≤ 6MB - 512B < 6 × …——恰容 5 条。
+        assert_eq!(entries.len(), 5, "预算内恰保 5 条最新条目");
+        let keys: Vec<&str> = entries.iter().filter_map(|e| e["key"].as_str()).collect();
+        assert_eq!(
+            keys,
+            ["h:6", "h:7", "h:8", "h:9", "h:10"],
+            "升序且为最新连续尾部"
+        );
+        assert_eq!(v["trimmed"], true, "字节护栏触发置 trimmed");
+        assert_eq!(v["lastSeq"], 10, "lastSeq 恒报全量水位（语义不变）");
+
+        // 增量查询同口径：since 之后仍受字节预算封顶。
+        handle_history_query(TEST_MACHINE, &store, "web:big", 5, &tx).await;
+        let json = rx.recv().await.unwrap();
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 5, "seq>5 恰 5 行全在预算内（不再截断）");
+        assert_eq!(v["trimmed"], false, "增量未触发字节护栏");
+        assert_eq!(v["lastSeq"], 10);
+    }
+
+    /// ② 单条超限 text 截断后可放入：7MB 原文的存量 text 行经
+    /// history_entry_from_row 兜底截断（≈24KB 头尾窗）→ 独条成帧，
+    /// trimmed=false（无行被丢弃），重放文 = truncate_text(原文)。
+    #[tokio::test]
+    async fn history_frame_byte_guard_truncates_oversize_text_entry() {
+        let store = test_store().await;
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        let raw = "x".repeat(7_000_000);
+        store
+            .append_outbound(
+                "web:bigtext",
+                "text",
+                &serde_json::json!({"text": raw, "at": 1}).to_string(),
+            )
+            .await
+            .unwrap();
+
+        handle_history_query(TEST_MACHINE, &store, "web:bigtext", 0, &tx).await;
+        let v: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "截断后的单条可放入");
+        assert_eq!(
+            entries[0]["text"].as_str(),
+            Some(truncate_text(&raw).as_str()),
+            "重放文 = truncate_text(落盘原文)（兜底截断）"
+        );
+        assert_eq!(v["trimmed"], false, "截断放入不丢行，不置 trimmed");
+        assert_eq!(v["lastSeq"], 1);
+    }
+
+    /// ③ 单条超限 card 跳过并置 trimmed，其余小条目照常入帧：最新一条 7MB
+    /// card 无文本窗可截 → 跳过（SPA 重放视图缺失该卡——连接稳定换数据面
+    /// 完整性的显式取舍），更早的 text 行不受牵连。
+    #[tokio::test]
+    async fn history_frame_byte_guard_skips_oversize_card_and_trims() {
+        let store = test_store().await;
+        let (tx, mut rx) = mpsc::channel::<String>(8);
+        store
+            .append_outbound("web:bigcard", "text", r#"{"text":"小消息","at":1}"#)
+            .await
+            .unwrap();
+        store
+            .append_outbound(
+                "web:bigcard",
+                "card",
+                &big_card_row_payload("m-giant", 7_000_000),
+            )
+            .await
+            .unwrap();
+
+        handle_history_query(TEST_MACHINE, &store, "web:bigcard", 0, &tx).await;
+        let v: serde_json::Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "超限卡跳过，其余条目照常");
+        assert_eq!(entries[0]["kind"], "text");
+        assert_eq!(entries[0]["text"], "小消息");
+        assert_eq!(v["trimmed"], true, "card 单条超限置 trimmed");
+        assert_eq!(v["lastSeq"], 2, "水位恒报全量（跳过卡不回拉）");
+    }
+
+    /// ④ 三方同文（本批核心）：>180KB 帧的 send_text / send_user_text——
+    /// 实时帧文本（encode_frame 超限截断，既有行为）与落盘行 payload.text
+    /// （v1.59 起同一 truncate_text 产出）逐字节一致，history 重放条目
+    /// （from_row 兜底）再得同文 → SPA (text, at) 精确去重命中，重放不重复
+    /// 显示。v1.59 前「实时截断文 / 落盘原文」两文分叉即去重 miss 的根源。
+    #[tokio::test]
+    async fn send_text_realtime_frame_row_and_replay_share_truncated_text() {
+        let store = test_store().await;
+        let (p, mut rx) = offline_platform_with_outbound_capture(store.clone()).await;
+        let conv = ConvId("web:sametext".into());
+
+        // 200_000 char ASCII → 实时帧序列化 > 180KB 软限 → encode_frame 截断。
+        let raw = "x".repeat(200_000);
+        p.send_text(&conv, &raw, &ReplyHint::None).await.unwrap();
+        let json = rx.recv().await.expect("实时 text 帧应入出站通道");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["type"], "text");
+        let frame_text = v["text"].as_str().expect("text 帧正文").to_string();
+        let frame_at = v["at"].as_u64().expect("实时帧带 at");
+        assert_eq!(
+            frame_text,
+            truncate_text(&raw),
+            "实时帧 = truncate_text(原文)（既有行为不变）"
+        );
+
+        // 落盘行与实时帧逐字节同文（v1.59 起三方同文化；at 同源同值）。
+        let rows = wait_outbound_rows(&store, &conv.0, 1).await;
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload).unwrap();
+        assert_eq!(
+            payload["text"].as_str(),
+            Some(frame_text.as_str()),
+            "落盘行 text 与实时帧逐字节一致"
+        );
+        assert_eq!(payload["at"].as_u64(), Some(frame_at));
+
+        // 重放条目三方同文：同一 (text, at) —— SPA 去重键命中。
+        let (htx, mut hrx) = mpsc::channel::<String>(8);
+        handle_history_query(TEST_MACHINE, &store, &conv.0, 0, &htx).await;
+        let v: serde_json::Value = serde_json::from_str(&hrx.recv().await.unwrap()).unwrap();
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["text"].as_str(),
+            Some(frame_text.as_str()),
+            "重放条目 text 与实时帧逐字节一致（三方同文）"
+        );
+        assert_eq!(entries[0]["at"].as_u64(), Some(frame_at));
+        drop(p);
+
+        // 中间带回归钉（100_000 char：整帧 ≤ 180KB 软限，实时帧发的是原文）：
+        // 落盘与重放同样保原文——无条件截断口径会让该频段 (text, at) 去重
+        // miss（把今天无重复的频段变坏），本组断言钉住分支口径。
+        let (pm, mut rxm) = offline_platform_with_outbound_capture(store.clone()).await;
+        let conv_mid = ConvId("web:midband".into());
+        let mid = "m".repeat(100_000);
+        pm.send_text(&conv_mid, &mid, &ReplyHint::None)
+            .await
+            .unwrap();
+        let json = rxm.recv().await.expect("中间带实时帧应入出站通道");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            v["text"].as_str(),
+            Some(mid.as_str()),
+            "中间带实时帧 = 原文"
+        );
+        let rows = wait_outbound_rows(&store, &conv_mid.0, 1).await;
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload).unwrap();
+        assert_eq!(
+            payload["text"].as_str(),
+            Some(mid.as_str()),
+            "中间带落盘 = 原文"
+        );
+        handle_history_query(TEST_MACHINE, &store, &conv_mid.0, 0, &htx).await;
+        let v: serde_json::Value = serde_json::from_str(&hrx.recv().await.unwrap()).unwrap();
+        let entries = v["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0]["text"].as_str(),
+            Some(mid.as_str()),
+            "中间带重放 = 原文（三方同文）"
+        );
+        drop(pm);
+
+        // send_user_text（self 镜像路径）同口径：同函数产出同文。
+        let (p2, mut rx2) = offline_platform_with_outbound_capture(store.clone()).await;
+        let peer = ConvId("peer:win-a".into());
+        p2.send_user_text(&peer, &raw, &ReplyHint::None)
+            .await
+            .unwrap();
+        let json = rx2.recv().await.expect("用户镜像 text 帧应入出站通道");
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["self"], true);
+        let rows = wait_outbound_rows(&store, &peer.0, 1).await;
+        let payload: serde_json::Value = serde_json::from_str(&rows[0].payload).unwrap();
+        assert_eq!(payload["self"], true);
+        assert_eq!(
+            payload["text"].as_str(),
+            v["text"].as_str(),
+            "send_user_text 落盘与实时帧同文"
+        );
+        drop(p2);
     }
 
     // ---- v1.45 驾驶舱问题卡（questions / answered / 取消文案 / push 标题）。

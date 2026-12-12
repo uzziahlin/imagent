@@ -863,8 +863,11 @@ impl Dispatcher {
         // move JoinHandle，handler 内不能再用它本身（abort_handle 共享同一
         // registration，多副本 abort 无碍）。
         let run_abort = run_task.abort_handle();
+        // v14 P1-7 同源化：硬预算收口到 config（3600 上限 + 120 回执余量 =
+        // 3720s，契约见 config::DELEGATE_TIMEOUT_MAX_SECS 定义区）——与 mcp
+        // 客户端读等待的封顶值共用一份，改动任何一侧必须同步核对另一侧。
         const DELEGATE_SOCK_HARD_BUDGET: std::time::Duration =
-            std::time::Duration::from_secs(3600 + 120);
+            std::time::Duration::from_secs(crate::config::DELEGATE_SOCK_HARD_BUDGET_SECS);
         // EOF 监听：MCP 侧写完请求即等回复，正常期间不再发数据——读到 0 字节
         //（或读错误）= 对端死亡。协议外的零星数据丢弃继续读（分支只在真 EOF
         // 完成，防中途数据被误判成断连）。

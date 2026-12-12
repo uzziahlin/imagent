@@ -23,7 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
 
-use crate::config::PermissionMode;
+use crate::config::{PermissionMode, DELEGATE_REPLY_MARGIN_SECS, DELEGATE_TIMEOUT_MAX_SECS};
 use crate::permission::PermissionReply;
 
 pub const TOOL_NAME: &str = "permission_request";
@@ -444,8 +444,12 @@ fn new_request_id(prefix: &str) -> String {
 /// `Ok(Err(err))` = 主进程侧错误（未配置 / 未知名 / 超时 / 运行失败）；
 /// `Err(io)` = socket 层失败。
 ///
-/// 读超时 = 生效预算 + 120s 余量（主进程侧有同款硬预算兜底，先于此到达；
-/// 余量覆盖回包写出）。预算上限对齐 config 校验的 3600s。
+/// 读等待 = min(请求 timeout_secs 或预算上限缺省, 预算上限) + 120s 回执余量
+///（常量与三处消费契约见 [`crate::config::DELEGATE_TIMEOUT_MAX_SECS`] 定义区）：
+/// 正常链路 runner 条目预算（≤3600s）先到期回错误回执，客户端等待仅作 bug
+/// 兜底；封顶 = 上限+余量 = [`crate::config::DELEGATE_SOCK_HARD_BUDGET_SECS`]，
+/// 与 socket 侧硬预算同源（3600+120=3720s，v14 P1-7——旧缺省 600+120=720s
+/// 会在长预算条目下先于回执烧断，stream drop 触发 socket EOF 级联 abort 副轮）。
 pub async fn delegate_call_via_socket(
     sock: &str,
     conv_id: &str,
@@ -478,7 +482,20 @@ pub async fn delegate_call_via_socket(
 
     let mut reader = BufReader::new(&mut stream);
     let mut buf = String::new();
-    let budget = std::time::Duration::from_secs(timeout_secs.unwrap_or(600).saturating_add(120));
+    // 客户端读等待 = min(请求 timeout_secs 或上限缺省, 上限) + 回执余量——
+    // 与 runner 生效预算 `min(请求或条目缺省, 条目上限)`（delegate.rs）同构：
+    // 客户端不知道条目配置值，缺省与超上限值都按 DELEGATE_TIMEOUT_MAX_SECS
+    // 计，保证任何条目预算下 runner 先到期回错误回执、客户端超时仅 bug 兜底
+    //（封顶 = 上限+余量 = DELEGATE_SOCK_HARD_BUDGET_SECS，与 socket 硬预算
+    // 同源，契约见 config.rs 常量区）。v14 P1-7：旧实现 unwrap_or(600)+120
+    // = 720s——条目配长预算（如 1800s）且 agent 不带 timeout_secs 时客户端
+    // 先烧断 → stream drop → socket EOF 级联 abort 副轮（长任务 token 白烧）。
+    let budget = std::time::Duration::from_secs(
+        timeout_secs
+            .unwrap_or(DELEGATE_TIMEOUT_MAX_SECS)
+            .min(DELEGATE_TIMEOUT_MAX_SECS)
+            .saturating_add(DELEGATE_REPLY_MARGIN_SECS),
+    );
     // 读回的是副 agent 最终文本（可到几十 KB）——read_line 无上限，配合上方
     // 墙钟预算防挂死（上限读行只约束 stdin 侧的请求行，见 MAX_MCP_STDIN_LINE_BYTES）。
     match tokio::time::timeout(budget, reader.read_line(&mut buf)).await {
@@ -1122,6 +1139,8 @@ pub async fn run_ask_mcp_server(
 mod tests {
     use super::*;
 
+    use std::sync::Arc;
+
     #[test]
     fn tools_list_has_permission_request() {
         let list = build_tools_list(false, &[]);
@@ -1295,6 +1314,232 @@ mod tests {
         assert_eq!(req["prompt"], "检查最近提交");
         assert_eq!(req["timeout_secs"], 300);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // —— v14 P1-7 客户端读等待兜底预算测试组（paused 钟下含真实 IO 往返，
+    // 让出形态与 crates/web/src/client.rs pong 测试终态同款：freeze_clock
+    // 抑制 auto-advance + spawn_blocking park 强制 driver 收割 socket 就绪
+    // 边沿，禁用 yield_now 轮询——2026-12-12 两轮 CI 实证教训）——
+
+    /// 冻结虚拟钟（抑制 tokio auto-advance，形态同 crates/web/src/client.rs
+    /// `freeze_clock`）：挂一个常驻 blocking 任务等待释放——tokio 口径
+    /// 「blocking task 运行期间 auto-advance 被抑制」。返回释放端，drop 即
+    /// 解除；手动 `advance` 不受影响。park 收割与显式拨钟前必须先冻结，
+    /// 否则 park 期间运行队列空、auto-advance 直接把虚拟钟跳到下一定时器
+    /// 期限（客户端预算 / mock sleep 提前触发）。
+    async fn freeze_clock() -> tokio::sync::mpsc::Sender<()> {
+        let (release_tx, mut release_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (started_tx, mut started_rx) = tokio::sync::mpsc::channel::<()>(1);
+        tokio::task::spawn_blocking(move || {
+            let _ = started_tx.blocking_send(());
+            let _ = release_rx.blocking_recv();
+        });
+        started_rx
+            .recv()
+            .await
+            .expect("blocking 任务应启动（自动拨钟已抑制）");
+        release_tx
+    }
+
+    /// 定经过 n 轮真实钟 park（无完成信号形态）：握手闭环后让 client/mock
+    /// 任务把已入队的收尾轮跑完（如客户端预算定时器登记落定在当前钟位）。
+    /// driver 只在运行队列清空后才 park，每轮必然推进所有已就绪任务一步。
+    async fn park_rounds(n: usize) {
+        for _ in 0..n {
+            tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            })
+            .await
+            .expect("blocking sleep 不应失败");
+        }
+    }
+
+    /// 真实钟 park 收割等待：反复 spawn_blocking 1ms park 直到 `done` 置位，
+    /// 真实钟 200ms 预算耗尽即 fail-fast 报阶段。
+    ///
+    /// # 为何必须 spawn_blocking park（2026-12-12 两轮 CI 实证，机制详见
+    /// crates/web/src/client.rs pong 测试注释）
+    ///
+    /// current_thread 调度器只在运行队列**为空**时才 park 进 driver 轮询
+    ///（epoll/kqueue 收割 socket 就绪边沿）。`yield_now` 是「唤醒自己重新
+    /// 入队」——队列永不为空，driver 从不 park，对端 socket 的可读边沿
+    /// 永不被收割，往返一次都不闭环。唯一可靠让出 = `spawn_blocking`
+    /// sleep 期间队列真正为空、driver 真实钟 park 收割就绪事件。测试全程
+    /// [`freeze_clock`] 抑制 auto-advance，park 期间虚拟钟不偷跑。
+    async fn park_until(done: impl Fn() -> bool, what: &str) {
+        for _ in 0..200 {
+            if done() {
+                return;
+            }
+            park_rounds(1).await;
+        }
+        panic!("{what}：真实钟 200ms 内未闭环（park 收割失效？）");
+    }
+
+    /// v14 P1-7（方案 B）用例①：请求**不带** timeout_secs 时客户端读等待以
+    /// 「上限 3600s + 120s 回执余量」兜底（= socket 硬预算 3720s），不再按旧
+    /// 缺省 600+120=720s 先于长预算条目的回执烧断。mock 在虚拟钟 1800s
+    ///（模拟条目配长预算如 `[[delegate]] timeout_secs = 1800` 的副轮）才
+    /// 回包：旧实现下客户端 720s 先 TimedOut → stream drop → socket EOF
+    /// 级联 abort 副轮（长任务白烧）；新实现下回执先到、客户端拿到最终
+    /// 文本。
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn delegate_wait_without_request_timeout_covers_long_entry_budget() {
+        let _freeze = freeze_clock().await;
+        let dir =
+            std::env::temp_dir().join(format!("imagent-mcp-delegate-wait-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("permission.token"), "tok-wait\n").unwrap();
+        let sock_path = dir.join("permission.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        // 捕获请求报文（填充即握手闭环信号——填充与 mock 侧 sleep/pending
+        // 的定时器登记在同一任务轮内完成，观察到位时该定时器必然已登记）。
+        let captured: Arc<std::sync::Mutex<Option<Value>>> = Arc::new(std::sync::Mutex::new(None));
+        let mock = tokio::spawn({
+            let captured = captured.clone();
+            async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req_line = {
+                    let mut lr = BufReader::new(&mut s);
+                    let mut token_line = String::new();
+                    lr.read_line(&mut token_line).await.unwrap();
+                    let mut req_line = String::new();
+                    lr.read_line(&mut req_line).await.unwrap();
+                    req_line
+                };
+                let req: Value = serde_json::from_str(req_line.trim()).unwrap();
+                *captured.lock().unwrap() = Some(req);
+                // 模拟条目长预算副轮：虚拟钟 1800s 后才回包（期间 stream
+                // 挂住不写不关——提前关 = EOF 提前断读）。
+                tokio::time::sleep(std::time::Duration::from_secs(1800)).await;
+                s.write_all(
+                    json!({ "kind": "delegate", "ok": true, "data": "长任务完成" })
+                        .to_string()
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+                s.write_all(b"\n").await.unwrap();
+                s.flush().await.unwrap();
+            }
+        });
+
+        let sock = sock_path.to_string_lossy().into_owned();
+        let client = tokio::spawn({
+            let sock = sock.clone();
+            async move {
+                delegate_call_via_socket(&sock, "feishu:ou_x", "review", "长任务", None).await
+            }
+        });
+        // 握手在真实 IO 上闭环（park 收割，见 park_until 机制注释）。
+        park_until(
+            || captured.lock().unwrap().is_some(),
+            "握手（token+请求两行）",
+        )
+        .await;
+        // 收尾轮：让客户端任务把预算定时器登记落定在当前钟位（0）——
+        // deadline = 0 + 3720，下方整拍拨钟才能精确命中判定点。
+        park_rounds(3).await;
+        // 旧实现 720s 缺省预算在此拍先烧断（720 < 1800）——新实现不得提前断。
+        tokio::time::advance(std::time::Duration::from_secs(720)).await;
+        assert!(
+            !client.is_finished(),
+            "720s（旧缺省预算位）客户端不得提前烧断——v14 P1-7 回归"
+        );
+        // 拨到 1800s：mock 回包到期，往返闭环后客户端拿到最终文本。
+        tokio::time::advance(std::time::Duration::from_secs(1080)).await;
+        park_until(|| client.is_finished(), "回包往返闭环").await;
+        let text = client
+            .await
+            .unwrap()
+            .expect("socket 层应成功（未提前烧断）")
+            .expect("回包应映射 Ok");
+        assert_eq!(text, "长任务完成");
+        let req = captured.lock().unwrap().clone().expect("请求报文应已捕获");
+        assert!(
+            req.get("timeout_secs").is_none(),
+            "None 不应写 timeout_secs 键（runner 侧按条目缺省取预算）: {req}"
+        );
+        assert_eq!(req["name"], "review");
+
+        mock.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// v14 P1-7（方案 B）用例②：请求 timeout_secs 超过封顶（5000 > 3720）时
+    /// 被硬预算兜底——读等待 = min(5000, 3600)+120 = 3720s，与 socket 硬预算
+    /// 同源；不再按旧实现 5000+120=5120s 干等。mock 永不回包，拨钟到 3719s
+    /// 断言未断，第 3720s 整触发兜底超时，错误文案点名 3720s 预算值。
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn delegate_wait_floored_at_socket_hard_budget_for_oversized_request() {
+        let _freeze = freeze_clock().await;
+        let dir =
+            std::env::temp_dir().join(format!("imagent-mcp-delegate-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("permission.token"), "tok-floor\n").unwrap();
+        let sock_path = dir.join("permission.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+        let captured: Arc<std::sync::Mutex<Option<Value>>> = Arc::new(std::sync::Mutex::new(None));
+        let mock = tokio::spawn({
+            let captured = captured.clone();
+            async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req_line = {
+                    let mut lr = BufReader::new(&mut s);
+                    let mut token_line = String::new();
+                    lr.read_line(&mut token_line).await.unwrap();
+                    let mut req_line = String::new();
+                    lr.read_line(&mut req_line).await.unwrap();
+                    req_line
+                };
+                let req: Value = serde_json::from_str(req_line.trim()).unwrap();
+                *captured.lock().unwrap() = Some(req);
+                // 永不回包：stream 挂住不写不关——兜底超时只能由客户端
+                // 预算定时器触发。
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let sock = sock_path.to_string_lossy().into_owned();
+        let client = tokio::spawn({
+            let sock = sock.clone();
+            async move {
+                delegate_call_via_socket(&sock, "feishu:ou_x", "review", "长任务", Some(5000)).await
+            }
+        });
+        park_until(
+            || captured.lock().unwrap().is_some(),
+            "握手（token+请求两行）",
+        )
+        .await;
+        // 收尾轮：让客户端任务把预算定时器登记落定在当前钟位（0）——
+        // deadline = 0 + 3720，整拍拨钟才能精确命中期限。
+        park_rounds(3).await;
+        tokio::time::advance(std::time::Duration::from_secs(3719)).await;
+        assert!(
+            !client.is_finished(),
+            "3719s（兜底前 1s）客户端不得提前断——读等待须为 3720s 整"
+        );
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        park_until(|| client.is_finished(), "硬预算兜底触发").await;
+        let err = client
+            .await
+            .unwrap()
+            .expect_err("mock 永不回包应在 3720s 兜底超时");
+        assert!(
+            err.to_string().contains("3720s"),
+            "错误文案应点名 3720s 兜底预算（=3600 上限+120 余量，与 socket 硬预算同源）: {err}"
+        );
+        // 请求报文原样透传 timeout_secs=5000（runner 侧自行 min 条目上限）。
+        let req = captured.lock().unwrap().clone().expect("请求报文应已捕获");
+        assert_eq!(req["timeout_secs"], 5000);
+
+        mock.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
