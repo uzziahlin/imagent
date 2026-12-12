@@ -1,7 +1,8 @@
 // WS 连接管理（无 UI 依赖、可单测）：
 // connect → 首帧 hello（凭证只在此帧出现，绝不进 URL）→ 等 hello_ack
 // （10s 超时视为失败）→ ready → 立即发 sync（含重连场景）→ 25s 应用层 ping
-// （relay idle 90s 断连；v1.41.9 起发给全部在线的已加密机器，见文末）→ 断线
+// （relay idle 90s 断连；v1.41.9 起发给全部已加密机器、v1.61 起已知离线者
+// 含当前机一律跳过，见 probeOnce 注释）→ 断线
 // 指数退避重连 1s→30s（成功重置）→ 收 close 1008
 // 按 reason 分流（session expired/revoked/auth failed，onAuthFailed 带
 // AuthFailReason，调用方清对应凭证回登录页，不再重连）→ 收 close 4001
@@ -370,6 +371,9 @@ export class WsManager {
    *  机器发 enc-ping（见 probeOnce）。无需随连接重置——e2e 条目随连接销毁
    *  清空，且只由 machines 快照之后的握手产生，故本集合恒不旧于条目。 */
   private onlineMachines: ReadonlySet<string> = new Set();
+  /** v1.61 P2-14 是否收到过 machines 快照：false = 在线状态未知（旧 relay /
+   *  首帧未达）——保命线对当前机器照发，不得把「未知」当「离线」跳过。 */
+  private machinesSeen = false;
   private lastFrameAt = 0;
   private stopped = false; // 手动 close / 认证失败：不再重连
   private disconnectHandled = false; // 单次连接的 close 事件只处理一回
@@ -813,6 +817,7 @@ export class WsManager {
       // probeOnce）→ 让新出现的机器进入握手 → 对已加密会话探活（此刻新机器
       // 是 pending，不会被探——防环）。
       this.onlineMachines = new Set(frame.online);
+      this.machinesSeen = true;
       this.e2e.onMachines(frame.online);
       this.probeSessions(frame.online);
     } else if (
@@ -878,13 +883,30 @@ export class WsManager {
    *  持钥，60s 后必被清，切过去 sync / history_query 全部解不开而界面无感
    *  （静默失效到下一次 machines 快照或 WS 重连）。每个 active 会话持续
    *  enc-ping 即持续确认，属预防而非事后恢复。
-   *  - 只发在线机器（当前机器除外）：e2e 条目不随机器掉线清除，而中继对
-   *    「显式带 machine 且该机器不在线」的帧一律回 machine_offline error
-   *    （enc 信封也带 machine，不豁免；App 渲染为红色 toast）——不过滤就是
-   *    每 tick（25s）弹一次「该机器离线，消息未送达」。
-   *  - 当前机器不在上述集合（无条目 / pending / confirming / unsupported /
-   *    明文选择 / 单机模式 / 全部掉线）仍照旧发它那一帧：保命线恒放行，
-   *    与 v1.41.8 逐字节一致；已在集合里则不重复发（每台每 tick 恰一帧）。 */
+   *  - v1.61 P2-14 只发**已知在线**的机器，离线（含当前机）一律跳过（勿改回）：
+   *    e2e 条目不随机器掉线清除，而中继对「显式带 machine 且该机器不在线」的
+   *    帧一律回 machine_offline error（enc 信封也带 machine，不豁免；App 渲染
+   *    为红色 toast）——不过滤就是每 tick（25s）弹一次「该机器离线，消息未送
+   *    达」；v1.41.9 只滤非当前机，网关睡眠过夜 + PWA 常驻时当前机照样轰炸。
+   *    对离线机器发 ping 也无任何收益：帧到不了网关（中继先行拒绝），会话保活
+   *    落空，CONFIRMED_IDLE_TTL（crates/web/src/e2e.rs 600s）空闲回收照旧发生；
+   *    机器恢复由 machines 快照**推送**感知（onlineMachines 更新后下一 tick /
+   *    快照触发的 probeSessions 自动恢复探活），不依赖 ping 探测。
+   *  - 当前机器不在 active 集合（无条目 / pending / confirming / unsupported /
+   *    明文选择 / 单机模式）仍照旧发它那一帧：保命线恒放行（明文形态不存在
+   *    machine_offline 之外的副作用）——但它**已知离线**时同样跳过（同上，
+   *    带 machine 必被拒）。「已知」以 machines 快照为准：从未收到快照（旧
+   *    relay / 首帧未达）时在线状态未知，按在线处理照发（v1.1 字节级兼容，
+   *    勿改成未知即跳过）；machine 缺省（未选机）不带字段、恒发（中继按路由
+   *    规则处理：单台直投 / 多台静默丢弃 / 全下线入缓冲，均无 error 回包）。
+   *    active 集合无此未知态：握手只由 machines 快照触发，条目 active 时快照
+   *    必已到达，循环分支直接按 onlineMachines 判即可。
+   *  - 代价（已知并接受）：全部机器离线时一个 tick 内无任何探活帧——中继侧
+   *    idle 90s 无入站先关连接（close 1000），浏览器侧 deadLink 60s 兜底，
+   *    重连轻量循环（attempts 成功即清零；teardown 清 e2e 条目，机器恢复后
+   *    全量重新握手，与网关侧密钥状态自洽）。相比每 25s 弹一次红色 toast，
+   *    这是静默且可自愈的代价；探活 cadence 无法折中——要维持中继 idle +
+   *    deadLink 双时钟，最快也只能降到 ~50s 一发，toast 轰炸只减半不消除。 */
   private probeOnce(thresholdMs: number): void {
     if (Date.now() - this.lastFrameAt > thresholdMs) {
       this.teardownSocket();
@@ -894,12 +916,16 @@ export class WsManager {
     const active = this.e2e.activeMachines();
     const current = this.machineOf();
     for (const m of active) {
-      if (m !== current && !this.onlineMachines.has(m)) {
-        continue; // 机器已掉线（条目未清）：不发，免得中继回 machine_offline
+      if (!this.onlineMachines.has(m)) {
+        continue; // 已知离线（含当前机，条目未清）：不发，免得中继回 machine_offline
       }
       this.rawSend(this.e2e.heartbeat({ v: 1, type: "ping", machine: m }, m));
     }
-    if (current === undefined || !active.includes(current)) {
+    if (
+      current === undefined ||
+      // 未收到过 machines 快照 → 在线状态未知（旧 relay / 首帧未达）：按在线照发
+      (!active.includes(current) && (!this.machinesSeen || this.onlineMachines.has(current)))
+    ) {
       this.rawSend(this.e2e.heartbeat({ v: 1, type: "ping", machine: current }, current));
     }
   }

@@ -2006,14 +2006,59 @@ describe("WsManager E2E（v1.4）", () => {
       expect(sock.sentOfType("enc")).toHaveLength(before + 2);
     });
 
-    it("全部掉线：当前机器照旧发它那一帧（保命线不因掉线停发，与 v1.41.8 一致）", () => {
+    it("全部掉线：当前机器也离线——enc / 明文 ping 一律停发（P2-14），恢复由 machines 快照推送触发", () => {
       const gw = makeGateway();
       const h = makeHbManager();
       const { sock, keys } = connectTwoActive(gw, h);
       pushMachines(sock, []);
       vi.advanceTimersByTime(25_000);
-      expect(sock.sentOfType("enc")).toHaveLength(1);
-      expect(openEncByMachine(sock, keys)).toEqual({ "home-mac": PING("home-mac") });
+      expect(sock.sentOfType("enc")).toHaveLength(0); // 当前机离线：enc ping 停发
+      expect(sock.sentOfType("ping")).toHaveLength(0); // 保命线同样不向已知离线机发
+      // 再过一个 tick 仍静默（已知代价：链路 idle 判死走轻量重连循环，
+      // 见 probeOnce 注释；两个 tick 共 50s < deadLink 60s 不触发）
+      vi.advanceTimersByTime(25_000);
+      expect(sock.sentOfType("enc")).toHaveLength(0);
+      expect(sock.sentOfType("ping")).toHaveLength(0);
+      // 机器恢复（machines 快照推送）：会话探活立即恢复两台各一帧 enc ping
+      pushMachines(sock, ["home-mac", "work-mac"]);
+      expect(Object.keys(openEncByMachine(sock, keys)).sort()).toEqual(["home-mac", "work-mac"]);
+    });
+
+    it("当前机器掉线（另一台在线）：不再逐 tick ping 当前机（P2-14 主场景），只 ping 在线那台；恢复后重新覆盖", () => {
+      const gw = makeGateway();
+      const h = makeHbManager();
+      const { sock, keys } = connectTwoActive(gw, h);
+      // home-mac（当前机）掉线：快照只剩 work-mac。改动前：离线过滤带
+      // `m !== current` 例外，当前机每 25s 一帧 enc ping → 中继回
+      // machine_offline → App 每 25s 弹红色 toast（网关睡眠过夜 + PWA 常驻轰炸）
+      pushMachines(sock, ["work-mac"]);
+      sock.serverSend(gatewayPong("work-mac", keys["work-mac"])); // 落定快照触发的会话探活
+      vi.advanceTimersByTime(25_000);
+      expect(Object.keys(openEncByMachine(sock, keys))).toEqual(["work-mac"]); // 仅在线那台
+      vi.advanceTimersByTime(25_000);
+      const encByMachine = openEncByMachine(sock, keys);
+      expect(Object.keys(encByMachine)).toEqual(["work-mac"]); // 多 tick 仍不轰炸当前机
+      expect(encByMachine["work-mac"]).toBe(PING("work-mac"));
+      // 当前机恢复：快照推送 → 会话探活立即恢复对其发帧（enc ping 恢复覆盖）
+      pushMachines(sock, ["home-mac", "work-mac"]);
+      expect(Object.keys(openEncByMachine(sock, keys)).sort()).toEqual(["home-mac", "work-mac"]);
+    });
+
+    it("当前机器掉线且非 active（明文选择）：保命线不向已知离线机发明文 ping（P2-14）", () => {
+      const gw = makeGateway();
+      const h = makeHbManager();
+      h.mgr.connect();
+      const sock = readyFlow(h);
+      pushMachines(sock, ["home-mac", "work-mac"]);
+      const { "work-mac": workKey } = toActiveAll(sock, gw, h, ["work-mac"]);
+      // 当前机器：用户显式选择明文（unsupported + 放行，非 active）
+      h.mgr.allowPlaintextE2e("home-mac");
+      // home-mac 掉线：快照只剩 work-mac
+      pushMachines(sock, ["work-mac"]);
+      sock.serverSend(gatewayPong("work-mac", workKey));
+      vi.advanceTimersByTime(25_000);
+      expect(sock.sentOfType("ping")).toHaveLength(0); // 不向已知离线机发明文 ping
+      expect(openEncByMachine(sock, { "work-mac": workKey })).toEqual({ "work-mac": PING("work-mac") });
     });
   });
 

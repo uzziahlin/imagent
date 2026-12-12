@@ -94,6 +94,10 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 const INBOUND_CHANNEL_CAPACITY: usize = 64;
 /// sync 请求 channel 容量。
 const SYNC_CHANNEL_CAPACITY: usize = 8;
+/// v14 P2-3：`sync` 全量重发的分批大小——每批 [`SYNC_RESEND_BATCH`] 条后
+/// sleep(0) 让出，防大快照一次性 try_send 占住执行器、inbound 帧处理被挤到
+/// 重发全部完成之后。
+const SYNC_RESEND_BATCH: usize = 16;
 /// workspace 动作 channel 容量（v1.6）：SPA 点按级频率（保存/删除/切目录），
 /// 16 足以吸收突发；打满由 client 侧 1s 有界背压丢弃 + SPA 重发兜底。
 const WORKSPACE_CHANNEL_CAPACITY: usize = 16;
@@ -476,16 +480,18 @@ async fn serve_sync_requests(
                     approval_timeout_secs,
                     &peer_state,
                     &outbound_tx,
-                );
+                )
+                .await;
             }
         }
     }
     debug!(target: TARGET, "sync responder 退出");
 }
 
-/// 处理一条 sync 通道请求并回帧（同步、无 await：回帧一律 try_send——
-/// 泵内直接调用；单测经平台私有字段直测，不必连真实 relay）。
-fn handle_sync_request(
+/// 处理一条 sync 通道请求并回帧（回帧一律 try_send——泵内直接调用；单测经
+/// 平台私有字段直测，不必连真实 relay）。async 仅因 `Sync` 分支分批重发的
+/// 批间让出（v14 P2-3）；`Windows` / `ApprovalsQuery` 分支无 await 点。
+async fn handle_sync_request(
     req: SyncRequest,
     machine_id: &str,
     cards: &Mutex<CardCache>,
@@ -499,18 +505,32 @@ fn handle_sync_request(
         SyncRequest::Sync => {
             let snapshot = lock_or_recover(cards).snapshot();
             debug!(target: TARGET, convs = snapshot.len(), "sync：重发缓存卡片");
-            for (conv, message_id, card) in snapshot {
-                match encode_card_frame(machine_id, "card", &conv, &message_id, &card) {
-                    Ok(json) => {
-                        if outbound_tx.try_send(json).is_err() {
-                            warn!(target: TARGET, conv = %conv, "sync 重发出站队列满，丢弃该轮重发");
-                            break;
+            // v14 P2-3：分批重发 + 批间让出。此前一次性 for try_send 全快照，
+            // 大量积压时本泵连续占住执行器跑完，inbound 帧处理被挤到重发完成
+            // 之后。每批 [`SYNC_RESEND_BATCH`] 条、批间 sleep(0) 让出：纯发送
+            // 循环（try_send 无真实 IO 往返依赖），sleep(0) 不引入真实等待，
+            // 仅把本任务交回调度队列，让 inbound / 其它任务在批间穿插。出站
+            // 队列满仍整轮放弃（原 break 语义，现双层循环用 return）。
+            for batch in snapshot.chunks(SYNC_RESEND_BATCH) {
+                for (conv, message_id, card) in batch {
+                    match encode_card_frame(machine_id, "card", conv, message_id, card) {
+                        Ok(json) => {
+                            if outbound_tx.try_send(json).is_err() {
+                                warn!(
+                                    target: TARGET,
+                                    conv = %conv,
+                                    "sync 重发出站队列满，丢弃该轮重发"
+                                );
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            warn!(target: TARGET, error = %e, conv = %conv, "sync 重发帧序列化失败")
                         }
                     }
-                    Err(e) => {
-                        warn!(target: TARGET, error = %e, conv = %conv, "sync 重发帧序列化失败")
-                    }
                 }
+                // 批间让出（末批也让：多一次零成本让出，省去批次下标判断）。
+                tokio::time::sleep(Duration::from_millis(0)).await;
             }
         }
         // `windows_query` 帧（v1.43）/ `window_watch` 后的重发：本地窗口快照。
@@ -5211,7 +5231,7 @@ mod tests {
 
     /// 经 sync 泵的请求处理函数发一次 approvals_query，返回解析后的帧（每次
     /// 查询恰回一帧 approvals）。
-    fn query_approvals(
+    async fn query_approvals(
         p: &WebPlatform,
         tx: &mpsc::Sender<String>,
         rx: &mut mpsc::Receiver<String>,
@@ -5224,7 +5244,8 @@ mod tests {
             p.approval_timeout_secs,
             &p.peer_state,
             tx,
-        );
+        )
+        .await;
         let json = rx.try_recv().expect("每次 approvals_query 恰回一帧");
         assert!(rx.try_recv().is_err(), "一次查询只回一帧");
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -5242,7 +5263,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<String>(32);
 
         // 空表：items 为空数组。
-        let v = query_approvals(&p, &tx, &mut rx);
+        let v = query_approvals(&p, &tx, &mut rx).await;
         assert_eq!(v["items"], serde_json::json!([]), "{v}");
 
         // 两条 pending（跨会话 + 跨平台前缀）。
@@ -5266,7 +5287,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let v = query_approvals(&p, &tx, &mut rx);
+        let v = query_approvals(&p, &tx, &mut rx).await;
         let items = v["items"].as_array().unwrap();
         assert_eq!(items.len(), 2, "{v}");
         assert_eq!(items[0]["convId"], "local:work", "convId 升序：{v}");
@@ -5301,13 +5322,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let v = query_approvals(&p, &tx, &mut rx);
+        let v = query_approvals(&p, &tx, &mut rx).await;
         assert_eq!(v["items"].as_array().unwrap().len(), 1, "{v}");
         assert_eq!(v["items"][0]["requestId"], "req-2");
 
         // cancel（超时 / 中断）→ 不再出现。
         p.cancel_permission_ask(&local, "req-2").await.unwrap();
-        let v = query_approvals(&p, &tx, &mut rx);
+        let v = query_approvals(&p, &tx, &mut rx).await;
         assert_eq!(v["items"], serde_json::json!([]), "{v}");
 
         // cancel_all：同 conv 两条 pending 一次清空。
@@ -5323,10 +5344,10 @@ mod tests {
         )
         .await
         .unwrap();
-        let v = query_approvals(&p, &tx, &mut rx);
+        let v = query_approvals(&p, &tx, &mut rx).await;
         assert_eq!(v["items"].as_array().unwrap().len(), 2, "{v}");
         p.cancel_all_permission_asks(&web_t).await.unwrap();
-        let v = query_approvals(&p, &tx, &mut rx);
+        let v = query_approvals(&p, &tx, &mut rx).await;
         assert_eq!(v["items"], serde_json::json!([]), "{v}");
         drop(p);
     }
@@ -5431,6 +5452,60 @@ mod tests {
             .unwrap();
     }
 
+    /// v14 P2-3：大快照分批重发的批间让出——并发任务（inbound 处理替身探针）
+    /// 在重发完成前即被调度推进。缓存 conv 上限 32（[`CARD_CACHE_MAX_CONVS`]）
+    /// 即快照满载，也是分批的现实最坏形态：32 张 = 2 批（16+16）→ ≥1 个批间
+    /// 让出点。current-thread 调度下 inline future 若无让出点，探针在重发期间
+    /// 零推进（handle 返回后测试代码同步执行 abort，不再轮到探针，计数冻结）
+    /// ——据此断言批间 sleep(0) 让出真实发生。
+    #[tokio::test]
+    async fn sync_resend_yields_between_batches() {
+        let cards: Arc<Mutex<CardCache>> = Arc::new(Mutex::new(CardCache::default()));
+        for i in 0..CARD_CACHE_MAX_CONVS as u32 {
+            lock_or_recover(&cards).upsert(
+                &format!("web:c{i}"),
+                &format!("m{i}"),
+                CardPayload::from_card(&v18_card(&format!("卡片{i}"), CardTerminal::Done)),
+            );
+        }
+        let (tx, mut rx) = mpsc::channel::<String>(64);
+        let polls = Arc::new(AtomicU64::new(0));
+        let probe = {
+            let polls = polls.clone();
+            tokio::spawn(async move {
+                loop {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        handle_sync_request(
+            SyncRequest::Sync,
+            TEST_MACHINE,
+            &cards,
+            &Arc::new(Mutex::new(PendingAsks::default())),
+            300,
+            &Arc::new(Mutex::new(None)),
+            &tx,
+        )
+        .await;
+        probe.abort();
+        // 32 张 = 2 批 → ≥1 个批间让出点（另有末批让出），每次让出探针至少
+        // 推进 1；无让出点的旧实现此计数恒为 0。
+        assert!(
+            polls.load(Ordering::SeqCst) >= 1,
+            "重发期间应批间让出让并发任务推进（探针计数 = {}）",
+            polls.load(Ordering::SeqCst)
+        );
+        // 分批不改变重发结果：32 帧全部入队，按缓存 seq 旧→新有序。
+        for i in 0..CARD_CACHE_MAX_CONVS as u32 {
+            let json = rx.try_recv().expect("全快照应全部重发");
+            let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert_eq!(v["messageId"], format!("m{i}"), "重发序 = 缓存 seq 序");
+        }
+        assert!(rx.try_recv().is_err(), "重发恰为快照全量");
+    }
+
     // ---- v1.43 本地窗口快照（windows_query / window_watch → windows 帧）+ 窗口事件推送 ----
     // 真实 WS 回环（E2E enc 包裹、window_watch 经 client 层）见 tests/web_loopback.rs；
     // 此处直测 sync 泵的 Windows 分支与两个平台钩子。
@@ -5487,29 +5562,29 @@ mod tests {
                     &tx,
                 )
             };
-            query();
+            query().await;
             assert!(
                 rx.try_recv().is_err(),
                 "peer 未启用：windows_query 不回任何帧"
             );
 
             p.set_peer_state(windows_test_state());
-            query();
+            query().await;
             assert_eq!(rx.try_recv().unwrap(), windows_frame_json(false, true));
             assert!(rx.try_recv().is_err(), "一次查询只回一帧");
 
             // 关注 / 取消关注：快照实时回填。
             let state = lock_or_recover(&p.peer_state).clone().expect("已注入");
             state.set_watched("win-b", true);
-            query();
+            query().await;
             assert_eq!(rx.try_recv().unwrap(), windows_frame_json(true, true));
             state.set_watched("win-b", false);
-            query();
+            query().await;
             assert_eq!(rx.try_recv().unwrap(), windows_frame_json(false, true));
 
             // hookInstalled 取共享态当前值。
             state.set_hook_installed(false);
-            query();
+            query().await;
             assert_eq!(rx.try_recv().unwrap(), windows_frame_json(false, false));
         }
         drop(p);

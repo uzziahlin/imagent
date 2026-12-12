@@ -26,6 +26,13 @@ use imagent_core::{Backend, Config, DelegateApi, DelegateDesc, DelegateRequest, 
 /// 全局并发闸：同时在飞的副轮上限（等待期间不影响其它委托名——按先来先得）。
 const DELEGATE_MAX_CONCURRENT: usize = 4;
 
+/// v14 P2-9：命令路径排队兜底上限（秒）——与 core 的
+/// `imagent_core::config::DELEGATE_SOCK_HARD_BUDGET_SECS`（3720 = 条目预算上限
+/// 3600 + 回执余量 120，定义区含三处消费契约）**同值镜像**：core 的 config
+/// 模块对 bin 私有（lib.rs 未 re-export 该常量），无法直接引用；改动 core 该
+/// 常量必须同步改此处（单点真值仍在 config.rs 定义区）。
+const DELEGATE_QUEUE_WAIT_SECS: u64 = 3720;
+
 /// 副轮输出回传上限（Unicode chars）与头/尾保窗。
 const OUTPUT_MAX_CHARS: usize = 24_000;
 const OUTPUT_HEAD_CHARS: usize = 18_000;
@@ -47,6 +54,9 @@ pub struct MainDelegateRunner {
     targets: BTreeMap<String, DelegateTarget>,
     workdir: std::path::PathBuf,
     gate: Arc<tokio::sync::Semaphore>,
+    /// v14 P2-9：排队兜底上限（build 装配自 [`DELEGATE_QUEUE_WAIT_SECS`]）。
+    /// 独立字段便于测试注入短值实测超时路径——3720s 不能真等。
+    queue_wait: std::time::Duration,
 }
 
 impl MainDelegateRunner {
@@ -85,6 +95,7 @@ impl MainDelegateRunner {
             targets,
             workdir: config.default_workdir.clone(),
             gate: Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT)),
+            queue_wait: std::time::Duration::from_secs(DELEGATE_QUEUE_WAIT_SECS),
         }
     }
 }
@@ -170,13 +181,30 @@ impl DelegateApi for MainDelegateRunner {
             .min(target.timeout_secs);
         let budget = std::time::Duration::from_secs(budget_secs);
 
-        // 并发闸：acquire 无限期等待（预算超时兜底防永挂——超时 drop 掉的等待
-        // 自动释放队列位）。permit 持有到 run 结束。闸关闭的早退（上方 `?`）
-        // 与未配置名一样不计 metrics——副轮未启动，无执行语义（见下方布点注释）。
-        let permit = self
-            .gate
-            .acquire()
+        // 并发闸：acquire 带排队兜底上限（v14 P2-9）。此前 acquire 无限期等待
+        // ——闸位上限 4、满预算副轮在飞时第 5 条委托无限排队且零兜底（运行
+        // 预算计时起点在过闸后，排队段不受任何预算约束，旧注释「预算超时兜底
+        // 防永挂」并不成立——一并更正）。兜底上限 = queue_wait（build 装配自
+        // DELEGATE_QUEUE_WAIT_SECS，与 core 的 imagent_core::config::
+        // DELEGATE_SOCK_HARD_BUDGET_SECS 同值镜像——config 模块对 bin 私有无法
+        // 直接引用，见常量注释）：单轮预算 ≤3600s 且闸位 ≤4，正常排队必在此值
+        // 内轮到（并发释放，非串行累加）；超限属异常积压（副轮失控不释放闸
+        // 位），回错误回执防永挂，超时 drop 掉的等待不占队列位。排队超时 =
+        // 副轮
+        // 未启动，不计 calls/errors——口径与未配置名 / 闸关闭早退一致（见下方
+        // 布点注释）；文案与已启动副轮的「运行超时」（下方 Err(_) 分支）显式
+        // 区分。socket 消费方（mcp.rs）读等待封顶同为 3720s——排队兜底耗满属
+        // 异常积压（正常 4×3600 并发必先释放），该极端下回执输给客户端读等待
+        // 竞速可接受；/delegate 命令路径无此约束。
+        let permit = tokio::time::timeout(self.queue_wait, self.gate.acquire())
             .await
+            .map_err(|_| {
+                format!(
+                    "委托 {:?} 排队超时（并发闸等待超 {DELEGATE_QUEUE_WAIT_SECS}s，\
+                     副轮未启动）——在飞副轮长期占满闸位，可稍后重试或 /stop 中断在飞副轮",
+                    req.name
+                )
+            })?
             .map_err(|_| "委托并发闸已关闭（主进程退出中）".to_string())?;
 
         // —— 三态布点（启动）：过闸即计 calls（含后续超时/失败/空输出的全量
@@ -529,6 +557,7 @@ timeout_secs = 60
             targets,
             workdir: std::path::PathBuf::from("/tmp"),
             gate: Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT)),
+            queue_wait: std::time::Duration::from_secs(DELEGATE_QUEUE_WAIT_SECS),
         };
         let out = runner
             .run(&DelegateRequest {
@@ -616,6 +645,7 @@ timeout_secs = 60
             targets,
             workdir: std::path::PathBuf::from("/tmp"),
             gate: Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT)),
+            queue_wait: std::time::Duration::from_secs(DELEGATE_QUEUE_WAIT_SECS),
         };
         let out = runner
             .run(&DelegateRequest {
@@ -709,6 +739,7 @@ timeout_secs = 60
             targets,
             workdir: std::path::PathBuf::from("/tmp"),
             gate: Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT)),
+            queue_wait: std::time::Duration::from_secs(DELEGATE_QUEUE_WAIT_SECS),
         };
         let err = runner
             .run(&DelegateRequest {
@@ -735,6 +766,118 @@ timeout_secs = 60
                 .get(),
             input,
             "失败无 usage 入账"
+        );
+    }
+
+    /// v14 P2-9：排队兜底——闸位全满（4 个「在飞副轮」长期占住，直接持有
+    /// permit 模拟）时第 5 条 run 的排队等待超兜底上限 → 回「排队超时」错误
+    /// 回执（注明副轮未启动——与已启动副轮的「运行超时」显式区分）；口径：
+    /// 副轮未启动，calls/errors/duration 均不计。queue_wait 注入 80ms 实测
+    /// 超时路径（生产值 3720s 不能真等，tokio test-util 未启用亦无 paused
+    /// 钟）。释放闸位后重试 → 正常获得闸位成功，calls +1（兜底不影响正常
+    /// 路径，此路 queue_wait 不触发）。
+    #[tokio::test]
+    async fn run_reports_queue_timeout_when_gate_saturated_then_recovers() {
+        let _g = METRICS_TEST_LOCK.lock().await;
+        struct OkBackend;
+
+        #[async_trait::async_trait]
+        impl Backend for OkBackend {
+            async fn run(
+                &self,
+                _ctx: RoundContext<'_>,
+                _prompt: &str,
+                _session: Option<&imagent_core::SessionId>,
+                _chunks: tokio::sync::mpsc::Sender<imagent_core::AgentChunk>,
+            ) -> imagent_core::Result<imagent_core::RunOutcome> {
+                Ok(imagent_core::RunOutcome {
+                    session_id: imagent_core::SessionId("s-queue".into()),
+                    final_text: "结论".into(),
+                    terminal: true,
+                    usage: None,
+                    stop_reason: None,
+                    background_incomplete: None,
+                })
+            }
+
+            fn name(&self) -> &'static str {
+                "mock-queue"
+            }
+        }
+
+        let calls = METRICS.delegate_calls.get();
+        let errors = METRICS.delegate_errors.get();
+        let dur = METRICS.delegate_duration.get_sample_count();
+
+        // 4 个闸位全占（不经 run——直接持有 permit 模拟长期在飞副轮）。
+        let gate = Arc::new(tokio::sync::Semaphore::new(DELEGATE_MAX_CONCURRENT));
+        let mut holders = Vec::new();
+        for _ in 0..DELEGATE_MAX_CONCURRENT {
+            holders.push(gate.clone().acquire_owned().await.expect("闸位可用"));
+        }
+        let runner = MainDelegateRunner {
+            targets: BTreeMap::from([(
+                "q".to_string(),
+                DelegateTarget {
+                    backend: Arc::new(OkBackend),
+                    agent: "claude-cli".into(),
+                    allowed_tools: vec!["Read".into()],
+                    timeout_secs: 30,
+                },
+            )]),
+            workdir: std::path::PathBuf::from("/tmp"),
+            gate: gate.clone(),
+            queue_wait: std::time::Duration::from_millis(80),
+        };
+
+        // 闸满排队 → 兜底超时回执（queue_wait 注入 80ms，真实等待 ~80ms）。
+        let err = runner
+            .run(&DelegateRequest {
+                name: "q".into(),
+                prompt: "test".into(),
+                timeout_secs: None,
+                conv_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.contains("排队超时"), "文案区分排队与运行: {err}");
+        assert!(
+            err.contains(&DELEGATE_QUEUE_WAIT_SECS.to_string()),
+            "文案带兜底上限: {err}"
+        );
+        assert!(err.contains("副轮未启动"), "排队超时 = 副轮未启动: {err}");
+        assert!(!err.contains("运行超时"), "不与运行超时混淆: {err}");
+        // 口径：排队超时不计 calls / errors / duration（未过闸、未启动）。
+        assert_eq!(METRICS.delegate_calls.get(), calls, "未启动不计 calls");
+        assert_eq!(METRICS.delegate_errors.get(), errors, "未启动不计 errors");
+        assert_eq!(
+            METRICS.delegate_duration.get_sample_count(),
+            dur,
+            "排队段不观测 duration"
+        );
+
+        // 释放闸位后重试 → 正常获得闸位成功（排队兜底不影响正常路径）。
+        drop(holders);
+        let out = runner
+            .run(&DelegateRequest {
+                name: "q".into(),
+                prompt: "test".into(),
+                timeout_secs: None,
+                conv_id: None,
+            })
+            .await
+            .expect("闸位释放后应正常获得闸位并成功");
+        assert_eq!(out, "结论");
+        assert_eq!(
+            METRICS.delegate_calls.get(),
+            calls + 1,
+            "正常路径过闸启动 +1"
+        );
+        assert_eq!(METRICS.delegate_errors.get(), errors, "成功不计 error");
+        assert_eq!(
+            METRICS.delegate_duration.get_sample_count(),
+            dur + 1,
+            "正常路径结束态观测 duration"
         );
     }
 }

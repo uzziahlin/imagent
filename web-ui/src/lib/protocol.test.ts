@@ -2053,7 +2053,7 @@ describe("v1.8 会话历史重放（history 帧）", () => {
     expect(spaceOf(s, "home-mac").convOrder).toEqual([DEFAULT_CONV, "web:work"]);
   });
 
-  it("reducer：增量合并按 key 去重 append（本地在前），概要不刷、重复重放幂等", () => {
+  it("reducer：增量合并按 key 去重（重复重放幂等），合并集按 at 归位（P1-8 旧重放排到本地新条目之前），概要不刷", () => {
     let s = run(initialState(), { type: "frame", frame: frame(TEXT_FRAME("实时消息", "web:work")) });
     s = run(s, {
       type: "frame",
@@ -2066,7 +2066,11 @@ describe("v1.8 会话历史重放（history 帧）", () => {
     });
     const conv = convsOf(s)["web:work"];
     expect(conv.entries.map((e) => e.kind)).toEqual(["text", "text", "text"]);
-    expect((conv.entries[1] as { key: string }).key).toBe("h:2"); // 追加在本地条目之后
+    // v1.61 P1-8：本地条目盖本地时间（远晚于重放 at=500/900）→ 归位后旧重放在
+    // 前、本地在后。改动前纯 append 是本地在前——阅读顺序颠倒，正是本轮要修的。
+    expect((conv.entries[0] as { key: string }).key).toBe("h:2");
+    expect((conv.entries[1] as { key: string }).key).toBe("h:3");
+    expect((conv.entries[2] as { key: string }).key).toBe("text:1");
     expect(conv.lastPreview).toBe("实时消息"); // 本地非空：概要不刷
     // 重复重放同 key：全部命中去重 → 原引用返回（幂等）
     const again = run(s, {
@@ -2217,6 +2221,128 @@ describe("v1.8 会话历史重放（history 帧）", () => {
     });
     // h:2/h:3 同 (text,at) 均命中（本地 + 重放集内已见）→ 只留 h:4（at=200 异值）
     expect(convsOf(s)["web:work"].entries.map((e) => e.key)).toEqual(["text:1", "h:4"]);
+  });
+
+  // v1.61 P1-8 归位排序：本地已有实时条目时，历史重放纯 append 会把旧条目排在
+  // 今天的新消息之后（阅读顺序整体颠倒）。去重后按 at 升序稳定归位；无 at 条目
+  // （本地回显盖本地时间、card 恒无 at）锚定前邻随块归位，相对邻序不动。
+
+  it("reducer（P1-8）：本地已有今天实时条目 + 拉取旧历史 → 旧条目按 at 归位到新消息之前", () => {
+    // 本地实时块：text 带网关同源 at；user 回显盖本地时间（Date.now()，远大于
+    // 下面的历史 at——真实时钟差，恰为线上形态）
+    let s = run(initialState(), {
+      type: "frame",
+      frame: frame(`{"v":1,"type":"text","convId":"web:work","text":"今天的新消息","at":1700000100000}`),
+    });
+    s = run(s, { type: "send_echo", convId: "web:work", clientId: "c1", text: "用户今天说的话" });
+    // 首次全量重放：旧历史（at 早于今天）若纯 append 会排在今天块之后
+    s = run(s, {
+      type: "frame",
+      frame: frame(
+        HIST(
+          `,"entries":[{"kind":"text","key":"h:1","text":"三天前的对话","at":1699999000000},` +
+            `{"kind":"text","key":"h:2","text":"两天前的回复","at":1699999500000}],"lastSeq":2,"trimmed":false`,
+        ),
+      ),
+    });
+    // 归位：旧历史在前、今天的实时块在后；实时块内部相对序不变
+    expect(convsOf(s)["web:work"].entries.map((e) => e.key)).toEqual(["h:1", "h:2", "text:1", "user:c1"]);
+  });
+
+  it("reducer（P1-8）：无 at 条目与有 at 条目混排 → 锚定前邻随块归位，相对邻序不动", () => {
+    // 手造 conv：无 at 的本地 user 回显夹在两条有 at text 之间（实时路径回显恒
+    // 盖本地 at，无 at 只出现在缓存恢复前的旧数据——直接构造 spaces 绕开盖戳）。
+    // conv 用 HIST 夹具的 web:work。
+    const base = initialState();
+    const s0: AppState = {
+      ...base,
+      spaces: {
+        [DEFAULT_MACHINE]: {
+          convs: {
+            [DEFAULT_CONV]: { entries: [], pending: [], lastPreview: "", lastAt: 0, unread: 0 },
+            "web:work": {
+              entries: [
+                { kind: "text", key: "text:1", text: "甲", at: 100 },
+                { kind: "user", key: "user:x", text: "回显" },
+                { kind: "text", key: "text:2", text: "乙", at: 200 },
+              ],
+              pending: [],
+              lastPreview: "",
+              lastAt: 0,
+              unread: 0,
+            },
+          },
+          convOrder: [DEFAULT_CONV, "web:work"],
+        },
+      },
+    };
+    const s = run(s0, {
+      type: "frame",
+      frame: frame(HIST(`,"entries":[{"kind":"text","key":"h:1","text":"更早","at":50}],"lastSeq":1,"trimmed":false`)),
+    });
+    // h:1(at=50) 归位最前；回显（无 at）锚定前邻 text:1(at=100) → 仍紧随其后，
+    // 未被甩进旧历史、也未漂到 text:2 之后
+    expect(convsOf(s)["web:work"].entries.map((e) => e.key)).toEqual(["h:1", "text:1", "user:x", "text:2"]);
+  });
+
+  it("reducer（P1-8）：去重命中不扰动归位；同 at 条目稳定排序保持既有相对序", () => {
+    let s = run(initialState(), {
+      type: "frame",
+      frame: frame(`{"v":1,"type":"text","convId":"web:work","text":"已实时收到","at":100}`),
+    });
+    s = run(s, {
+      type: "frame",
+      frame: frame(`{"v":1,"type":"text","convId":"web:work","text":"第二条","at":200}`),
+    });
+    s = run(s, {
+      type: "frame",
+      frame: frame(
+        HIST(
+          `,"entries":[{"kind":"text","key":"h:1","text":"更早的历史","at":50},` +
+            `{"kind":"text","key":"h:2","text":"已实时收到","at":100},` +
+            `{"kind":"text","key":"h:3","text":"同 at 不同文","at":200}],"lastSeq":3,"trimmed":false`,
+        ),
+      ),
+    });
+    // h:1 归位最前；h:2 被 (text,at) 去重（既有行为零回归）；h:3 与 text:2 同
+    // at → 稳定排序保持 append 时的相对序（text:2 在前）
+    expect(convsOf(s)["web:work"].entries.map((e) => e.key)).toEqual(["h:1", "text:1", "text:2", "h:3"]);
+  });
+
+  it("reducer（P1-8）：历史重放的 card（无 at）锚定其前邻文本的时刻，与旧文本块一起归位", () => {
+    let s = run(initialState(), {
+      type: "frame",
+      frame: frame(`{"v":1,"type":"text","convId":"web:work","text":"今天的消息","at":1700000100000}`),
+    });
+    s = run(s, {
+      type: "frame",
+      frame: frame(
+        HIST(
+          `,"entries":[{"kind":"text","key":"h:1","text":"旧任务的回复","at":1699999000000},` +
+            `{"kind":"card","key":"h:2","messageId":"m1","card":${CARD_JSON("旧任务卡")},"state":"done"},` +
+            `{"kind":"text","key":"h:3","text":"旧任务的收尾","at":1699999100000}],"lastSeq":3,"trimmed":false`,
+        ),
+      ),
+    });
+    // card（无 at）锚定前邻 h:1 的 at → 排在 h:1 之后、h:3 之前，与重放帧内
+    // 顺序一致；整块归位到今天消息之前
+    expect(convsOf(s)["web:work"].entries.map((e) => e.key)).toEqual(["h:1", "h:2", "h:3", "text:1"]);
+  });
+
+  it("reducer（P1-8）：本地为空的重放集自身 at 乱序（异常形态）→ 同样归位升序，概要取末条", () => {
+    const s = run(initialState(), {
+      type: "frame",
+      frame: frame(
+        HIST(
+          `,"entries":[{"kind":"text","key":"h:1","text":"晚的","at":200},` +
+            `{"kind":"text","key":"h:2","text":"早的","at":100}],"lastSeq":2,"trimmed":false`,
+        ),
+      ),
+    });
+    expect(convsOf(s)["web:work"].entries.map((e) => e.key)).toEqual(["h:2", "h:1"]);
+    // 概要仍取「最新一条」：归位后末条即 at 最大者（lastPreview/lastAt 不回归）
+    expect(convsOf(s)["web:work"].lastPreview).toBe("晚的");
+    expect(convsOf(s)["web:work"].lastAt).toBe(200);
   });
 });
 
@@ -2517,11 +2643,13 @@ describe("text 帧可选 self（v1.41.8 用户自发文本镜像）", () => {
       s,
       hist(PEER, [selfRow(1, "继续", 1), selfRow(2, "继续", 2), selfRow(3, "继续", 3), selfRow(4, "继续", 4)].join(","), 4),
     );
+    // 吸收计数不变（前两行被本机回显吸收、后两行补回）；顺序：补回行 at=3/4
+    // 远早于回显盖的本地时间 → P1-8 归位后排在回显之前。
     expect(shape(s)).toEqual([
-      ["user", "user:c33"],
-      ["user", "user:c34"],
       ["user", "h:3"],
       ["user", "h:4"],
+      ["user", "user:c33"],
+      ["user", "user:c34"],
     ]);
   });
 
@@ -2547,7 +2675,9 @@ describe("text 帧可选 self（v1.41.8 用户自发文本镜像）", () => {
         3,
       ),
     );
-    expect(shape(s)).toEqual([["user", "user:c35"], ["text", "text:2"], ["user", "h:3"]]);
+    // 去重矩阵不变（吸收/命中/补回各司其职）；顺序：text:2 与 h:3 的网关 at
+    // （1.7e12，2023）早于回显盖的本地时间（真实时钟）→ P1-8 归位后回显殿后。
+    expect(shape(s)).toEqual([["text", "text:2"], ["user", "h:3"], ["user", "user:c35"]]);
     // 本地非空：概要不刷（既有语义）。
     expect(convsOf(s)[PEER]?.lastPreview).toBe("已跑完，构建通过");
   });

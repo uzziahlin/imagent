@@ -2825,6 +2825,55 @@ function appendSelfText(state: AppState, machine: string, frame: TextFrame): App
   });
 }
 
+/** v1.61 P1-8 归位排序：合并集按条目 at 升序**稳定**重排——修复「本地已有实时
+ *  条目时拉取历史，重放条目纯 append 到今天的新消息之后，阅读顺序整体颠倒」
+ *  （实时条目的重放对齐凭证是 (text,at)，但纯 append 不看 at；会话水位只被
+ *  history 帧推进，首次全量重放时本地已有今天的内容是常态而非例外）。
+ *
+ *  语义钉死（勿改回）：
+ *  - 有 at 条目间按 at 升序稳定排序。Array.prototype.sort 自 ES2019 起稳定，
+ *    同 at 条目保持既有相对序，不引入次级键。
+ *  - 无 at 条目（本地 user 回显盖本地时间与网关 at 不同源、card / approval_note
+ *    恒无 at）**锚定到合并序中前一个带 at 条目的时刻**（开头无锚者反扫取后一
+ *    个带 at 条目的）——排序后仍紧随其原前邻（锚值与前邻相等，稳定排序不越过
+ *    等值条目），相对邻序不动。这是「无 at 条目保持既有相对邻序」的自然实现
+ *    形态：与其让无 at 条目按既有条目序插值出一个伪时刻，不如直接继承前邻的
+ *    时刻——混排场景（无 at 条目夹在两条有 at 条目之间）下它跟随前邻块整体
+ *    归位，不会单独漂移到错误时段。
+ *  - 全集无带 at 条目 → 原样返回（无可排序依据，保持 append 序）。
+ *  - 残余局限（接受）：无 at 条目若合并序中前后都没有带 at 条目可锚（全集仅
+ *    其一带 at 的极端形态不存在——有 at 检查已排除；真正的局限是孤立旧卡的
+ *    真实时序不可知），锚到本地近邻只是「不劣于改动前的纯 append」。 */
+function orderByAt(entries: StreamEntry[]): StreamEntry[] {
+  if (!entries.some((e) => "at" in e && typeof e.at === "number")) {
+    return entries;
+  }
+  const keys: Array<number | undefined> = new Array(entries.length);
+  let prev: number | undefined;
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if ("at" in e && typeof e.at === "number") {
+      prev = e.at;
+      keys[i] = e.at;
+    } else if (prev !== undefined) {
+      keys[i] = prev;
+    }
+  }
+  let next: number | undefined;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (keys[i] !== undefined) {
+      next = keys[i];
+    } else if (next !== undefined) {
+      keys[i] = next;
+    }
+  }
+  // 至少一个带 at 条目（上方已检查）保证两扫后 keys 无空洞。
+  return entries
+    .map((e, i) => ({ e, i }))
+    .sort((a, b) => (keys[a.i] as number) - (keys[b.i] as number))
+    .map((x) => x.e);
+}
+
 /** v1.8 history 帧（会话历史重放）合并：重放条目**不进** appendEntry 消息流
  *  ——不计未读、不派生本地序号 key（key 即网关 seq 幂等键）。概要
  *  （lastPreview/lastAt）与 title 仅在该 conv 以重放集为全部内容时刷新——
@@ -2855,7 +2904,9 @@ function mergeHistory(state: AppState, frame: HistoryFrame): AppState {
   const space = spaces[machine];
   const conv = space.convs[frame.convId];
   // trimmed：丢弃本地该 conv 缓存以重放集重建（契约）；否则本地条目保留在前，
-  // 重放增量按 key / card messageId / text (text,at) / self 文本计数 去重 append 在后。
+  // 重放增量按 key / card messageId / text (text,at) / self 文本计数 去重 append
+  // 在后——append 后再按 at 整体归位（v1.61 P1-8，见 orderByAt）：旧历史条目
+  // 回到其时刻所在位置，不再滞留在今天的新消息之后。
   const local = frame.trimmed ? [] : conv.entries;
   const seenKeys = new Set(local.map((e) => e.key));
   const seenCardIds = new Set(
@@ -2918,6 +2969,9 @@ function mergeHistory(state: AppState, frame: HistoryFrame): AppState {
   if (merged.length === local.length) {
     return state; // 全部命中去重（重复重放/本地已含）——幂等无改动
   }
+  // v1.61 P1-8：去重后的合并集按 at 归位（纯 append 会把旧历史排在今天新消息
+  // 之后，阅读顺序颠倒；无 at 条目锚定前邻随块归位，见 orderByAt）。
+  const ordered = orderByAt(merged);
   // 概要刷新仅限「本地为空」：重放集即该 conv 全部内容（与 restoreHistory 对
   // 新 conv 的概要派生同语义）；title 本地已定不覆盖（一旦写入不变），未定时
   // 由重放首条 text 补派生。
@@ -2936,9 +2990,9 @@ function mergeHistory(state: AppState, frame: HistoryFrame): AppState {
           ...space.convs,
           [frame.convId]: {
             ...conv,
-            entries: trimEntries(merged),
+            entries: trimEntries(ordered),
             ...(fresh
-              ? { lastPreview: previewOf(merged[merged.length - 1]), lastAt: lastAtOfHistory(merged) }
+              ? { lastPreview: previewOf(ordered[ordered.length - 1]), lastAt: lastAtOfHistory(ordered) }
               : {}),
             ...(derivedTitle != null ? { title: derivedTitle } : {}),
           },

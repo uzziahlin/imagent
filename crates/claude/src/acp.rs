@@ -1387,12 +1387,18 @@ fn truncate_chars(s: &str, n: usize) -> String {
 
 /// 按 [`PermissionMode`] 计算 `session/request_permission` 的响应 outcome。
 ///
-/// - `Allow` / `Off`（默认）→ 选一个 allow 类选项。(code-review v14) P1 语义
-///   校正：ACP 侧的 Off = **自动放行 agent 的权限请求**（网关不代答），与 CLI
-///   侧的 Off（不挂审批通道、headless claude 对未批工具自拒）**殊途**——两者
-///   都不经 IM 审批，但 ACP 路径 `allowed_tools` 不生效（[`AcpBackend::
-///   supports_tool_allowlist`] = false，工具白名单收敛缺失），风险更高；该差异
-///   由能力矩阵的 off × acp 象限警告披露，此处不再错误宣称「等同 CLI 的 Off」。
+/// - `Allow` / `Off`（默认）→ **自动放行，恒选 AllowOnce 选项**（与 Ask 档放行
+///   同源走 [`ask_allow_outcome`]）。(code-review v14) P1 语义校正：ACP 侧的
+///   Off = **自动放行 agent 的权限请求**（网关不代答），与 CLI 侧的 Off（不挂
+///   审批通道、headless claude 对未批工具自拒）**殊途**——两者都不经 IM 审批，
+///   但 ACP 路径 `allowed_tools` 不生效（[`AcpBackend::supports_tool_allowlist`]
+///   = false，工具白名单收敛缺失），风险更高；该差异由能力矩阵的 off × acp
+///   象限警告披露，此处不再错误宣称「等同 CLI 的 Off」。v14 修复批 D-ACP 起
+///   自动放行不再「取首个 Allow\*」：claude 真机探针证实 plan 退出形态把
+///   allow_always 排在首位（工具类虽 AllowOnce 居中，但 gemini 序 Always 居首
+///   的取证见 [`ask_allow_outcome`]），取首个会把自动放行静默升级为 always/
+///   save 放权，且 `permission_mode` 是跨轮共享句柄（/perm ask 热收紧不可达
+///   ACP 长驻连接），放权记忆一旦写入 agent 进程便不随档位收紧回滚。
 /// - `Deny` → 选一个 reject 类选项；若无则 Cancelled。
 /// - `Ask` / `AutoClaude`（IM 审批闭环）→ B3：经注入的 [`ImPermissionHook`] 把审批
 ///   卡发进 IM、等待 y/n（超时 deny，由 hook 内部的 permission_ask_timeout 兜底），
@@ -1407,7 +1413,7 @@ async fn permission_outcome(
     let mode = *mode.read();
     match mode {
         PermissionMode::Deny => reject_outcome(&request.options),
-        PermissionMode::Allow | PermissionMode::Off => allow_outcome(&request.options),
+        PermissionMode::Allow | PermissionMode::Off => ask_allow_outcome(&request.options),
         // (code-review v14) P1：Auto 不应到达运行时（main / SIGHUP / /perm 均先
         // resolve 折算成具体档）——真到达说明某条装配路径漏了 resolve，此时档位
         // 语义未知，防御性 fail-closed 拒绝（此前 allow_outcome 是 fail-open：
@@ -1474,41 +1480,23 @@ fn reject_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
         .unwrap_or(RequestPermissionOutcome::Cancelled)
 }
 
-/// 选一个 allow 类选项构造 outcome；无 allow 选项时的回退顺序：
-/// ① 任一**非 Reject** 选项（如未知的「always allow with updated settings」
-/// 类变体，non_exhaustive 防future）——此前直接取首个，选项列表只有
-/// Reject 类时会**在 allow/off 档静默选中拒绝**，档位语义被反转；
-/// ② 仍无则 Cancelled（交由 agent 处理取消，fail-closed 且不冒充选择）。
-fn allow_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
-    select_option(options, true)
-        .or_else(|| {
-            options
-                .iter()
-                .find(|o| {
-                    !matches!(
-                        o.kind,
-                        PermissionOptionKind::RejectOnce | PermissionOptionKind::RejectAlways
-                    )
-                })
-                .map(|o| o.option_id.clone())
-        })
-        .map(|id| RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)))
-        .unwrap_or(RequestPermissionOutcome::Cancelled)
-}
-
-/// Ask 档（经 [`ImPermissionHook`] 的 IM 审批闭环）用户放行时的选项选取：
-/// **恒选 AllowOnce**。
+/// 放行时的选项选取（Ask 档经 [`ImPermissionHook`] 的 IM 审批闭环放行，以及
+/// v14 修复批 D-ACP 起的 `Allow`/`Off` 自动放行档——三档同源）：**恒选
+/// AllowOnce**。
 ///
-/// 陷阱依据（本批 gemini ACP 取证）：gemini 的权限选项序把 allow_always
-/// （"Allow for this session"）排首位、allow_once 排最后（gemini-cli
-/// acpUtils.ts），而 [`allow_outcome`] 的语义是「取首个 Allow\*」——Ask 档
-/// 直接复用会让**每一次** IM 批准都静默升级为会话级自动放权。故本函数按
+/// 陷阱依据（gemini ACP 取证 + v14 批 D-ACP claude 真机探针）：gemini 的权限
+/// 选项序把 allow_always（"Allow for this session"）排首位、allow_once 排最后
+/// （gemini-cli acpUtils.ts）；claude-agent-acp 0.70.0 真机实测 Bash 写文件 /
+/// Write / Edit 三类工具权限请求的序为 `[reject_once("Deny"), allow_once
+/// ("Allow Once"), allow_always("Always Allow")]`（AllowOnce 居中，AllowAlways
+/// 携 policy_rule 落盘载荷），plan 退出形态更是把 allow_always 排在首位
+///（"Yes, and bypass permissions"）——「取首个 Allow\*」在两序下都会把单次
+/// 放行/自动放行静默升级为 always/save 放权。故本函数按
 /// [`PermissionOptionKind`] 精确判定：只认 AllowOnce；allow_always/always+save
 /// 语义的选项**绝不自动选中**（ACP 档无 settings 持久化面，`reply.always`
 /// 亦不映射——若要支持「始终允许」是显式的产品决策，不是选项序带来的副作用）。
-/// options 无 AllowOnce（未知 agent）时 Cancelled fail-closed 兜底：宁可作废
-/// 单次放行，不越权放权。Allow/Off 自动放行档不走此处（仍经
-/// [`allow_outcome`] 取首个 Allow\*，行为不变）。
+/// options 无 AllowOnce（未知 agent / 未知形态）时 Cancelled fail-closed 兜底：
+/// 宁可作废单次放行，不越权放权。
 fn ask_allow_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
     match options
         .iter()
@@ -1520,7 +1508,7 @@ fn ask_allow_outcome(options: &[PermissionOption]) -> RequestPermissionOutcome {
         None => {
             warn!(
                 target: "claude-acp",
-                "Ask 档放行但 options 无 AllowOnce 选项（always/save 语义绝不自动选中），Cancelled fail-closed 兜底"
+                "放行（Ask/Allow/Off）但 options 无 AllowOnce 选项（always/save 语义绝不自动选中），Cancelled fail-closed 兜底"
             );
             RequestPermissionOutcome::Cancelled
         }
@@ -1979,18 +1967,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn permission_outcome_allow_picks_allow() {
+    async fn permission_outcome_allow_picks_allow_once() {
+        // v14 批 D-ACP（P1-6）：Allow/Off 自动放行与 Ask 档放行同源，恒选
+        // AllowOnce。options 用 claude-agent-acp 0.70.0 真机探针实测序
+        //（Bash 写文件 / Write / Edit 三形态一致）：Deny → Allow Once → Always
+        // Allow——旧「取首个 Allow\*」在本序下恰好也选中 AllowOnce，但在 gemini
+        // 序（Always 居首）与 claude plan 退出序（Always 居首）下会静默升级为
+        // 会话级放权（详见 ask_allow_outcome 文档）。
         let request = dummy_perm_request(vec![
             perm_option("reject", PermissionOptionKind::RejectOnce),
-            perm_option("allow", PermissionOptionKind::AllowAlways),
+            perm_option("allow_once", PermissionOptionKind::AllowOnce),
+            perm_option("allow_always", PermissionOptionKind::AllowAlways),
         ]);
         let mode = RwLock::new(PermissionMode::Allow);
         match permission_outcome(&request, "c", &mode, None).await {
             RequestPermissionOutcome::Selected(sel) => {
-                assert_eq!(sel.option_id.0.as_ref(), "allow")
+                assert_eq!(
+                    sel.option_id.0.as_ref(),
+                    "allow_once",
+                    "Allow 自动放行应恒选 AllowOnce"
+                )
             }
-            _ => panic!("Allow 应选中 allow 选项"),
+            _ => panic!("Allow 应选中 AllowOnce 选项"),
         }
+    }
+
+    #[tokio::test]
+    async fn permission_outcome_off_picks_allow_once() {
+        // Off 档与 Allow 档同源：恒选 AllowOnce，不因档位不同改变选项语义。
+        let request = dummy_perm_request(vec![
+            perm_option("allow_always", PermissionOptionKind::AllowAlways),
+            perm_option("allow_once", PermissionOptionKind::AllowOnce),
+        ]);
+        let mode = RwLock::new(PermissionMode::Off);
+        match permission_outcome(&request, "c", &mode, None).await {
+            RequestPermissionOutcome::Selected(sel) => {
+                assert_eq!(
+                    sel.option_id.0.as_ref(),
+                    "allow_once",
+                    "Off 自动放行应恒选 AllowOnce（Always 在前也不选中）"
+                )
+            }
+            _ => panic!("Off 应选中 AllowOnce 选项"),
+        }
+    }
+
+    #[tokio::test]
+    async fn permission_outcome_allow_without_allow_once_cancels() {
+        // v14 批 D-ACP（P1-6）回归：options 无 AllowOnce 时 fail-closed Cancelled，
+        // 不再「取首个 Allow\*」——旧逻辑会把 [reject_once, allow_always] 放行成
+        // Always 选项（会话级放权，且 /perm ask 热收紧对该放权记忆不可达）。
+        let request = dummy_perm_request(vec![
+            perm_option("reject", PermissionOptionKind::RejectOnce),
+            perm_option("allow_always", PermissionOptionKind::AllowAlways),
+        ]);
+        let mode = RwLock::new(PermissionMode::Allow);
+        assert!(matches!(
+            permission_outcome(&request, "c", &mode, None).await,
+            RequestPermissionOutcome::Cancelled
+        ));
+        let mode = RwLock::new(PermissionMode::Off);
+        assert!(matches!(
+            permission_outcome(&request, "c", &mode, None).await,
+            RequestPermissionOutcome::Cancelled
+        ));
     }
 
     #[tokio::test]
@@ -2886,8 +2926,22 @@ mod tests {
     //   cargo test --package imagent-claude -- --ignored acp_e2e
     // ---------------------------------------------------------------------
     #[tokio::test]
+    // serial：探针在进程内 set NO_PROXY（env 为进程全局，与其它动 env 的测试互斥）。
+    #[serial_test::serial]
     #[ignore = "需 claude-agent-acp + Claude 认证；待真机校准"]
     async fn acp_e2e_say_hi() {
+        // 探针环境注（v14 批 D-ACP 真机校准时确证）：宿主代理环境（https_proxy
+        // 已设）下 sanitized_agent_command 的 env 消毒按 env_value_safe 逐键注入，
+        // 宿主 NO_PROXY 常含逗号（如 "127.0.0.1,localhost,::1"）被判定不安全而
+        // 跳过，https_proxy（无逗号）却正常注入——ACP 子进程对回环 gateway
+        //（ANTHROPIC_BASE_URL=http://127.0.0.1:3425，经 ~/.claude settings.json
+        // env 生效）的请求被强推入本地代理，流被掐断（真机上表现为上游 502 /
+        // prompt cancelled，而宿主直连 gateway 一切正常）。探针进程内注入无逗号
+        // 的 NO_PROXY=127.0.0.1（可通过 env_value_safe 校验）恢复回环直连。
+        // v1.22：上述根因已在 core env_value_safe 修复（逗号 host 列表放行，
+        // 见 agent_process.rs）——此 set_var 保留为显式回环保险，探针不依赖
+        // 宿主 NO_PROXY 形态，逗号/无逗号宿主下均确定性直连。
+        std::env::set_var("NO_PROXY", "127.0.0.1");
         // 端到端：spawn claude-agent-acp，session/new + session/prompt "say hi in one word"，
         // 断言收到非空 final_text。
         let backend = AcpBackend::new();
@@ -2916,6 +2970,58 @@ mod tests {
         }
         assert!(got_final, "应推送 Final chunk");
     }
+
+    /// 真机探针（v14 批 D-ACP）：触发一次 `session/request_permission` 闭环并验证
+    /// 权限放行真的发生——prompt 令 agent 用 Write 工具在沙盒内落一个文件，断言
+    /// run 成功 + 沙盒文件存在（放行后工具才会执行）。跑在 Off 档（run_ctx 默认）
+    /// 下，恰好回归验证「Off 自动放行恒选 AllowOnce」（acp.rs 裁决处）在真机
+    /// options 上的表现：claude-agent-acp 0.70.0 实测 Bash 写/Write/Edit 序为
+    /// `[reject_once, allow_once, allow_always]`、plan 退出为
+    /// `[allow_always ×3, allow_once, reject_once]`（四形态均含 AllowOnce，取证
+    /// 过程用带外 JSON-RPC 探针脚本完成，本测试是可复测的真机 harness 面）。
+    /// 若未来 agent 版本改变 options 序致无 AllowOnce → Cancelled → 工具不执行
+    /// → 文件缺失，本测试即抓住该形态漂移。
+    ///
+    /// 运行（与 say_hi 同需认证环境；沙盒固定 /tmp/acp_sandbox）：
+    ///   cargo test --package imagent-claude -- --ignored acp_e2e_permission_probe --nocapture
+    #[tokio::test]
+    #[serial_test::serial]
+    #[ignore = "需 claude-agent-acp + Claude 认证；真机权限闭环探针"]
+    async fn acp_e2e_permission_probe() {
+        // NO_PROXY 注入缘由见 acp_e2e_say_hi 探针环境注（回环 gateway 直连）。
+        std::env::set_var("NO_PROXY", "127.0.0.1");
+        let sandbox = std::path::PathBuf::from("/tmp/acp_sandbox");
+        std::fs::create_dir_all(&sandbox).expect("沙盒目录应可创建");
+        let target = sandbox.join("rs-probe.txt");
+        let _ = std::fs::remove_file(&target);
+        let backend = AcpBackend::new();
+        let (tx, _rx) = tokio::sync::mpsc::channel::<AgentChunk>(64);
+        let outcome = backend
+            .run(
+                run_ctx("e2e-perm", &sandbox, {
+                    let (sx, rx) = tokio::sync::mpsc::channel(1);
+                    drop(sx);
+                    rx
+                }),
+                "Use the Write tool to create the file /tmp/acp_sandbox/rs-probe.txt \
+                 with content: permission-probe-ok",
+                None,
+                tx,
+            )
+            .await
+            .expect("acp run 应成功（权限请求应经 Off 档自动放行闭环完成）");
+        assert!(!outcome.final_text.is_empty(), "final_text 不应为空");
+        assert!(
+            target.exists(),
+            "Write 工具应在权限放行后真实落盘 {target:?}——若缺失说明 request_permission \
+             闭环被 Cancelled（options 序漂移、无 AllowOnce）"
+        );
+        let content = std::fs::read_to_string(&target).expect("探针文件应可读");
+        assert!(
+            content.contains("permission-probe-ok"),
+            "文件内容应含探针标记: {content}"
+        );
+    }
     /// H2（code-review v8）：ACP 命令消毒——env -i + 白名单前导；model 注入；
     /// 白名单之外的继承被物理切断。T9：config `acp_command` 与 env 同走消毒。
     #[test]
@@ -2935,19 +3041,36 @@ mod tests {
         let cmd2 = AcpBackend::new().sanitized_agent_command(Some("glm-5.3[1M]".into()));
         assert!(cmd2.contains("ANTHROPIC_MODEL=glm-5.3[1M]"), "{cmd2}");
         // 值含空格的键在真实环境难保证存在——形态由 safe 闭包保证（间接）：
-        // 命令不含未加引号的空白赋值段。
+        // 命令不含未加引号的空白赋值段。v1.22：赋值段值形态改经 core 共享
+        // [`imagent_core::agent_process::env_value_safe`] 判定（按 K=V 拆键，
+        // 值过闸即合法，NO_PROXY=127.0.0.1,localhost,::1 逗号 host 列表自此
+        // 属合法赋值段）——原此处内联复刻旧字符集，与生产校验单边漂移，
+        // v1.22 放行逗号后本测试误报「异常赋值段」，正是 v8-H2「同一防线
+        // 两份清单」教训的测试面重演，故收敛到同一事实来源。
         for seg in cmd2.split_whitespace() {
             if seg.contains('=') {
                 assert!(
                     seg.starts_with("/usr/bin/env")
                         || seg.starts_with("claude")
-                        || seg
-                            .chars()
-                            .all(|c| c.is_ascii_alphanumeric() || "._/:=+-@[]".contains(c)),
+                        || seg.split_once('=').is_some_and(|(_, v)| {
+                            imagent_core::agent_process::env_value_safe(v)
+                        }),
                     "异常赋值段: {seg}"
                 );
             }
         }
+        // v1.22 对照面（真元字符仍拒）：值含空白的白名单键须被消毒跳过——
+        // 命令中不得出现该赋值段。修复前 NO_PROXY 逗号形态走的就是这条跳过
+        // 路径（半注入态根因），放行逗号列表后用真不安全值锚定「跳过」语义
+        // 未被放宽。
+        let saved_tmpdir = std::env::var("TMPDIR").ok();
+        std::env::set_var("TMPDIR", "a b");
+        let cmd_guard = AcpBackend::new().sanitized_agent_command(None);
+        match saved_tmpdir {
+            Some(v) => std::env::set_var("TMPDIR", v),
+            None => std::env::remove_var("TMPDIR"),
+        }
+        assert!(!cmd_guard.contains("TMPDIR="), "{cmd_guard}");
         // 自定义 shell 形态：env 前导照包、自定义串殿后。
         std::env::set_var("IMAGENT_ACP_COMMAND", "custom-agent --flag");
         let cmd3 = AcpBackend::new().sanitized_agent_command(None);

@@ -2,6 +2,27 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.61.0] — 2026-12-12
+
+> CODE_REVIEW_v14 修复批 D-ACP + 批 E + 批 F 三批并行（docs/CODE_REVIEW_v14.md §五）：ACP 自动放行恒选 AllowOnce（真机探针取证，消除 /perm ask 热收紧被会话级放权穿透）+ env 消毒放行 NO_PROXY 逗号列表（修 ACP 回环 gateway 稳定 502 的生产级 bug，探针带外发现）+ webui history 合并时序归位（P1-8 用户级可见故障）+ CardView 词表前向容忍 + 批 F 观测面四件（sync 分批/委托注册竞态/排队兜底/心跳轰炸）。四文件面零重叠并行交付。
+
+### Fixed（批 D-ACP：P1-6 + env 消毒，crates/claude + crates/core）
+- **ACP 自动放行恒选 AllowOnce**：`permission_outcome` 的 Allow/Off 档改走 `ask_allow_outcome`（与 Ask 档三档同源），options 缺 AllowOnce 时 Cancelled fail-closed；删除死代码 `allow_outcome`（「取首个 Allow*」逻辑退场）——**真机探针取证（claude-agent-acp 0.70.0）**：Bash 写/Write/Edit 序 `[reject_once, allow_once, allow_always]`，plan 退出序 Always 居首（"bypass permissions"）——旧逻辑把单次放行静默升级为会话级放权，且 permission_mode 跨轮共享、/perm ask 热收紧对 agent 进程内已记忆的 always 放权不可达
+- **env_value_safe 放行逗号分隔 host/IP 列表**：NO_PROXY 原生形态含逗号（`127.0.0.1,localhost,::1`）被白名单拒绝而 https_proxy 照注（半注入态）→ agent 对回环 gateway 的请求被强推进本地代理断流（ACP 真机探针 502×4 带外确诊）——新增 `host_list_shape` 形态门（段内仅 argv 惰性字符：主机名/IPv4/IPv6/端口/CIDR/通配符），唯一新放行字符为逗号与 `*`，元字符照拒
+- 新增 `#[ignore]` 真机探针 `acp_e2e_permission_probe`（Off 档 Write 闭环落盘断言，可抓未来 agent options 序漂移）；测试 +6（Allow/Off 档 AllowOnce 重写 + fail-closed 回归 + env 形态门 3 例）
+
+### Fixed（批 E + P2-14：webui，web-ui only）
+- **P1-8 history 合并时序归位**：mergeHistory 去重后按 `at` 升序稳定归位（`orderByAt`）——旧历史不再滞留在今天新消息之后；无 at 条目（本地 user 回显/card）锚定其前邻带 at 条目随块归位、相对邻序不动；孤立无 at 条目不劣于改动前
+- **P2-13 CardView 词表前向容忍统一**：PHASE_META/TERMINAL_META/TODO_* 直索引补成员守卫——未知字面量降级不崩（装饰槽跳过 / 结构槽中性降级，对齐 v1.57 bgMark 先例）
+- **P2-14 离线机心跳轰炸**：probeOnce 离线机器（含当前机）一律停发 ping——中继对带 machine 的离线帧先行拒绝（MachineOffline），ping 无收益；保命线以 `machinesSeen` 区分「状态未知照发」（v1.1 字节级兼容）/「已知离线跳过」；全部掉线代价改为静默轻量重连循环，恢复由 machines 快照推送感知
+- 测试 +11（归位 5/CardView 4/心跳 2），vitest 1118 绿
+
+### Fixed（批 F：观测面四件，crates/web + crates/core + src）
+- **P2-3 sync 全量重发分批让出**：16 条/批、批间 `sleep(0)` 让出（tokio 1.54.1 `Sleep::poll` 首轮必 Pending 论证）——大快照不再连续占住执行器挤占 inbound 通道；重发序与队列满整轮放弃语义不变
+- **P2-10 委托副轮注册竞态闭环**：/delegate 命令路径先注册占位句柄（pending AbortHandle）再 spawn，spawn 后单锁内原子回填真实句柄（`rebind_delegate_run`）；/stop 窗口期抢先 take 时对 spawn 结果立即补中止——副轮不再逃逸跑满预算（agent 侧 socket 路径同类竞态留下一批，复用同辅助函数）
+- **P2-9 委托排队兜底**：命令路径 `gate.acquire()` 包 3720s 超时（与 socket 硬预算同值镜像，注释注明同步义务）——第 5 条委托不再在 4 个满预算副轮期间无限排队；回执文案区分「排队超时（副轮未启动）」与「运行超时（已中止）」，排队超时不计 calls/errors/duration；更正「预算超时兜底防永挂」误导注释
+- 测试 +3（批间让出/竞态闭环/排队超时恢复）
+
 ## [1.60.0] — 2026-12-12
 
 > CODE_REVIEW_v14 修复批 C + 批 D 方案 B 双批并行（docs/CODE_REVIEW_v14.md §五）：history 帧级字节护栏（消除唯一可超 relay 8MB 单帧上限的出站帧族——断连风暴根因）+ text 落盘三方同文化（修复长文本重放重复显示的既有缺口）+ 委托客户端读预算与 socket 硬预算同源化（消除长预算条目下副轮被客户端早断白烧 token 的失败链）。批 C=crates/web，批 D-B=crates/core，文件面零重叠并行交付。

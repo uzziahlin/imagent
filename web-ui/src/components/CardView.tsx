@@ -370,7 +370,8 @@ const Thoughts = memo(
   (prev, next) => prev.active === next.active && thoughtsEqual(prev.thoughts, next.thoughts),
 );
 
-/** 任务清单：紧凑样式（小字号，进行中高亮）。 */
+/** 任务清单：紧凑样式（小字号，进行中高亮）。status 同受 v1.61 P2-13 前向
+ *  容忍守卫：未知字面量降级中性渲染（○ + faint），条目不缺、不崩。 */
 const Todos = memo(
   function Todos({ todos }: { todos: TodoItem[] }) {
     if (todos.length === 0) {
@@ -378,12 +379,16 @@ const Todos = memo(
     }
     return (
       <ul className="mt-2 space-y-0.5 rounded-xl bg-code/60 p-2">
-        {todos.map((t, i) => (
-          <li key={t.id ?? i} className={`flex gap-1.5 text-xs leading-5 ${TODO_CLS[t.status]}`}>
-            <span aria-hidden="true">{TODO_GLYPH[t.status]}</span>
-            <span className="min-w-0 break-words">{t.text}</span>
-          </li>
-        ))}
+        {todos.map((t, i) => {
+          const glyph = t.status in TODO_GLYPH ? TODO_GLYPH[t.status] : "○";
+          const cls = t.status in TODO_CLS ? TODO_CLS[t.status] : "text-faint";
+          return (
+            <li key={t.id ?? i} className={`flex gap-1.5 text-xs leading-5 ${cls}`}>
+              <span aria-hidden="true">{glyph}</span>
+              <span className="min-w-0 break-words">{t.text}</span>
+            </li>
+          );
+        })}
       </ul>
     );
   },
@@ -429,7 +434,12 @@ const Footer = memo(function Footer({
   queuedHint?: string;
   backgroundIssue?: BackgroundTaskState;
 }) {
-  const meta = TERMINAL_META[terminal];
+  // v1.61 P2-13 前向容忍：terminal 词表成员守卫——历史 sync 重放 / IndexedDB
+  // 恢复等宽松路径不经 reducer 落表净化，网关未来新增终态字面量时按**中性
+  // 降级**渲染（「未知状态」muted），不 undefined 直索引崩溃。footer 的终态
+  // 标签是结构性槽位（恒渲染），故降级而非跳过——与下方 🌙 mark（可选段，
+  // 未知按缺席）的取舍不同。
+  const meta = terminal in TERMINAL_META ? TERMINAL_META[terminal] : { label: "未知状态", cls: "text-muted" };
   // v1.56 🌙 mark：按字段缺席渲染（对齐飞书终态 done footer 的 `· 🌙 {人话}`）。
   // 渲染侧再查一次词表成员：历史 sync 重放 / IndexedDB 恢复等宽松路径不经
   // reducer 落表净化，未知 / 畸形字面量按缺席降级（与 ToolTimeline 的 diff
@@ -465,7 +475,12 @@ const Footer = memo(function Footer({
 export function CardView({ entry }: { entry: CardEntry }) {
   const { card, state } = entry;
   const streaming = state === "streaming";
-  const phase = PHASE_META[card.phase];
+  // v1.61 P2-13 前向容忍：phase 词表成员守卫（与 Footer 的 terminal 守卫、
+  // bgMark 的成员检查同款纪律——宽松路径不经落表净化，网关未来新增 phase
+  // 字面量时 undefined 直索引会在流式徽标处崩溃）。徽标是装饰性槽位，未知
+  // 值按缺席跳过（时间线 / 正文 / footer 照常渲染），不像 terminal 那样中性
+  // 降级——两者取舍差异见 Footer 注释。
+  const phase = card.phase in PHASE_META ? PHASE_META[card.phase] : undefined;
   const borderCls = streaming
     ? "border-emerald-500/40"
     : card.terminal === "error"
@@ -475,7 +490,7 @@ export function CardView({ entry }: { entry: CardEntry }) {
   return (
     <div className={`group rounded-2xl border bg-panel p-3 ${borderCls}`}>
       <div className="mb-2 flex items-center gap-2">
-        {streaming && (
+        {streaming && phase && (
           <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs font-medium ${phase.cls}`}>
             {phase.label}
           </span>

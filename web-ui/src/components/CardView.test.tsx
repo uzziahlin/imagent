@@ -6,7 +6,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import { CardView } from "./CardView";
-import type { BackgroundTaskState, CardEntry, CardPayload } from "../lib/protocol";
+import type { BackgroundTaskState, CardEntry, CardPhase, CardPayload, CardTerminal, TodoStatus } from "../lib/protocol";
 
 function makeCard(overrides: Partial<CardPayload> = {}): CardPayload {
   return {
@@ -313,5 +313,79 @@ describe("CardView 后台未完成 mark 渲染", () => {
     );
     expect(screen.queryByText(/🌙/)).toBeNull();
     expect(screen.getByText("已完成")).toBeTruthy();
+  });
+});
+
+// v1.61 P2-13 前向容忍统一：PHASE_META / TERMINAL_META / TODO_GLYPH / TODO_CLS
+// 直索引补成员守卫（此前同文件只有 bgMark 有 `in` 守卫——两种风格并存）。
+// 网关未来新增 phase / terminal / todo status 字面量时，历史 sync 重放 /
+// IndexedDB 恢复等宽松路径不经落表净化，渲染侧必须降级而非崩溃。
+// 词表直索引清点：tool_calls（name/done/summary 直用，diff 已有 typeof string
+// 兜底）、thoughts（纯字符串）无 Record 直索引，无需处理。
+describe("CardView 前向容忍（P2-13 未知字面量降级）", () => {
+  it("未知 phase 字面量：流式态不渲染徽章不崩，时间线/正文照常", () => {
+    const { container } = render(
+      <CardView
+        entry={makeEntry(
+          makeCard({
+            text: "未来 phase 的流式卡",
+            phase: "summarizing" as CardPhase,
+            tool_calls: [{ name: "bash", summary: "跑构建", done: false }],
+          }),
+          "streaming",
+        )}
+      />,
+    );
+    // 徽章按缺席跳过（既不崩也不显示原始字面量）
+    expect(screen.queryByText("未知状态")).toBeNull();
+    expect(container.textContent).not.toContain("summarizing");
+    // 其余段照常：运行项时间线、流式光标、正文
+    expect(container.querySelector('li[aria-current="step"]')).toBeTruthy();
+    expect(screen.getByText("bash")).toBeTruthy();
+    expect(container.querySelector('[aria-label="生成中"]')).toBeTruthy();
+  });
+
+  it("已知 phase 照常渲染（守卫不误伤）", () => {
+    render(<CardView entry={makeEntry(makeCard({ text: "正文", phase: "thinking" }), "streaming")} />);
+    expect(screen.getByText("思考中")).toBeTruthy();
+  });
+
+  it("未知 terminal 字面量：footer 中性降级为「未知状态」muted，不崩，时长照常", () => {
+    const { container } = render(
+      <CardView
+        entry={makeEntry(
+          makeCard({ text: "完成", terminal: "cancelled" as CardTerminal, run_secs: 7 }),
+          "done",
+        )}
+      />,
+    );
+    expect(container.textContent).not.toContain("cancelled");
+    const label = screen.getByText("未知状态");
+    expect(label.className).toBe("text-muted");
+    expect(screen.getByText("7s")).toBeTruthy();
+    expect(container.textContent).not.toContain("undefined");
+  });
+
+  it("未知 todo status：降级 ○ + faint，条目不缺；已知 status 照常", () => {
+    const { container } = render(
+      <CardView
+        entry={makeEntry(
+          makeCard({
+            text: "带清单",
+            todos: [
+              { id: "t1", text: "未知态条目", status: "blocked" as TodoStatus },
+              { id: "t2", text: "进行中条目", status: "in_progress" },
+            ],
+          }),
+          "done",
+        )}
+      />,
+    );
+    const items = container.querySelectorAll("ul li");
+    expect(items).toHaveLength(2);
+    expect(items[0].className).toBe("flex gap-1.5 text-xs leading-5 text-faint");
+    expect(items[0].textContent).toBe("○未知态条目");
+    expect(items[1].className).toContain("text-warn");
+    expect(items[1].textContent).toContain("◐");
   });
 });

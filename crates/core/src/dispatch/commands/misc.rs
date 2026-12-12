@@ -2356,26 +2356,42 @@ impl Dispatcher {
             hint,
         )
         .await;
-        // v1.58：spawn 副轮 + 注册在飞句柄（/stop 中断入口）。注册紧随 spawn
-        //（副轮秒回时注册后立即摘除，无害）；/stop 抢先 take 时收尾 retain
-        // 不命中为 no-op。
+        // v1.58：注册在飞句柄 + spawn 副轮（/stop 中断入口）。v14 P2-10 时序
+        // 对调：先注册占位句柄再 spawn——此前 spawn 先于注册，/stop 在窗口期
+        // 抢先 take 空表 → 真实句柄未注册 → 副轮逃逸 abort 跑满预算。占位 =
+        // pending() 空转 task 的 AbortHandle（AbortHandle 无独立构造形态）：
+        // /stop 在窗口内 take 时占位未 finished → abort 命中占位、回执照常
+        // 收录委托名；spawn 后 [`rebind_delegate_run`] 原子回填真实句柄，占位
+        // task 即刻收尸（防泄漏）。副轮秒回时注册后立即摘除，无害（原语义）。
         let rid = super::super::next_delegate_run_id();
-        let run_task = tokio::spawn({
-            let api = api.clone();
-            let req = req.clone();
-            async move { api.run(&req).await }
-        });
+        let placeholder = tokio::spawn(std::future::pending::<()>());
         super::super::register_delegate_run(
             &self.conv_states,
             &conv.0,
             super::super::DelegateRunHandle {
                 id: rid,
-                abort: run_task.abort_handle(),
+                abort: placeholder.abort_handle(),
                 name: name.to_string(),
                 started: std::time::Instant::now(),
             },
         )
         .await;
+        let run_task = tokio::spawn({
+            let api = api.clone();
+            let req = req.clone();
+            async move { api.run(&req).await }
+        });
+        // spawn 后回填真实句柄（单次锁内原子完成）；条目已被 /stop 抢先 take
+        //（rid 不在表）→ 返回 true，对刚 spawn 的 task 立即补 abort——「注册
+        // 后 spawn 前 /stop 到来」的语义闭环：spawn 前 abort 无 target，spawn
+        // 结果由本处兜底中止（副轮可能已在其它 worker 起跑，abort → future
+        // drop → kill_on_drop 收口），res 落 cancelled 分支静默收尾。
+        let stop_won =
+            rebind_delegate_run(&self.conv_states, &conv.0, rid, run_task.abort_handle()).await;
+        placeholder.abort(); // 占位空转 task 收尸（两条路径都不再需要它）
+        if stop_won {
+            run_task.abort();
+        }
         let res = run_task.await;
         // 无论成败摘除在飞注册（防残留把已结束副轮误当在飞）。
         super::super::unregister_delegate_run(&self.conv_states, &conv.0, rid).await;
@@ -2490,5 +2506,124 @@ impl Dispatcher {
         ];
         self.reply_card(conv, "🤖 imagent 命令", &body, buttons, hint)
             .await;
+    }
+}
+
+/// v14 P2-10：spawn 后把真实 abort 句柄回填进占位注册条目（单次锁内原子完成
+/// ——/stop 的全量 take 无法穿插在「检查在表」与「回填」之间）。条目已被
+/// /stop 抢先 take（rid 不在表）→ 返回 true，调用方须对刚 spawn 的副轮 task
+/// 立即补 abort（spawn 前 abort 无 target 的窗口就此关闭）。表写走
+/// `conv_state_write`（与 register/unregister 同一份 entry 建立 / 空表剪除
+/// 语义——stop_won 路径闭包后状态回空自动剪除，不留空 entry）。
+pub(in crate::dispatch) async fn rebind_delegate_run(
+    states: &super::super::ConvStates,
+    conv: &str,
+    id: u64,
+    abort: tokio::task::AbortHandle,
+) -> bool {
+    super::super::conv_state_write(states, conv, |cs| {
+        match cs.delegate_run.iter_mut().find(|h| h.id == id) {
+            Some(h) => {
+                h.abort = abort;
+                false
+            }
+            None => true,
+        }
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    //! 委托在飞注册表的窗口闭环测试（v14 P2-10）。注册表级直测无需 Dispatcher
+    //! 整套搭台；`mod misc` 为私有模块，dispatch/tests.rs 无法按路径直调本文件
+    //! 的注册表辅助函数，故用例内联于此（其余 /delegate 命令路径集成测试仍在
+    //! dispatch/tests.rs 的 v1.58 组）。
+    use super::super::super::{
+        next_delegate_run_id, register_delegate_run, ConvStates, DelegateRunHandle,
+    };
+    use super::rebind_delegate_run;
+
+    /// v14 P2-10：spawn-先于-注册竞态的语义闭环（`/delegate` 命令路径注册先行
+    /// + rebind 回填）。① /stop 未到：spawn 后原子回填真实句柄 → 注册条目
+    /// abort 命中真实副轮 task（/stop 中断入口语义不变，回填为原位替换）；
+    /// ② /stop 在窗口内全量 take：条目已不在 → rebind 判定 stop_won → 调用方
+    /// 对刚 spawn 的 task 立即补 abort（spawn 前 abort 无 target 的缺口由补
+    /// 中止关闭，副轮不得逃逸跑满预算）。
+    #[tokio::test]
+    async fn rebind_delegate_run_closes_stop_spawn_window() {
+        // —— ① 正常路径：注册占位 → spawn → 回填真实句柄。
+        let states = ConvStates::default();
+        let rid = next_delegate_run_id();
+        // 占位 = pending() 空转 task 的 AbortHandle（cmd_delegate 注册先行形态）。
+        let placeholder = tokio::spawn(std::future::pending::<()>());
+        register_delegate_run(
+            &states,
+            "c1",
+            DelegateRunHandle {
+                id: rid,
+                abort: placeholder.abort_handle(),
+                name: "review".into(),
+                started: std::time::Instant::now(),
+            },
+        )
+        .await;
+        let real = tokio::spawn(std::future::pending::<()>());
+        let stop_won = rebind_delegate_run(&states, "c1", rid, real.abort_handle()).await;
+        assert!(!stop_won, "条目在表（/stop 未到）→ 应回填而非补中止");
+        placeholder.abort(); // cmd_delegate 同款收尸
+                             // 注册条目持有的句柄已指向真实 task：模拟 /stop take 后经注册表 abort。
+        let handle = {
+            let mut map = states.lock().await;
+            let cs = map.get_mut("c1").expect("注册后应有状态");
+            assert_eq!(cs.delegate_run.len(), 1, "回填为原位替换，不重复注册");
+            let h = std::mem::take(&mut cs.delegate_run);
+            h.into_iter().next().expect("条目存在")
+        };
+        assert_eq!(handle.id, rid, "回填命中同一条目（按 id 精确）");
+        handle.abort.abort();
+        let err = real
+            .await
+            .expect_err("pending 副轮 task 应被注册表 abort 取消");
+        assert!(err.is_cancelled(), "注册条目 abort 应命中回填后的真实 task");
+        // 若 rebind 未回填（仍持占位句柄），上述 abort 杀不到 real——real.await
+        // 将永挂至测试超时，故本断言即回填生效的证明。
+
+        // —— ② 竞态路径：/stop 在注册与 spawn 之间全量 take → 补中止 spawn 结果。
+        let rid2 = next_delegate_run_id();
+        let placeholder2 = tokio::spawn(std::future::pending::<()>());
+        register_delegate_run(
+            &states,
+            "c2",
+            DelegateRunHandle {
+                id: rid2,
+                abort: placeholder2.abort_handle(),
+                name: "review".into(),
+                started: std::time::Instant::now(),
+            },
+        )
+        .await;
+        // /stop（session.rs cmd_stop 同款）：全量 take + abort 占位——占位未
+        // finished → 命中 → 回执照常收录委托名。
+        let taken = {
+            let mut map = states.lock().await;
+            map.get_mut("c2")
+                .map(|cs| std::mem::take(&mut cs.delegate_run))
+        }
+        .expect("注册后应有状态");
+        assert_eq!(taken.len(), 1, "占位条目应被 /stop take");
+        assert!(
+            !taken[0].abort.is_finished(),
+            "占位未真 → /stop abort 命中（回执照常收录委托名）"
+        );
+        taken[0].abort.abort();
+        let spawned_after = tokio::spawn(std::future::pending::<()>());
+        let stop_won = rebind_delegate_run(&states, "c2", rid2, spawned_after.abort_handle()).await;
+        assert!(stop_won, "条目已被 take → rebind 判定 stop_won");
+        spawned_after.abort(); // cmd_delegate 的 stop_won 分支补中止
+        let err = spawned_after
+            .await
+            .expect_err("补中止应取消窗口期 spawn 的副轮 task");
+        assert!(err.is_cancelled(), "spawn 结果应被立即 abort（语义闭环）");
     }
 }
