@@ -1060,6 +1060,7 @@ async fn connect_via_socks5(
 mod tests {
     use super::*;
     use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::sync::atomic::AtomicU64;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
@@ -1986,9 +1987,14 @@ mod tests {
 
     /// hello_ack + 逐 Ping 回 Pong 的 mock relay 端（P2-1 不误杀对照）：
     /// 协议层保活往返健康——锚点随每个 Pong 刷新，连接不得被判失活。
-    async fn spawn_pong_ack_server() -> SocketAddr {
+    /// 返回 Ping 计数：每收到一个协议层 Ping `fetch_add(1)`（Relaxed 够
+    /// 用——计数只做「该拍 Ping 已被 mock 读走」的信号，帧可见性由内核
+    /// TCP 保证，不依赖原子序）。pong 测试据此逐拍做确定性闭环等待。
+    async fn spawn_pong_ack_server() -> (SocketAddr, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let ping_count = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&ping_count);
         tokio::spawn(async move {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
@@ -1998,16 +2004,18 @@ mod tests {
             };
             let _ = ws.send(Message::text(HELLO_ACK)).await;
             // 保活往返：协议层 Ping → Pong（tungstenite 读侧本会自动回一份，
-            // 显式再回幂等无害——mock 不依赖该实现细节）。
+            // 显式再回幂等无害——mock 不依赖该实现细节）。收到即计数（send
+            // 之前——Pong 发送紧随其后同任务执行，计数 = 该拍已入回程）。
             while let Some(Ok(msg)) = ws.next().await {
                 if let Message::Ping(p) = msg {
+                    count.fetch_add(1, Ordering::Relaxed);
                     if ws.send(Message::Pong(p)).await.is_err() {
                         break;
                     }
                 }
             }
         });
-        addr
+        (addr, ping_count)
     }
 
     /// 每轮「认证成功即断开」的 mock relay 端（P2-2 退避归位回环）：
@@ -2161,12 +2169,41 @@ mod tests {
     }
 
     /// P2-1 入站失活检测（不误杀）：mock 逐 Ping 回 Pong（协议层保活往返
-    /// 健康），锚点随每个 Pong 刷新——逐秒拨 180s（6 个心跳周期）连接
+    /// 健康），锚点随每个 Pong 刷新——逐拍拨 180s（6 个心跳周期）连接
     /// 保持活跃，任务不提前退出（误判失活即回归）。
+    ///
+    /// # 为何必须逐拍 spawn_blocking park 收割（2026-12-12 两轮 CI 实证）
+    ///
+    /// current_thread 调度器只在运行队列**为空**时才 park 进 driver 轮询
+    ///（epoll/kqueue 收割就绪事件）。测试任务的 `yield_now` 是「唤醒自己
+    /// 重新入队」——队列永远非空，driver 从不 park，TCP loopback 上对端
+    /// socket 的可读**边沿**（epoll ET / kqueue EVFILT_READ 只报状态变化）
+    /// 从不被收割：mock 任务永不被唤醒，Ping→Pong 往返一次都不闭环，
+    /// 客户端 `last_inbound` 锚点自握手后从未刷新，第 120s 心跳拍
+    /// elapsed=120s > [`INBOUND_STALE_LIMIT`] 误判失活退出。
+    ///
+    /// 两轮实证都指向同一机制：首跑（每拍单 yield）与二跑（每拍 50 次
+    /// yield）同测试同断言失败，且 1.36s 内 180 拍瞬时跑完——50 倍轮询
+    /// 预算连一次往返都没换来，证明「预算」不是决定因素，「队列空 park」
+    /// 才是。macOS 本地绿只是握手/等待路径上某次真实钟 park 顺带收割的
+    /// 巧合，非机制保证。
+    ///
+    /// 唯一可靠的让出形态 = 强制 driver 真实钟 park：`spawn_blocking`
+    /// `sleep(1ms).await`——测试任务 await 期间运行队列真正为空，driver
+    /// park（真实钟；[`freeze_clock`] 的 blocking 任务抑制 auto-advance，
+    /// park 不会自动拨虚拟钟），epoll/kqueue 收割就绪事件 → IO 任务被
+    /// 调度执行。每段链（心跳任务写 Ping → mock 收割读+回 Pong → 客户端
+    /// 收割处理 Pong）都需要各自的 park 机会，所以逐拍用**循环**：反复
+    /// park 直到 mock 侧 Ping 计数确认该拍已收到，不赌单次 sleep 够长。
+    ///
+    /// 计数逐拍断言同时证明「每拍 Ping 发出 → Pong 往返闭环 → 锚点刷新」
+    /// 全链路。Pong 的客户端侧收割最坏滞后一拍（下一拍 advance 唤醒主
+    /// 任务前的 park 收割完成），锚点最坏滞后 30s——任意 tick 时刻
+    /// elapsed ≤ 60s < 90s 阈值，判定确定性安全。
     #[tokio::test(start_paused = true)]
     async fn pong_traffic_keeps_connection_alive() {
         let _freeze = freeze_clock().await;
-        let addr = spawn_pong_ack_server().await;
+        let (addr, ping_count) = spawn_pong_ack_server().await;
         let online = Arc::new(AtomicBool::new(false));
         let handle = tokio::spawn({
             let online = online.clone();
@@ -2181,24 +2218,31 @@ mod tests {
             }
         });
         wait_online(&online, "失活不误杀测试").await;
-        // 每秒一步推进 180s：30/60/…/180 拍各发一次 Ping、各回一份 Pong，
-        // 锚点随拍刷新（elapsed 恒 ≈30s < 90s）。
-        //
-        // 拍间收割循环（每步 50 次 yield）：advance 只拨动虚拟钟（Clock::
-        // advance 不触发定时器），定时器唤醒与真实 IO 就绪发现都只发生在
-        // 驱动器轮询（park）点；yield_now 经调度器 defer 队列、每轮恰好
-        // 换来一次 0ms 驱动器轮询。Ping→Pong 往返跨三段（客户端写 → mock
-        // 读+写 → 客户端读），每段就绪交付都要求下一次轮询时事件已挂起
-        // ——kqueue/epoll 交付时机不同，单次 yield 只给往返 ~1 次轮询预算，
-        // Linux 上轮询点错过就绪即欠账跨拍累积，锚点越过 90s 阈值误杀健康
-        // 连接（CI 实测踩中）。每步收割 50 次 yield ≈ 50 次轮询，往返在
-        // 每拍头几步内必然闭环（预算 ~17 倍于往返所需的 2-3 次），与平台
-        // 交付时序解耦；180×50 次 yield 微秒级成本。
-        for _ in 0..180 {
-            tokio::time::advance(Duration::from_secs(1)).await;
-            for _ in 0..50 {
-                tokio::task::yield_now().await;
+        // 6 个心跳拍逐拍闭环。advance(30s) 整拍推进的时序安全性：心跳
+        // interval 在握手后登记、tick 处理内自动续登记下一拍——advance
+        // 的目标钟位 30n 恰是**已登记**的到期点，逐拍 30s 与心跳节律精确
+        // 对齐，不存在「advance 越过尚未登记的定时器期限」的登记时机竞态
+        //（该竞态只发生在随机钟位推进越过期限的场景，本测试不涉及）。
+        for beat in 1..=6u64 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            // 真实钟闭环等待：反复 1ms blocking park，直到 mock 确认收到
+            // 第 beat 个 Ping（100ms 真实钟预算 ≈ 25 倍于往返各段所需的
+            // park 机会数）。耗尽仍未闭环说明收割机制失效，直接报拍号。
+            for _ in 0..100 {
+                tokio::task::spawn_blocking(|| {
+                    std::thread::sleep(Duration::from_millis(1));
+                })
+                .await
+                .expect("blocking sleep 不应失败");
+                if ping_count.load(Ordering::Relaxed) >= beat {
+                    break;
+                }
             }
+            let seen = ping_count.load(Ordering::Relaxed);
+            assert!(
+                seen >= beat,
+                "第 {beat} 拍 Ping 未在真实钟 100ms 内闭环（收到 {seen}/{beat}）"
+            );
         }
         assert!(
             !handle.is_finished(),
