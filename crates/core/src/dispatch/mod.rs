@@ -925,6 +925,34 @@ pub(super) async fn unregister_delegate_run(states: &ConvStates, conv: &str, id:
     conv_state_write(states, conv, |cs| cs.delegate_run.retain(|h| h.id != id)).await;
 }
 
+/// v14 P2-10：spawn 后把真实 abort 句柄回填进占位注册条目（单次锁内原子完成
+/// ——/stop 的全量 take 无法穿插在「检查在表」与「回填」之间）。条目已被
+/// /stop 抢先 take（rid 不在表）→ 返回 true，调用方须对刚 spawn 的副轮 task
+/// 立即补 abort（spawn 前 abort 无 target 的窗口就此关闭）。表写走
+/// [`conv_state_write`]（与 register/unregister 同一份 entry 建立 / 空表剪除
+/// 语义——stop_won 路径闭包后状态回空自动剪除，不留空 entry）。
+///
+/// v1.62.0 期间曾因 `mod misc` 私有于 `commands` 子树（socket 侧路径命名撞
+/// E0603）在 socket.rs 落过一份镜像副本；现上提至本文件单一实现，`/delegate`
+/// 命令路径与 `kind=delegate` socket 路径共用。
+pub(super) async fn rebind_delegate_run(
+    states: &ConvStates,
+    conv: &str,
+    id: u64,
+    abort: tokio::task::AbortHandle,
+) -> bool {
+    conv_state_write(states, conv, |cs| {
+        match cs.delegate_run.iter_mut().find(|h| h.id == id) {
+            Some(h) => {
+                h.abort = abort;
+                false
+            }
+            None => true,
+        }
+    })
+    .await
+}
+
 /// T12：Bitable 数据面共享句柄（Dispatcher 与 permission socket accept task
 /// 共享——`kind=bitable` 请求在连接处理里读当前值，SIGHUP 热改即时可见）。
 pub(crate) type BitableHandle = Arc<RwLock<Option<Arc<dyn crate::bitable::BitableApi>>>>;

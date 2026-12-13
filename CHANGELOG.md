@@ -2,6 +2,50 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.63.0] — 2026-12-13
+
+> CODE_REVIEW_v14 修复批 F 二段收官（P2-4/P2-5）+ 仓库卫生三件 + 批 G 文档档——v14 §二 P2 清单实质性清零（仅剩 P2-7/8/11/12 低优先观察项）。上轮有批 H 专项，本轮小改集合合规。
+
+### Added（批 F 二段：健康断面主动推送，P2-4）
+- **run_watch 每拍采样健康断面，状态变化经 HealthPushGate 补推一帧 windows**——无窗口机器（仅 sdk-ts 残留条目）的 HookStale 300s 到期 / entries 归零判定是纯时钟推进，快照恒不变此前 on_windows 永不触发，SPA 看板需手动 windows_query 才见断链（违背 health.rs 降级口径承诺）；现补推走既有 on_windows 链路，**下游回调与 SPA 消费面零改动即生效**（windows 帧 peerChannelHealth 段已存在，Sidebar 徽标自动更新）
+- **HealthPushGate 节流口径**（~40 行小结构）：①只比 `PeerChannelHealthState` 枚举——整体结构含 registry_parse_fail 等单调计数（benign ~4.3 次/秒）比整体每拍必变会炸节流；②30s 节流**延后不丢弃**（变化窗内到达记 pending，窗满首拍送达最新态——健康断面无自然重放点，与 turn_end 可丢语义不同，丢一帧 degraded 看板即静默空转）；③Starting 透明（web 帧投影本就省略断面段，不进基线不记 pending——否则归零抖动一拍会推无用 Starting 帧再压 30s）；④首个可判定态建基线，非 ok 按断面建立补推（启动即断链不静默，每进程至多一帧）
+- 测试 +6：闸门口径纯单测 ×4（基线不推/计数涨不推/变化即推/节流延后送达最新 pending/瞬时抖动零补推/Starting 透明）+ HookStale 补推集成 ×1 + 并发探活回归 ×1
+
+### Changed（批 F 二段：探活并发化，P2-5）
+- **live_entries 探活 8 路并发收口**（buffer_unordered + 下标回填）：50 条死 socket 最坏 12.5s（串行 250ms 帽×50 ≫ 3s 轮询间隔，MissedTickBehavior::Skip 下观测滞后放大）→ ~1.8s；签名与 retain/startedAt 倒序语义不变，**三调用方零适配**（list_windows/resolve_window/WindowWatcher::snapshot 只消费 Vec<PeerEntry>）
+- **mtime 陈旧豁免不做**（三语义证伪：条目 mtime「=心跳」未真机验证、误判死致看板窗口消失；socket ENOENT connect 本就立即失败零收益；socket mtime=bind 时刻与死活无关）——并发化后已达标，豁免属过度设计
+
+### Changed（仓库卫生三件）
+- **rebind_delegate_run 上提 dispatch/mod.rs 单一实现**（消 v1.62.0 socket.rs E0603 镜像副本）——misc.rs/socket.rs 调用点收敛，重复测试收敛 dispatch/tests.rs 一处（净 -123 行）
+- **PROXY_FAMILY_KEYS 上提 agent_process.rs 契约注释同址**（消 acp.rs 手抄清单——契约与清单分址正是 v1.61.0 fate-binding 缺口成因形态 v8-H2「同一防线修旧漏新」）；双侧钉测试看护漂移（清单 ⊆ AGENT_RUNTIME_ENV 代理段 + acp.rs 消费侧）
+- **codex mock_script 脚本/日志名加进程内 AtomicU64 递增后缀**——消除并行测试「写-exec 同路径」的 Linux ETXTBSY 竞态类（v1.62.0 Release CI 实证：mock_script 写脚本后立即 spawn exec，同 dir 复用即触发 Text file busy），调用方零改动；「dir 命名纪律」从安全必要条件降级为卫生条件
+
+### Changed（批 G：威胁模型文档对齐实现）
+- WEB_DESIGN.md 威胁模型表刷新 E2E 实施后口径：「消息内容窃听」行补 TLS+E2E 盲化（XChaCha20-Poly1305，relay 仅见路由元数据，X25519+HKDF+ed25519 TOFU pin）；「中继被攻破」行补**主动 relay 不在防护面声明**（盲化仅防被动窃听；丢帧/断连/重放/流量形状是可用性攻击面，内容机密性由 E2E 保障）；原则段补 E2E 后信任面收敛声明（两端可信，relay 与网络路径降为不可信传输方，其余行属纵深防御）
+- 文档口径对齐 crates/web/src/e2e.rs 实现现状（v1.41.x 落地、v1.45.4 方案C），消除「文档仍停实施前」的安全声明错位
+
+
+
+> CODE_REVIEW_v14 修复批 H（八批收官）+ 两件安全收口：platform.rs 6426 行单文件拆分为 platform/ 目录七文件（方案 A 纯移动零行为变化）+ ACP 代理族 fate-binding 落地（兑现 agent_process 既有契约，收口含空白 NO_PROXY 手写形态的半注入态残余路径）+ socket 侧委托注册竞态闭环（P2-10 遗留半边）。v14 §五 八批修复路线全部完成。
+
+### Changed（批 H：platform.rs 拆分，方案 A 纯移动）
+- **6426 行单文件按域拆为 platform/ 七文件**：mod.rs（WebPlatform + trait impl + re-export，1902 行）/ shared.rs（常量 27 + 共享类型 + 多泵共用工具，313）/ sync.rs（sync 泵 + 审批域，1267）/ workspace.rs（1229）/ history.rs（含 conv_delete 与 v1.59 字节护栏测试，790）/ media.rs（524）/ asr.rs（638）——单文件峰值 1902 行（原 6426）
+- **纯移动零行为变化**：函数/类型/常量体逐 token 不变，仅私有项机械加 pub(crate)（27 常量 + CardCache/LoggedCardIds + 20 泵函数/工具）与测试夹具跨模块 pub(crate)；**逐行对账审计**（反向剥可见性前缀后新旧行多重集对比）确认零真实代码缺失
+- **对外符号路径经 mod.rs re-export 保持不变**（client.rs/lib.rs 零改动硬约束）：SyncRequest/lock_or_recover/AsrContext/ApprovalSnapshotItem/PendingAsks
+- 五泵零 self 耦合（8-12 参注入共享 Arc，v14 §四 12）是纯移动可行的基础；tests 3713 行按域分组跟随拆入，60 个测试与拆分前基线等量全绿
+- PendingAsks 的 mod.rs re-export 使 lib.rs 文档链接由不可解析变为可解析（严格优于原状）
+
+### Fixed（ACP 代理族 fate-binding）
+- **消毒循环两阶段化**：代理族 8 键（HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY 及小写）同门同命——族内任一键值未过 `env_value_safe` 即**整族跳过并 warn**（点名族与被拒键，不落值防代理 URL 内嵌凭据泄漏），兑现 agent_process.rs:15-17 既有契约（「该 fate-binding 归调用方职责」）
+- 收口 v1.61.0 host_list_shape 形态门的残余路径：含空白 NO_PROXY 手写形态（`"127.0.0.1, localhost"`，段内禁空白被拒）此前单键跳过而 https_proxy 照注——「有代理无排除」半注入态复发机制钉死
+- 族外键（PATH/凭据等）语义逐字节不变；JSON spec 早退（P2-7 另案）未动
+- 测试 +2（整族跳过回归钉 / 全族合法注入 + AGENT_RUNTIME_ENV 代理段清单漂移钉）
+
+### Fixed（socket 侧委托注册竞态闭环，P2-10 遗留半边）
+- agent 侧 kind=delegate 路径时序对调（镜像 v1.61.0 命令路径形态）：先注册占位句柄（pending AbortHandle）再 spawn，`rebind_delegate_run` 原子回填，stop_won 则立即补中止 spawn 结果——/stop 窗口期副轮不再逃逸跑满预算（kill_on_drop 收口）
+- 测试 +1（镜像 misc.rs 竞态断言形态：正常回填后 abort 命中真实 task / 窗口期 take 后补中止）
+- 遗留收敛点：rebind_delegate_run 因宿主 mod misc 私有（E0603）以镜像副本落地（~12 行，注释锚定语义同源），上提 dispatch/mod.rs 单点收敛留下批
+
 ## [1.62.0] — 2026-12-13
 
 > CODE_REVIEW_v14 修复批 H（八批收官）+ 两件安全收口：platform.rs 6426 行单文件拆分为 platform/ 目录七文件（方案 A 纯移动零行为变化）+ ACP 代理族 fate-binding 落地（兑现 agent_process 既有契约，收口含空白 NO_PROXY 手写形态的半注入态残余路径）+ socket 侧委托注册竞态闭环（P2-10 遗留半边）。v14 §五 八批修复路线全部完成。

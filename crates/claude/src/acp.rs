@@ -62,6 +62,7 @@ use agent_client_protocol::schema::v1::{
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::{AcpAgent, Client, ConnectionTo};
 use async_trait::async_trait;
+use imagent_core::agent_process::PROXY_FAMILY_KEYS;
 use imagent_core::{
     AgentChunk, Backend, CoreError, ImPermissionAsk, ImPermissionHook, LocalSession,
     PermissionCapability, PermissionMode, Result, RoundContext, RunOutcome, SessionId, TodoItem,
@@ -79,23 +80,6 @@ const GENERIC_NAME: &str = "acp";
 
 /// 默认 spawn 的 agent 命令（PATH 可见的 `claude-agent-acp`）。
 const DEFAULT_AGENT_CMD: &str = "claude-agent-acp";
-
-/// 代理族键（HTTP_PROXY…NO_PROXY 及小写共 8 键）：`sanitized_agent_command`
-/// 消毒时**同门同命**（[`imagent_core::agent_process::AGENT_RUNTIME_ENV`]
-/// v1.22 文档明文契约——族内任一键值未过 [`imagent_core::agent_process::env_value_safe`]
-/// 即整族跳过，杜绝「有代理无排除」半注入态把回环流量强推进代理）。清单须与
-/// AGENT_RUNTIME_ENV 的代理段一致，由测试
-/// `proxy_family_all_safe_injects_and_keys_pinned` 的漂移钉看护。
-const PROXY_FAMILY_KEYS: [&str; 8] = [
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "NO_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-    "no_proxy",
-];
 
 /// T9（v13 产品批 #1）：ACP 后端的本机存储适配——claude 特有的会话存储假设
 /// 从协议实现中隔离（crate 内部抽象，不进 core）。
@@ -3252,8 +3236,10 @@ mod tests {
     }
 
     /// fate-binding 对照面：全族 8 键合法 → 全族注入（不误伤）；附带清单
-    /// 漂移钉——AGENT_RUNTIME_ENV 的代理键须恰为 [`PROXY_FAMILY_KEYS`]
-    /// （agent_process.rs 常量区增删代理键时本测试红，提醒同步本文件）。
+    /// 漂移钉——AGENT_RUNTIME_ENV 的代理键须恰为 [`PROXY_FAMILY_KEYS`]。
+    /// 清单上提 agent_process.rs 后与契约同址，本钉转为看护「白名单代理段
+    /// ↔ 代理族清单」两侧漂移（agent_process.rs 常量区增删任一侧代理键时
+    /// 本测试红）。
     #[test]
     #[serial_test::serial]
     fn proxy_family_all_safe_injects_and_keys_pinned() {
@@ -3294,7 +3280,7 @@ mod tests {
         family.sort_unstable();
         assert_eq!(
             in_list, family,
-            "AGENT_RUNTIME_ENV 代理段与本文件 PROXY_FAMILY_KEYS 漂移"
+            "AGENT_RUNTIME_ENV 代理段与 PROXY_FAMILY_KEYS 漂移"
         );
     }
 

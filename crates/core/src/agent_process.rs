@@ -14,7 +14,8 @@
 /// 下缺这些键时 agent 静默无法联网，错误表现为笼统的连接失败。
 /// v1.22：代理族键（HTTP_PROXY…NO_PROXY 及小写）须同门同命——任一键值未过
 /// [`env_value_safe`] 时调用方应整族跳过，避免「有代理无排除」半注入态把
-/// 回环流量强推进代理（真机 502 根因，见 [`env_value_safe`] 文档）。
+/// 回环流量强推进代理（真机 502 根因，见 [`env_value_safe`] 文档）。清单见
+/// [`PROXY_FAMILY_KEYS`]。
 pub const AGENT_RUNTIME_ENV: &[&str] = &[
     "PATH",
     "HOME",
@@ -35,6 +36,25 @@ pub const AGENT_RUNTIME_ENV: &[&str] = &[
     "no_proxy",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
+];
+
+/// 代理族键（HTTP_PROXY…NO_PROXY 及小写共 8 键）：与 [`AGENT_RUNTIME_ENV`]
+/// 的代理段同址单一事实源（v1.62.0 前由调用方 acp.rs 手抄本地副本 + 测试漂
+/// 移钉提醒，契约与清单分址正是 v1.61.0 fate-binding 缺口的成因形态）。消费
+/// 方 `sanitized_agent_command`（acp.rs 消毒循环）按「同门同命」契约消费：
+/// 族内任一键值未过 [`env_value_safe`] 即整族跳过（fate-binding 归调用方，
+/// 见 [`env_value_safe`] 文档）。清单漂移由两侧钉测试看护（本模块
+/// `proxy_family_keys_subset_of_runtime_env` 与 acp.rs
+/// `proxy_family_all_safe_injects_and_keys_pinned`）。
+pub const PROXY_FAMILY_KEYS: &[&str] = &[
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
 ];
 
 /// env 值安全性：ACP 路径把 `NAME=value` 作为 argv 注入 `/usr/bin/env`，值含
@@ -111,6 +131,24 @@ mod tests {
             19,
             "白名单应恰好 19 项（9 基础 + 10 网络/证书）"
         );
+    }
+
+    /// 包含钉：代理族 8 键（[`PROXY_FAMILY_KEYS`]）须全部落在
+    /// [`AGENT_RUNTIME_ENV`] 内——上提后契约与清单同址，任何一侧增删代理键
+    /// 漂移即此处红（对齐 `runtime_env_covers_process_basics` 的断言形态）。
+    #[test]
+    fn proxy_family_keys_subset_of_runtime_env() {
+        assert_eq!(
+            PROXY_FAMILY_KEYS.len(),
+            8,
+            "代理族应恰好 8 键（4 大写 + 4 小写）"
+        );
+        for key in PROXY_FAMILY_KEYS {
+            assert!(
+                AGENT_RUNTIME_ENV.contains(key),
+                "代理键 {key} 应在 AGENT_RUNTIME_ENV"
+            );
+        }
     }
 
     #[test]

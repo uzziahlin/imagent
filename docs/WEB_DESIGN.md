@@ -171,14 +171,14 @@ v1.45 追加（不新增帧类型，只扩展既有帧的可选字段）：Claud
 | 公网扫描 / 未授权访问 WS | relay | 双 token + constant-time 比较 + 失败延迟；每 token 单连接、踢旧 |
 | token 爆破 | relay | 32 字节随机（熵足够，爆破不可行）；失败限速 |
 | DoS / 滥用 | relay | 帧率限制、帧大小上限、缓冲上限、连接数上限；Caddy 层再叠一层限速；异常可临时 SG 收紧 |
-| 消息内容窃听 | 链路 | 全程 TLS（Caddy LE 证书）；中继可见明文 = 已知取舍（自家服务器），phase2 可升级 E2E |
-| 中继被攻破 | relay | 同上；systemd 加固缩小二进制的可写面；ECS 本身是最小攻击面（仅 8443 + 22） |
+| 消息内容窃听 | 链路 | 全程 TLS（Caddy LE 证书）+ **E2E 盲化**（v1.41.x 落地、v1.45.4 方案C 指纹定向）：业务帧对 relay 全密文（XChaCha20-Poly1305，`crates/web/src/e2e.rs` 协议 v1.4），relay 仅见 type/machine/sid/fp 路由元数据；密钥协商端到端完成（X25519 + HKDF + ed25519 TOFU pin），relay 无法读改业务内容 |
+| 中继被攻破 | relay | **内容机密性由 E2E 保障**（盲化仅防被动窃听；主动 relay——丢帧/断连/重放/流量形状与元数据收集——是可用性攻击面，**不在防护面**，它是传输方，恢复依赖其运维）；systemd 加固缩小二进制的可写面；ECS 本身是最小攻击面（仅 8443 + 22） |
 | XSS → 偷 localStorage token | SPA | Markdown 渲染强制 sanitize；React 默认转义；CSP 头（`connect-src 'self'`） |
 | CSRF | SPA | 无 cookie 认证（token 在 header/首帧），天然免疫 |
 | Mac 侧暴露 | gateway | **零监听端口**（架构性消除）；出站仅 WSS 到自家 relay |
 | agent 危险操作 | core | 审批闭环不变——Web 只是审批的另一个入口，且 MVP 审批按钮带过期语义（pending 超时沿用 core 现有规则） |
 
-原则：**不新增信任假设**。所有缓解都在「已有 ECS + 已有 TLS + 新增两个随机 token」范围内，不引入第三方服务。
+原则：**不新增信任假设**。所有缓解都在「已有 ECS + 已有 TLS + 新增两个随机 token」范围内，不引入第三方服务。E2E 落地（v1.41.x 起）后信任面收敛为「两端可信（Mac gateway 与用户浏览器），relay 与网络路径降为不可信传输方」——威胁模型其余行的 relay 缓解属纵深防御（认证/限速/DoS 面不因 E2E 减弱）；详见下方方案C（v1.45.4 已实施）与 `crates/web/src/e2e.rs` 模块头。
 
 ### 密钥指纹定向路由（方案C，v1.45.4 已实施）
 

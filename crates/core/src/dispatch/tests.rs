@@ -11992,3 +11992,86 @@ async fn conv_state_lru_exempts_delegate_runs() {
     drop(map);
     drop_db(ctx.db).await;
 }
+
+/// v14 P2-10：委托在飞注册表的窗口闭环测试（注册表级直测，无需 Dispatcher
+/// 整套搭台）。原内联于 commands/misc.rs——彼时 `mod misc` 私有于 `commands`
+/// 子树，本文件无法按路径直调注册表辅助函数；rebind_delegate_run 上提
+/// dispatch/mod.rs 后障碍消失，随上提迁入（测试本体与断言不变；socket.rs
+/// 的同名形态重复测试同步收敛至此）。其余 /delegate 命令路径集成测试见
+/// 上方 v1.58 组。
+#[tokio::test]
+async fn rebind_delegate_run_closes_stop_spawn_window() {
+    // —— ① 正常路径：注册占位 → spawn → 回填真实句柄。
+    let states = ConvStates::default();
+    let rid = next_delegate_run_id();
+    // 占位 = pending() 空转 task 的 AbortHandle（cmd_delegate 注册先行形态）。
+    let placeholder = tokio::spawn(std::future::pending::<()>());
+    register_delegate_run(
+        &states,
+        "c1",
+        DelegateRunHandle {
+            id: rid,
+            abort: placeholder.abort_handle(),
+            name: "review".into(),
+            started: std::time::Instant::now(),
+        },
+    )
+    .await;
+    let real = tokio::spawn(std::future::pending::<()>());
+    let stop_won = rebind_delegate_run(&states, "c1", rid, real.abort_handle()).await;
+    assert!(!stop_won, "条目在表（/stop 未到）→ 应回填而非补中止");
+    placeholder.abort(); // cmd_delegate 同款收尸
+                         // 注册条目持有的句柄已指向真实 task：模拟 /stop take 后经注册表 abort。
+    let handle = {
+        let mut map = states.lock().await;
+        let cs = map.get_mut("c1").expect("注册后应有状态");
+        assert_eq!(cs.delegate_run.len(), 1, "回填为原位替换，不重复注册");
+        let h = std::mem::take(&mut cs.delegate_run);
+        h.into_iter().next().expect("条目存在")
+    };
+    assert_eq!(handle.id, rid, "回填命中同一条目（按 id 精确）");
+    handle.abort.abort();
+    let err = real
+        .await
+        .expect_err("pending 副轮 task 应被注册表 abort 取消");
+    assert!(err.is_cancelled(), "注册条目 abort 应命中回填后的真实 task");
+    // 若 rebind 未回填（仍持占位句柄），上述 abort 杀不到 real——real.await
+    // 将永挂至测试超时，故本断言即回填生效的证明。
+
+    // —— ② 竞态路径：/stop 在注册与 spawn 之间全量 take → 补中止 spawn 结果。
+    let rid2 = next_delegate_run_id();
+    let placeholder2 = tokio::spawn(std::future::pending::<()>());
+    register_delegate_run(
+        &states,
+        "c2",
+        DelegateRunHandle {
+            id: rid2,
+            abort: placeholder2.abort_handle(),
+            name: "review".into(),
+            started: std::time::Instant::now(),
+        },
+    )
+    .await;
+    // /stop（session.rs cmd_stop 同款）：全量 take + abort 占位——占位未
+    // finished → 命中 → 回执照常收录委托名。
+    let taken = {
+        let mut map = states.lock().await;
+        map.get_mut("c2")
+            .map(|cs| std::mem::take(&mut cs.delegate_run))
+    }
+    .expect("注册后应有状态");
+    assert_eq!(taken.len(), 1, "占位条目应被 /stop take");
+    assert!(
+        !taken[0].abort.is_finished(),
+        "占位未真 → /stop abort 命中（回执照常收录委托名）"
+    );
+    taken[0].abort.abort();
+    let spawned_after = tokio::spawn(std::future::pending::<()>());
+    let stop_won = rebind_delegate_run(&states, "c2", rid2, spawned_after.abort_handle()).await;
+    assert!(stop_won, "条目已被 take → rebind 判定 stop_won");
+    spawned_after.abort(); // cmd_delegate 的 stop_won 分支补中止
+    let err = spawned_after
+        .await
+        .expect_err("补中止应取消窗口期 spawn 的副轮 task");
+    assert!(err.is_cancelled(), "spawn 结果应被立即 abort（语义闭环）");
+}

@@ -61,6 +61,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::CoreError;
 use crate::metrics::METRICS;
+use futures::StreamExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -78,6 +79,12 @@ const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// socket 探活超时（参考实现 socketLive 同值）。
 const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// 探活并发上限（P2-5）：live_entries 的逐条探活并发收口。取 8 = 单批最坏
+/// 8×[`PROBE_TIMEOUT`] = 2s，50 条死 socket 最坏 7 批 ≈ 1.75s < 3s 轮询间隔
+/// ——观测滞后不再随条目数线性放大（串行时 50 条最坏 12.5s）。窗口量级
+/// （用户手上的 Claude Code 数）远够，不设动态扩容。
+const LIVE_PROBE_CONCURRENCY: usize = 8;
 
 /// 出站 connect + 收尾总预算（claude 发送方等待对端关闭 5s 超时，对齐）。
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -786,10 +793,31 @@ impl PeerRegistry {
 
     /// 扫描 + 探活，返回活条目（`startedAt` 倒序，对齐参考实现
     /// listClaudeSessions 的展示序）。
+    ///
+    /// 探活并发收口（P2-5）：逐条串行时每条死 socket 最坏占满
+    /// [`PROBE_TIMEOUT`]，50 条最坏 12.5s ≫ 3s 轮询间隔（观测滞后放大）；
+    /// 上限 [`LIVE_PROBE_CONCURRENCY`] 路并发后 50 条最坏 ~1.8s。sock 先按
+    /// 下标克隆出来再并发探活（borrow 不能跨 await 穿组合子——`tokio::spawn`
+    /// 的 Send 泛化检查不接受借 rows 的迭代器形态，run_watch_persist 的
+    /// 「先 clone 再 await」同款）；`buffer_unordered` 按完成序吐出、配下标
+    /// 回填原位——调用方（窗口列表 / `/to` 解析 / 轮询快照）只消费过滤排序
+    /// 后的 Vec，签名与语义不变。条目 mtime 陈旧豁免**不做**：mtime 与死活
+    /// 无关（心跳不刷 mtime），误判死会让看板窗口消失（用户可见退化），
+    /// 并发化后耗时上限已达标，不叠启发式。
     pub async fn live_entries(&self) -> Vec<PeerEntry> {
         let mut rows = self.scan();
-        for r in &mut rows {
-            r.live = socket_live(&r.sock).await;
+        let probes: Vec<(usize, String)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r.sock.clone()))
+            .collect();
+        let lives = futures::stream::iter(probes)
+            .map(|(i, sock)| async move { (i, socket_live(&sock).await) })
+            .buffer_unordered(LIVE_PROBE_CONCURRENCY)
+            .collect::<Vec<(usize, bool)>>()
+            .await;
+        for (i, live) in lives {
+            rows[i].live = live;
         }
         rows.retain(|r| r.live);
         rows.sort_by_key(|r| std::cmp::Reverse(r.started_at.unwrap_or(0)));
@@ -2167,10 +2195,102 @@ async fn persist_watch_list(
         .await
 }
 
+/// 健康断面补推节流窗（P2-4）：断面状态变化触发的 windows 补推至多 30s 一帧。
+/// 与 [`TURN_END_PUSH_THROTTLE`] 同值；健康断面是全局单值（对照 per-window 的
+/// turn_end 先例），单槽即可。状态抖动（degraded ↔ ok 短时互切）最坏每 30s
+/// 一帧，看板不被 3s 一拍的轮询刷屏；degraded 的发现延迟上界 = 30s + 一拍
+/// 轮询（推送延后不丢弃，见 [`HealthPushGate`]）。
+#[cfg(unix)]
+const HEALTH_PUSH_THROTTLE: Duration = Duration::from_secs(30);
+
+/// 健康断面推送闸门（P2-4）：轮询泵每拍采样 [`health::peer_channel_health`]
+/// 后过这道闸，状态变化时补推一帧 windows（空事件向量）。无窗口机器（快照
+/// 恒不变、sdk-ts 残留条目不计变化）的 HookStale 300s 纯时钟到期、entries
+/// 归零判定发生的 degraded，由此到达看板（health.rs 降级口径「不静默空转」）。
+///
+/// 比较口径**只比 [`health::PeerChannelHealthState`] 枚举**：`PeerChannelHealth`
+/// 整体的计数字段（registry_parse_fail 等）在 benign 基线下单调递增（本机
+/// 残留条目 ~4.3 次/秒，health.rs 判定口径注释），按整体比较则每拍必变、
+/// 帧率失控；state 五值是 episode 级稳定（判定簿自带持续窗），状态变化才是
+/// 看板需要知道的事。
+///
+/// 节流语义是**延后不丢弃**：变化在窗内到达先记 pending，窗满后的首拍送达
+/// 最新 pending 态。对照 turn_end 推送可以直接丢（同窗口下一轮 TurnEnd 会
+/// 重新判一次），健康断面没有这样的自然重放点——HookStale 到期 / entries
+/// 归零判定是纯时钟推进，丢一帧 degraded 看板就静默空转（P2-4 病灶），
+/// 必须保证最终送达；pending 态被更新采样覆盖、回到已推送态即清零——
+/// 回到已知态的瞬时抖动不出帧。
+///
+/// [`health::PeerChannelHealthState::Starting`]（不可判定，web 帧投影本就
+/// 省略断面段）对推送**透明**：不进基线、不记 pending、不打断已排队的
+/// pending——条目文件原子改写 / 目录瞬时缺失造成的归零观测抖动（一拍内
+/// 自愈）不出帧。首个**可判定**态建基线：ok 是默认态不占帧；非 ok 的第一
+/// 印象按「断面建立」语义补推（启动即断链的机器同样不静默，每进程至多
+/// 一帧）——正常启动快照帧已携带断面段，健康初值没有信息增量。
+#[cfg(unix)]
+#[derive(Default)]
+struct HealthPushGate {
+    /// 上次已推送（或首个可判定采样基线）的断面状态。
+    last_pushed: Option<health::PeerChannelHealthState>,
+    /// 与 `last_pushed` 不同、待节流窗放行的最新采样态。
+    pending: Option<health::PeerChannelHealthState>,
+    /// 上次断面帧到达时刻（含快照帧并入的情形，见 [`Self::mark_flushed`]；
+    /// 单槽——全局单值断面无 per-key 维度）。
+    last_push: Option<Instant>,
+}
+
+#[cfg(unix)]
+impl HealthPushGate {
+    /// 喂入一拍采样。返回是否应补推一帧（`on_windows(windows, vec![])`）。
+    fn tick(&mut self, health: &health::PeerChannelHealth, now: Instant) -> bool {
+        let state = health.state;
+        // Starting 对推送透明：不建基线、不动 pending（口径见结构体注释）。
+        if state == health::PeerChannelHealthState::Starting {
+            return false;
+        }
+        let Some(last) = self.last_pushed else {
+            // 首个可判定态建基线；非 ok 的第一印象按「断面建立」补推。
+            self.last_pushed = Some(state);
+            if state == health::PeerChannelHealthState::Ok {
+                return false;
+            }
+            self.last_push = Some(now);
+            return true;
+        };
+        if last == state {
+            // 回到已推送态：pending 清零（回到已知态的瞬时抖动不出帧）。
+            self.pending = None;
+            return false;
+        }
+        self.pending = Some(state);
+        let due = self
+            .last_push
+            .is_none_or(|t| now.saturating_duration_since(t) >= HEALTH_PUSH_THROTTLE);
+        if !due {
+            return false;
+        }
+        self.last_pushed = Some(state);
+        self.pending = None;
+        self.last_push = Some(now);
+        true
+    }
+
+    /// 同拍快照 / 钩子帧已发出时并入：该帧在 web 编帧时自取当拍断面段
+    /// （`peer_channel_frame_health`），pending 视为已送达（节流锚点同步
+    /// 前移，免同拍双帧）。
+    fn mark_flushed(&mut self, now: Instant) {
+        if let Some(state) = self.pending.take() {
+            self.last_pushed = Some(state);
+            self.last_push = Some(now);
+        }
+    }
+}
+
 /// 轮询主循环：首次立即执行（不先睡一个间隔），之后按间隔；随停机信号退出。
 /// 每轮 = （到点则重算 `hookInstalled`）→ 快照 → [`PeerState::apply_snapshot`]
-/// → 快照有变化 / 有事件 / `hookInstalled` 翻转时调回调。轮询内部没有可失败
-/// 的步骤（全部 best-effort 吞掉），任务不会因单次异常退出。
+/// → 快照有变化 / 有事件 / `hookInstalled` 翻转，或健康断面状态变化过
+/// [`HealthPushGate`] 节流时调回调。轮询内部没有可失败的步骤（全部
+/// best-effort 吞掉），任务不会因单次异常退出。
 #[cfg(unix)]
 async fn run_watch(
     mut watcher: WindowWatcher,
@@ -2182,6 +2302,9 @@ async fn run_watch(
     // 一轮耗时超过间隔（机器卡顿）时不补发积压的 tick——注册表 3 秒读一次
     // 是足够新的近似，连发只会白耗 IO。
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 健康断面推送闸门（P2-4）：每拍采样、状态变化补推一帧 windows。快照 /
+    // 钩子路径都不触发时，它是断链信息到达看板的唯一出口。
+    let mut health_gate = HealthPushGate::default();
     loop {
         tokio::select! {
             biased;
@@ -2199,8 +2322,18 @@ async fn run_watch(
         }
         let windows = watcher.snapshot().await;
         let (changed, events) = watcher.state.apply_snapshot(&windows, now);
+        // P2-4 健康断面采样：peer_channel_health 纯读 METRICS + 判定簿，零新
+        // 观测点（判定的观测输入 scan / TurnEnd / 钩子安装态本就每拍在喂），
+        // 采样不改行为，只加一个触发条件。
+        let health_push = health_gate.tick(&health::peer_channel_health(now), now);
         if changed || !events.is_empty() || hook_flipped {
             on_windows(watcher.state.windows(), events);
+            // 快照帧在 web 编帧时自取当拍断面段——断面补推并入本帧，免同拍双帧。
+            if health_push {
+                health_gate.mark_flushed(now);
+            }
+        } else if health_push {
+            on_windows(watcher.state.windows(), vec![]);
         }
     }
     debug!(target: "imagent::core", "peer 窗口轮询任务退出");
@@ -2330,6 +2463,13 @@ fn handle_conn(
 mod tests {
     use super::*;
     use std::sync::Mutex as StdMutex;
+
+    /// 健康判定簿（health.rs `BOOK`，进程级单例、无重置 API）的测试串行锁：
+    /// HookStale 锚点与钩子安装态是全局态——HookStale 集成用例回拨锚点期间，
+    /// 并发的 `watch_loop` 静默窗断言会被同一份判定簿触发的补推踩坏，涉及
+    /// 断链锚点的用例整段持锁串行（纯闸门单测不触碰判定簿，无需持锁）。
+    static HEALTH_BOOK_LOCK: std::sync::LazyLock<parking_lot::Mutex<()>> =
+        std::sync::LazyLock::new(|| parking_lot::Mutex::new(()));
 
     /// 唯一短 tempdir（Unix socket 路径有 SUN_LEN ≈104 字节上限，macOS 默认
     /// temp_dir 前缀过长——固定用 /tmp 短根 + 进程 id + 纳秒；无 tempfile 依赖）。
@@ -4156,9 +4296,14 @@ mod tests {
     /// 事件 → 文件瞬时损坏一轮又恢复时快照不抖动 → 关注后 watched 随下一轮
     /// 收敛 → busy → idle 推 TurnEnd、30 秒节流内再判一次不推 → 删除条目两轮后
     /// 移除 → 装上钩子后 hookInstalled 翻转补推一帧。
+    // 串行锁故意跨 await 持有（同 HookStale 集成用例）：锁只被测试体竞争。
     #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn watch_loop_snapshots_events_and_debounce() {
+        // P2-4 起轮询泵每拍采样健康断面（进程级判定簿）——与 HookStale 集成
+        // 用例串行，防回拨锚点从判定簿侧触发的补推踩坏本用例的静默窗断言。
+        let _book = HEALTH_BOOK_LOCK.lock();
         let tmp = tmp_dir("watch");
         let registry_dir = tmp.join("r");
         let win_sock = tmp.join("9601.sock");
@@ -4293,6 +4438,333 @@ mod tests {
             .await
             .expect("停机信号应让轮询任务退出")
             .expect("轮询任务不 panic");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 健康断面喂入的最小夹具：闸门只消费 `state`（比较口径的钉子——计数
+    /// 字段再涨也只走 state 通道），判定簿 / METRICS 不参与（不触全局态）。
+    #[cfg(unix)]
+    fn hstate(state: health::PeerChannelHealthState) -> health::PeerChannelHealth {
+        health::PeerChannelHealth {
+            state,
+            registry_entries: 1,
+            registry_parse_fail: 0,
+            frame_malformed: 0,
+            hook_report_total: 0,
+            hook_matched: 0,
+        }
+    }
+
+    /// P2-4 用例① + ②：首拍建基线不推；state 未变时计数涨（benign parse_fail
+    /// ~4.3 次/秒形态）不推——比较口径只认枚举；HookStale 纯时钟到期（节流槽
+    /// 空）→ 立即补推；episode 内 state 不再变化不重推。
+    #[cfg(unix)]
+    #[test]
+    fn health_gate_baselines_then_pushes_first_state_change_only() {
+        let t = Instant::now();
+        let mut gate = HealthPushGate::default();
+        assert!(
+            !gate.tick(&hstate(health::PeerChannelHealthState::Ok), t),
+            "基线不推"
+        );
+        let mut noisy = hstate(health::PeerChannelHealthState::Ok);
+        noisy.registry_parse_fail = 43;
+        assert!(
+            !gate.tick(&noisy, t + Duration::from_secs(3)),
+            "state 未变、计数在涨：不推（口径只比枚举）"
+        );
+        assert!(
+            gate.tick(
+                &hstate(health::PeerChannelHealthState::HookStale),
+                t + Duration::from_secs(6)
+            ),
+            "HookStale 到期（槽空）→ 补推"
+        );
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::HookStale),
+                t + Duration::from_secs(9)
+            ),
+            "episode 稳定不重推"
+        );
+    }
+
+    /// P2-4 用例③（节流钉）：30s 节流窗内的多次状态变化只待一帧、送达最新
+    /// pending 态（HookStale → 恢复 → 形状断链，窗满只送 RegistryParseDegraded
+    /// 一帧）；恢复（回到 ok）同样受节流但最终必送达（延后不丢弃口径）。
+    #[cfg(unix)]
+    #[test]
+    fn health_gate_defers_within_throttle_and_delivers_latest_pending() {
+        let t = Instant::now();
+        let mut gate = HealthPushGate::default();
+        assert!(!gate.tick(&hstate(health::PeerChannelHealthState::Ok), t));
+        // 首变化（节流槽空）立即推。
+        assert!(gate.tick(
+            &hstate(health::PeerChannelHealthState::HookStale),
+            t + Duration::from_secs(3)
+        ));
+        // 30s 窗内恢复（pending=Ok）→ 形状断链（pending 被最新态覆盖）：
+        // 只待一帧，不推。
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::Ok),
+            t + Duration::from_secs(10)
+        ));
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+            t + Duration::from_secs(20)
+        ));
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+            t + Duration::from_secs(29)
+        ));
+        // 窗满（上次断面帧 +30s）后的首拍送达最新 pending 态。
+        assert!(gate.tick(
+            &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+            t + Duration::from_secs(33)
+        ));
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+            t + Duration::from_secs(36)
+        ));
+        // 恢复（SPA 已知 RegistryParseDegraded，恢复帧必须到）：窗内压住、窗满送达。
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::Ok),
+            t + Duration::from_secs(40)
+        ));
+        assert!(gate.tick(
+            &hstate(health::PeerChannelHealthState::Ok),
+            t + Duration::from_secs(63)
+        ));
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::Ok),
+            t + Duration::from_secs(66)
+        ));
+    }
+
+    /// P2-4 Starting 透明与断面建立口径：启动归零观测期（Starting，web 帧投影
+    /// 省略断面段）不建基线、不出帧；首个可判定态 ok 建基线不推；启动即
+    /// degraded 的机器按「断面建立」语义补推一帧（不静默，每进程至多一帧）。
+    #[cfg(unix)]
+    #[test]
+    fn health_gate_starting_is_transparent_and_first_degraded_state_is_pushed() {
+        let t = Instant::now();
+        let mut gate = HealthPushGate::default();
+        assert!(
+            !gate.tick(&hstate(health::PeerChannelHealthState::Starting), t),
+            "Starting 不建基线"
+        );
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::Starting),
+                t + Duration::from_secs(3)
+            ),
+            "Starting 持续也不出帧"
+        );
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::Ok),
+                t + Duration::from_secs(6)
+            ),
+            "首个可判定态 ok：建基线不推"
+        );
+        // 启动即断链（注册表形状变更候选）：首个可判定态即 degraded → 补推。
+        let mut gate = HealthPushGate::default();
+        assert!(!gate.tick(&hstate(health::PeerChannelHealthState::Starting), t));
+        assert!(gate.tick(
+            &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+            t + Duration::from_secs(12)
+        ));
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+            t + Duration::from_secs(15)
+        ));
+    }
+
+    /// P2-4 瞬时抖动口径：已推送 HookStale 期间出现一拍瞬时恢复又回到断链态
+    /// （态回到已推送值）——pending 清零，节流窗满后零补推（一拍内自愈的
+    /// 抖动不出帧，episode 稳定）。
+    #[cfg(unix)]
+    #[test]
+    fn health_gate_blip_back_to_pushed_state_within_throttle_never_pushes() {
+        let t = Instant::now();
+        let mut gate = HealthPushGate::default();
+        assert!(!gate.tick(&hstate(health::PeerChannelHealthState::Ok), t));
+        assert!(gate.tick(
+            &hstate(health::PeerChannelHealthState::HookStale),
+            t + Duration::from_secs(2)
+        ));
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::Ok),
+                t + Duration::from_secs(5)
+            ),
+            "窗内瞬时恢复：不推"
+        );
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::HookStale),
+                t + Duration::from_secs(8)
+            ),
+            "回到已推送态：pending 清零"
+        );
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::HookStale),
+                t + Duration::from_secs(45)
+            ),
+            "episode 持续：零补推"
+        );
+    }
+
+    /// P2-4 集成回归：HookStale 到期（纯时钟推进，无窗口事件 / 无快照变化）
+    /// → 健康断面补推帧到达（on_windows 被调）。判定的 HookStale 需要
+    /// turn_end 锚点 + 300s 判定窗（真实钟不可等），经 pub(crate) 观测布点
+    /// 回拨锚点构造「到期」形态——补推触发本身仍是轮询泵每拍的纯采样，与
+    /// 生产同链；判定簿是进程级单例，用例整段持 [`HEALTH_BOOK_LOCK`]。
+    // 串行锁故意跨 await 持有：锁只被测试体竞争，run_watch / 判定簿布点不碰它。
+    #[cfg(unix)]
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn watch_loop_pushes_frame_on_hook_stale_without_window_events() {
+        let _book = HEALTH_BOOK_LOCK.lock();
+        let tmp = tmp_dir("healthpush");
+        let registry_dir = tmp.join("r");
+        let win_sock = tmp.join("9701.sock");
+        let _win_listener = live_sock(&win_sock);
+        let write_window = |status: &str, ts: i64| {
+            write_entry_with(
+                &registry_dir,
+                9701,
+                "win-hs",
+                Some(&win_sock),
+                &[
+                    ("status", serde_json::json!(status)),
+                    ("statusUpdatedAt", serde_json::json!(ts)),
+                ],
+            );
+        };
+        write_window("busy", 1_000);
+        // 钩子已装（HookStale 判定的安装态门）——走真实探测路径读到。
+        std::fs::write(
+            tmp.join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/usr/local/bin/imagent peer-hook --to im-agent","timeout":5,"async":true}]}]}}"#,
+        )
+        .unwrap();
+        type Snap = (Vec<WindowInfo>, Vec<WindowEvent>);
+        let log: Arc<StdMutex<Vec<Snap>>> = Arc::new(StdMutex::new(Vec::new()));
+        let cb_log = log.clone();
+        let shutdown = CancellationToken::new();
+        let interval = Duration::from_millis(100);
+        let task = tokio::spawn(run_watch(
+            WindowWatcher {
+                registry: PeerRegistry::new(registry_dir.clone()),
+                state: Arc::new(PeerState::new()),
+                settings_path: Some(tmp.join("settings.json")),
+                peer_name: "im-agent".into(),
+                tracked: HashMap::new(),
+                miss: HashMap::new(),
+                last_hook_check: Instant::now(),
+                hook_refresh: interval,
+            },
+            interval,
+            shutdown.clone(),
+            Arc::new(move |windows, events| cb_log.lock().unwrap().push((windows, events))),
+        ));
+        let count = || log.lock().unwrap().len();
+        let last = || log.lock().unwrap().last().cloned();
+        let last_events = || last().map(|(_, events)| events).unwrap_or_default();
+
+        // 基线：busy 快照（首帧建断面基线，无事件）。
+        until(|| count() >= 1).await;
+        assert_eq!(last_events(), vec![], "基线无事件");
+        // busy → idle：TurnEnd 锚点落账（apply_snapshot 的 observe_turn_end）。
+        write_window("idle", 2_000);
+        until(|| {
+            last_events()
+                .iter()
+                .any(|e| e.kind == WindowEventKind::TurnEnd)
+        })
+        .await;
+
+        // 纯时钟推进造「到期」：回拨锚点越过判定窗。此后的轮询拍里快照恒
+        // 不变、钩子翻转恒 false——唯一可能的出口是健康断面补推。
+        let before = count();
+        health::observe_turn_end(
+            "win-hs",
+            Instant::now() - health::HOOK_STALE_WINDOW - Duration::from_secs(10),
+        );
+        until(|| count() > before).await;
+        let (windows, events) = last().expect("补推帧应已记录");
+        assert_eq!(events, vec![], "健康断面补推不带事件");
+        assert_eq!(
+            windows.iter().map(|w| w.name.as_str()).collect::<Vec<_>>(),
+            ["win-hs"],
+            "补推帧携带当前窗口快照"
+        );
+        // episode 稳定：state 不再变化就不重推。
+        let settled = count();
+        tokio::time::sleep(interval * 3).await;
+        assert_eq!(count(), settled, "HookStale episode 内不重复补推");
+
+        // 锚点复位为新鲜值：判定簿无 GC / 重置 API，不留 stale 态给并发的
+        // watch_loop 用例（其静默窗断言会被「任一窗 stale 即 HookStale」踩坏）。
+        health::observe_turn_end("win-hs", Instant::now());
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("停机信号应让轮询任务退出")
+            .expect("轮询任务不 panic");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// P2-5 并发探活回归：live_entries 的签名与语义不变——死条目（socket
+    /// 文件不在 / 监听端已 drop 的陈旧文件）全滤、活条目保留、`live=true`、
+    /// startedAt 倒序。活死条目交错登记，按序回填在此钉住：回填错位会直接
+    /// 掉活窗口。
+    ///
+    /// 并发度带来的耗时差无法在单测确定性断言：unix socket connect 是同步
+    /// syscall，[`PROBE_TIMEOUT`] 的 250ms 上限只在内核 connect 挂起（backlog
+    /// 满）时生效，该形态跨平台不可稳定制造（死 socket 的 ENOENT /
+    /// ECONNREFUSED 都立即失败）——并发收口由实现形态（8 路上限）保证。
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn live_entries_probes_concurrently_and_keeps_semantics() {
+        // sock 路径取短（macOS TMPDIR 本就不短，SUN_LEN ≈104 上限）。
+        let tmp = tmp_dir("lc");
+        let registry_dir = tmp.join("r");
+        // 15 条活死交错（startedAt 锚 = 基值 + pid）；死形态一：socket 文件
+        // 不在（进程退出且清理了 socket）。
+        let mut listeners = Vec::new();
+        for pid in 1..=15u32 {
+            let sock = tmp.join(format!("{pid}.sock"));
+            if pid % 2 == 1 {
+                listeners.push(live_sock(&sock));
+                write_entry_with(&registry_dir, pid, &format!("w{pid}"), Some(&sock), &[]);
+            } else {
+                write_entry_with(
+                    &registry_dir,
+                    pid,
+                    &format!("w{pid}"),
+                    Some(&tmp.join(format!("{pid}.ab.sock"))),
+                    &[],
+                );
+            }
+        }
+        // 死形态二：socket 文件还在但监听端已 drop（connect → ECONNREFUSED）。
+        let stale_path = tmp.join("st.sock");
+        let dropped = live_sock(&stale_path);
+        write_entry_with(&registry_dir, 900, "w-stale", Some(&stale_path), &[]);
+        drop(dropped);
+
+        let live = PeerRegistry::new(registry_dir).live_entries().await;
+        let names: Vec<&str> = live.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["w15", "w13", "w11", "w9", "w7", "w5", "w3", "w1"],
+            "活条目保留、死条目全滤、startedAt 倒序"
+        );
+        assert!(live.iter().all(|e| e.live), "live 位如实");
+        drop(listeners);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

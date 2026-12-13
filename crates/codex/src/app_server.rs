@@ -550,12 +550,25 @@ fn dispatch_frame(
 #[cfg(test)]
 pub(crate) mod mock_support {
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 进程内 mock 实例序号：脚本/日志文件名唯一化用。
+    static MOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
     /// 构造 mock `codex app-server`：一个 sh 脚本按场景吐固定 JSONL，并把收到
     /// 的帧记录到日志文件（审批回执断言数据源）。返回 (脚本路径, 日志路径)。
+    ///
+    /// 脚本/日志名带进程内递增序号（`mock-{scenario}-{n}.*`）防 ETXTBSY：
+    /// 本函数是「fs::write 截断重写 + chmod 755 → spawn 执行」的写-exec 模式，
+    /// 若同名复用，T1 的 sh 子进程仍持脚本 fd 执行中时 T2 的 fs::write 同路径
+    /// 即触发 Linux ETXTBSY（os error 26）——v1.62.0 Release CI 首跑实证，
+    /// rerun 恢复。此前安全仅依赖调用方 dir 命名带 {pid} 的纪律；序号唯一化
+    /// 把「同进程并行测试写同一路径」整类竞态消除（跨进程仍由 dir 的 {pid}
+    /// 区分），调用方零改动。
     pub(crate) fn mock_script(dir: &Path, scenario: &str) -> (PathBuf, PathBuf) {
-        let script = dir.join(format!("mock-{scenario}.sh"));
-        let log = dir.join(format!("mock-{scenario}.log"));
+        let n = MOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let script = dir.join(format!("mock-{scenario}-{n}.sh"));
+        let log = dir.join(format!("mock-{scenario}-{n}.log"));
         let body = match scenario {
             // 场景 E：优雅中断（v1.37）——turn/start 后挂起等客户端
             // turn/interrupt，收到后回响应 + 吐部分正文与 interrupted 终态。

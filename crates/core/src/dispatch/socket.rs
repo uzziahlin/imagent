@@ -847,7 +847,7 @@ impl Dispatcher {
         // 明文「socket 路径同类竞态留下一批，复用同辅助函数」）：此前 spawn
         // 先于注册，/stop 在窗口期抢先 take 空表 → 真实句柄未注册 → 副轮逃逸
         // abort 跑满预算。先注册占位句柄（pending() 空转 task 的 AbortHandle）
-        // 再 spawn，spawn 后 [`rebind_delegate_run`] 原子回填真实句柄；条目已
+        // 再 spawn，spawn 后 [`super::rebind_delegate_run`] 原子回填真实句柄；条目已
         // 被 /stop 抢先 take（rid 不在表）→ 返回 true，对刚 spawn 的 task 立即
         // 补 abort——「注册后 spawn 前 /stop 到来」的语义闭环（spawn 前 abort
         // 无 target，spawn 结果由本处兜底中止，res 落 Cancelled 分支回包）。
@@ -871,7 +871,7 @@ impl Dispatcher {
             async move { api.run(&dr).await }
         });
         let stop_won =
-            rebind_delegate_run(&conv_states, &reg_conv, rid, run_task.abort_handle()).await;
+            super::rebind_delegate_run(&conv_states, &reg_conv, rid, run_task.abort_handle()).await;
         placeholder.abort(); // 占位空转 task 收尸（两条路径都不再需要它）
         if stop_won {
             run_task.abort();
@@ -1344,36 +1344,6 @@ pub(crate) fn notify_text(message: &str, source: Option<&str>) -> String {
     format!("{}{message}", crate::mcp::notify_source_prefix(source))
 }
 
-/// spawn 后把真实 abort 句柄回填进占位注册条目——[`crate::dispatch::commands`
-/// 的 `rebind_delegate_run`]（commands/misc.rs，`pub(in crate::dispatch)`）
-/// 的 socket 侧镜像副本：语义逐行一致（按 id 精确查找、原位替换、单次锁内
-/// 原子完成——/stop 的全量 take 无法穿插在「检查在表」与「回填」之间）。
-/// 条目已被 /stop 抢先 take（rid 不在表）→ 返回 true，调用方须对刚 spawn 的
-/// 副轮 task 立即补 abort（spawn 前 abort 无 target 的窗口就此关闭）。
-///
-/// 为何不复用同一符号：misc.rs 所在 `mod misc` 私有于 `commands` 子树，
-/// socket.rs（`dispatch` 直属子模块）经路径命名会撞 E0603——解法是
-/// commands/mod.rs re-export，但那超出本批只动 socket.rs 的文件范围，故
-/// 先镜像并以此注释锚定；后续把 rebind 上提到 dispatch/mod.rs（单一实现）
-/// 时，两处调用点同步收敛。
-async fn rebind_delegate_run(
-    states: &super::ConvStates,
-    conv: &str,
-    id: u64,
-    abort: tokio::task::AbortHandle,
-) -> bool {
-    super::conv_state_write(states, conv, |cs| {
-        match cs.delegate_run.iter_mut().find(|h| h.id == id) {
-            Some(h) => {
-                h.abort = abort;
-                false
-            }
-            None => true,
-        }
-    })
-    .await
-}
-
 /// 本进程的 uid（peer-uid 鉴权用）。
 #[cfg(unix)]
 #[allow(unsafe_code)] // crate 顶层 `#![deny(unsafe_code)]`，此处显式豁免
@@ -1499,97 +1469,6 @@ mod notify_tests {
 
         assert_eq!(classify_socket_kind("unknown"), SocketKind::Permission);
         assert_eq!(classify_socket_kind(""), SocketKind::Permission);
-    }
-}
-
-/// socket 侧 delegate 注册竞态闭环的窗口测试（镜像 commands/misc.rs 的
-/// `rebind_delegate_run_closes_stop_spawn_window` 形态——注册表级直测，
-/// 无需 Dispatcher + UnixStream 整套搭台）。
-#[cfg(test)]
-mod delegate_run_rebind_tests {
-    use super::*;
-
-    /// ① 正常路径：注册占位 → spawn → rebind 原子回填真实句柄（/stop 未到
-    /// 时注册条目 abort 命中真实副轮 task——/stop 中断入口语义不变）；
-    /// ② 竞态路径：/stop 在注册与 spawn 之间全量 take → rebind 判定
-    /// stop_won → 调用方对刚 spawn 的 task 立即补 abort（spawn 前 abort 无
-    /// target 的缺口由补中止关闭，副轮不得逃逸跑满预算）。
-    #[tokio::test]
-    async fn socket_rebind_delegate_run_closes_stop_spawn_window() {
-        // —— ① 正常路径（handle_delegate_socket 的注册先行形态）。
-        let states = ConvStates::default();
-        let rid = next_delegate_run_id();
-        // 占位 = pending() 空转 task 的 AbortHandle（handle_delegate_socket
-        // 注册先行形态）。
-        let placeholder = tokio::spawn(std::future::pending::<()>());
-        register_delegate_run(
-            &states,
-            "c1",
-            DelegateRunHandle {
-                id: rid,
-                abort: placeholder.abort_handle(),
-                name: "review".into(),
-                started: std::time::Instant::now(),
-            },
-        )
-        .await;
-        let real = tokio::spawn(std::future::pending::<()>());
-        let stop_won = rebind_delegate_run(&states, "c1", rid, real.abort_handle()).await;
-        assert!(!stop_won, "条目在表（/stop 未到）→ 应回填而非补中止");
-        placeholder.abort(); // handle_delegate_socket 同款收尸
-                             // 注册条目持有的句柄已指向真实 task：模拟 /stop take 后经注册表 abort。
-        let handle = {
-            let mut map = states.lock().await;
-            let cs = map.get_mut("c1").expect("注册后应有状态");
-            assert_eq!(cs.delegate_run.len(), 1, "回填为原位替换，不重复注册");
-            let h = std::mem::take(&mut cs.delegate_run);
-            h.into_iter().next().expect("条目存在")
-        };
-        assert_eq!(handle.id, rid, "回填命中同一条目（按 id 精确）");
-        handle.abort.abort();
-        let err = real
-            .await
-            .expect_err("pending 副轮 task 应被注册表 abort 取消");
-        assert!(err.is_cancelled(), "注册条目 abort 应命中回填后的真实 task");
-        // 若 rebind 未回填（仍持占位句柄），上述 abort 杀不到 real——real.await
-        // 将永挂至测试超时，故本断言即回填生效的证明。
-
-        // —— ② 竞态路径：/stop 在注册与 spawn 之间全量 take → 补中止 spawn 结果。
-        let rid2 = next_delegate_run_id();
-        let placeholder2 = tokio::spawn(std::future::pending::<()>());
-        register_delegate_run(
-            &states,
-            "c2",
-            DelegateRunHandle {
-                id: rid2,
-                abort: placeholder2.abort_handle(),
-                name: "review".into(),
-                started: std::time::Instant::now(),
-            },
-        )
-        .await;
-        // /stop（session.rs cmd_stop 同款）：全量 take + abort 占位——占位未
-        // finished → 命中 → 回执照常收录委托名。
-        let taken = {
-            let mut map = states.lock().await;
-            map.get_mut("c2")
-                .map(|cs| std::mem::take(&mut cs.delegate_run))
-        }
-        .expect("注册后应有状态");
-        assert_eq!(taken.len(), 1, "占位条目应被 /stop take");
-        assert!(
-            !taken[0].abort.is_finished(),
-            "占位未真 → /stop abort 命中（回执照常收录委托名）"
-        );
-        taken[0].abort.abort();
-        let spawned_after = tokio::spawn(std::future::pending::<()>());
-        let stop_won = rebind_delegate_run(&states, "c2", rid2, spawned_after.abort_handle()).await;
-        assert!(stop_won, "条目已被 take → rebind 判定 stop_won");
-        spawned_after.abort(); // handle_delegate_socket 的 stop_won 分支补中止
-        let err = spawned_after
-            .await
-            .expect_err("补中止应取消窗口期 spawn 的副轮 task");
-        assert!(err.is_cancelled(), "spawn 结果应被立即 abort（语义闭环）");
     }
 }
 
