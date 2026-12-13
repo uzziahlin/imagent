@@ -2,6 +2,28 @@
 
 记录 imagent 所有显著变更。格式参照 [Keep a Changelog](https://keepachangelog.com/)，版本遵循 [Semantic Versioning](https://semver.org/)。
 
+## [1.62.0] — 2026-12-13
+
+> CODE_REVIEW_v14 修复批 H（八批收官）+ 两件安全收口：platform.rs 6426 行单文件拆分为 platform/ 目录七文件（方案 A 纯移动零行为变化）+ ACP 代理族 fate-binding 落地（兑现 agent_process 既有契约，收口含空白 NO_PROXY 手写形态的半注入态残余路径）+ socket 侧委托注册竞态闭环（P2-10 遗留半边）。v14 §五 八批修复路线全部完成。
+
+### Changed（批 H：platform.rs 拆分，方案 A 纯移动）
+- **6426 行单文件按域拆为 platform/ 七文件**：mod.rs（WebPlatform + trait impl + re-export，1902 行）/ shared.rs（常量 27 + 共享类型 + 多泵共用工具，313）/ sync.rs（sync 泵 + 审批域，1267）/ workspace.rs（1229）/ history.rs（含 conv_delete 与 v1.59 字节护栏测试，790）/ media.rs（524）/ asr.rs（638）——单文件峰值 1902 行（原 6426）
+- **纯移动零行为变化**：函数/类型/常量体逐 token 不变，仅私有项机械加 pub(crate)（27 常量 + CardCache/LoggedCardIds + 20 泵函数/工具）与测试夹具跨模块 pub(crate)；**逐行对账审计**（反向剥可见性前缀后新旧行多重集对比）确认零真实代码缺失
+- **对外符号路径经 mod.rs re-export 保持不变**（client.rs/lib.rs 零改动硬约束）：SyncRequest/lock_or_recover/AsrContext/ApprovalSnapshotItem/PendingAsks
+- 五泵零 self 耦合（8-12 参注入共享 Arc，v14 §四 12）是纯移动可行的基础；tests 3713 行按域分组跟随拆入，60 个测试与拆分前基线等量全绿
+- PendingAsks 的 mod.rs re-export 使 lib.rs 文档链接由不可解析变为可解析（严格优于原状）
+
+### Fixed（ACP 代理族 fate-binding）
+- **消毒循环两阶段化**：代理族 8 键（HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY 及小写）同门同命——族内任一键值未过 `env_value_safe` 即**整族跳过并 warn**（点名族与被拒键，不落值防代理 URL 内嵌凭据泄漏），兑现 agent_process.rs:15-17 既有契约（「该 fate-binding 归调用方职责」）
+- 收口 v1.61.0 host_list_shape 形态门的残余路径：含空白 NO_PROXY 手写形态（`"127.0.0.1, localhost"`，段内禁空白被拒）此前单键跳过而 https_proxy 照注——「有代理无排除」半注入态复发机制钉死
+- 族外键（PATH/凭据等）语义逐字节不变；JSON spec 早退（P2-7 另案）未动
+- 测试 +2（整族跳过回归钉 / 全族合法注入 + AGENT_RUNTIME_ENV 代理段清单漂移钉）
+
+### Fixed（socket 侧委托注册竞态闭环，P2-10 遗留半边）
+- agent 侧 kind=delegate 路径时序对调（镜像 v1.61.0 命令路径形态）：先注册占位句柄（pending AbortHandle）再 spawn，`rebind_delegate_run` 原子回填，stop_won 则立即补中止 spawn 结果——/stop 窗口期副轮不再逃逸跑满预算（kill_on_drop 收口）
+- 测试 +1（镜像 misc.rs 竞态断言形态：正常回填后 abort 命中真实 task / 窗口期 take 后补中止）
+- 遗留收敛点：rebind_delegate_run 因宿主 mod misc 私有（E0603）以镜像副本落地（~12 行，注释锚定语义同源），上提 dispatch/mod.rs 单点收敛留下批
+
 ## [1.61.0] — 2026-12-12
 
 > CODE_REVIEW_v14 修复批 D-ACP + 批 E + 批 F 三批并行（docs/CODE_REVIEW_v14.md §五）：ACP 自动放行恒选 AllowOnce（真机探针取证，消除 /perm ask 热收紧被会话级放权穿透）+ env 消毒放行 NO_PROXY 逗号列表（修 ACP 回环 gateway 稳定 502 的生产级 bug，探针带外发现）+ webui history 合并时序归位（P1-8 用户级可见故障）+ CardView 词表前向容忍 + 批 F 观测面四件（sync 分批/委托注册竞态/排队兜底/心跳轰炸）。四文件面零重叠并行交付。

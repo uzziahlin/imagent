@@ -80,6 +80,23 @@ const GENERIC_NAME: &str = "acp";
 /// 默认 spawn 的 agent 命令（PATH 可见的 `claude-agent-acp`）。
 const DEFAULT_AGENT_CMD: &str = "claude-agent-acp";
 
+/// 代理族键（HTTP_PROXY…NO_PROXY 及小写共 8 键）：`sanitized_agent_command`
+/// 消毒时**同门同命**（[`imagent_core::agent_process::AGENT_RUNTIME_ENV`]
+/// v1.22 文档明文契约——族内任一键值未过 [`imagent_core::agent_process::env_value_safe`]
+/// 即整族跳过，杜绝「有代理无排除」半注入态把回环流量强推进代理）。清单须与
+/// AGENT_RUNTIME_ENV 的代理段一致，由测试
+/// `proxy_family_all_safe_injects_and_keys_pinned` 的漂移钉看护。
+const PROXY_FAMILY_KEYS: [&str; 8] = [
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 /// T9（v13 产品批 #1）：ACP 后端的本机存储适配——claude 特有的会话存储假设
 /// 从协议实现中隔离（crate 内部抽象，不进 core）。
 ///
@@ -399,6 +416,10 @@ impl AcpBackend {
         // + gemini 两键（本批 gemini ACP：gemini 经 agent = "acp" 泛化装配时，
         // ACP 子进程即 gemini CLI，需 Google 凭据认证）。
         let safe = imagent_core::agent_process::env_value_safe;
+        // 代理族 fate-binding 两阶段：族内键的读取与判定先收拢（单键 match
+        // 臂内无法定夺——后续族键可能翻案），出循环后统一合流命运。
+        let mut family_assignments: Vec<String> = Vec::new();
+        let mut family_rejected: Vec<&'static str> = Vec::new();
         for key in imagent_core::agent_process::AGENT_RUNTIME_ENV
             .iter()
             .copied()
@@ -417,6 +438,14 @@ impl AcpBackend {
                 "GOOGLE_API_KEY",
             ])
         {
+            if PROXY_FAMILY_KEYS.contains(&key) {
+                match std::env::var(key) {
+                    Ok(v) if safe(&v) => family_assignments.push(format!("{key}={v}")),
+                    Ok(_v) => family_rejected.push(key),
+                    Err(_) => {}
+                }
+                continue;
+            }
             match std::env::var(key) {
                 Ok(v) if safe(&v) => assignments.push(format!("{key}={v}")),
                 Ok(_v) => tracing::warn!(
@@ -426,6 +455,21 @@ impl AcpBackend {
                 ),
                 Err(_) => {}
             }
+        }
+        // 代理族命运合流：任一键被拒 → 整族跳过（已收拢的合法赋值一并撤）
+        // 并 warn 点名族与被拒者。逐键独立命运的残余风险：含空白 NO_PROXY
+        // 手写形态（如 "127.0.0.1, localhost"——host_list_shape 段内禁空白）
+        // 被拒而 https_proxy 照注 → 半注入态复发（v1.61.0 修的 ACP 回环
+        // gateway 502 同机制）。
+        if family_rejected.is_empty() {
+            assignments.extend(family_assignments);
+        } else {
+            tracing::warn!(
+                target: "claude-acp",
+                rejected = ?family_rejected,
+                "ACP env 代理族键值未过消毒，同门同命整族跳过（HTTP_PROXY/HTTPS_PROXY/\
+                 ALL_PROXY/NO_PROXY 及小写）——防「有代理无排除」半注入态"
+            );
         }
         if let Some(m) = model {
             if safe(&m) {
@@ -3155,6 +3199,103 @@ mod tests {
         for (k, v) in saved {
             std::env::set_var(k, v);
         }
+    }
+
+    /// 代理族 8 键的 env 存档与清空（返回原值供测试尾恢复——env 进程全局，
+    /// serial 用例间互斥，亦不得污染宿主机部署态）。清单直接引用生产面
+    /// [`PROXY_FAMILY_KEYS`]，测试面不再另抄一份 8 键清单。
+    fn save_and_clear_proxy_family() -> Vec<(&'static str, String)> {
+        let saved: Vec<(&'static str, String)> = PROXY_FAMILY_KEYS
+            .iter()
+            .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+            .collect();
+        for k in PROXY_FAMILY_KEYS {
+            std::env::remove_var(k);
+        }
+        saved
+    }
+
+    /// [`save_and_clear_proxy_family`] 的恢复对（先存后清，收尾原样回填）。
+    fn restore_proxy_family(saved: Vec<(&'static str, String)>) {
+        for (k, v) in saved {
+            std::env::set_var(k, v);
+        }
+    }
+
+    /// 代理族 fate-binding 回归钉（agent_process.rs AGENT_RUNTIME_ENV v1.22
+    /// 「同门同命」契约的调用侧落地）：含空白 NO_PROXY 手写形态
+    /// （`"127.0.0.1, localhost"`——host_list_shape 段内禁空白，被拒）与合法
+    /// https_proxy 并存时，**整族不注入**。修复前逐键独立命运会把
+    /// https_proxy 照注成「有代理无排除」半注入态（v1.61.0 修的 ACP 回环
+    /// gateway 502 同机制）。serial：env 进程全局，与同文件其余 env 用例互斥。
+    #[test]
+    #[serial_test::serial]
+    fn proxy_family_binding_rejects_partial_family() {
+        std::env::remove_var("IMAGENT_ACP_COMMAND");
+        let saved = save_and_clear_proxy_family();
+        std::env::set_var("NO_PROXY", "127.0.0.1, localhost");
+        std::env::set_var("https_proxy", "http://127.0.0.1:8118");
+
+        let cmd = AcpBackend::new().sanitized_agent_command(None);
+
+        // 整族跳过：8 键赋值段一律不出现（被拒的 NO_PROXY 与同门的
+        // https_proxy 均不得漏网）。
+        for k in PROXY_FAMILY_KEYS {
+            let needle = format!("{k}=");
+            assert!(!cmd.contains(&needle), "代理族键 {k} 应被整族跳过: {cmd}");
+        }
+        // fate-binding 不牵连族外键：PATH 照注、env -i 前导不变。
+        assert!(cmd.starts_with("/usr/bin/env -i "), "{cmd}");
+        assert!(cmd.contains("PATH="), "{cmd}");
+
+        restore_proxy_family(saved);
+    }
+
+    /// fate-binding 对照面：全族 8 键合法 → 全族注入（不误伤）；附带清单
+    /// 漂移钉——AGENT_RUNTIME_ENV 的代理键须恰为 [`PROXY_FAMILY_KEYS`]
+    /// （agent_process.rs 常量区增删代理键时本测试红，提醒同步本文件）。
+    #[test]
+    #[serial_test::serial]
+    fn proxy_family_all_safe_injects_and_keys_pinned() {
+        std::env::remove_var("IMAGENT_ACP_COMMAND");
+        let saved = save_and_clear_proxy_family();
+        // 小写代理走同一族清单（同门同命对大小写键一视同仁）；NO_PROXY 为
+        // v1.61.0 放行的逗号 host 列表形态。
+        std::env::set_var("HTTP_PROXY", "http://proxy.local:8080");
+        std::env::set_var("HTTPS_PROXY", "http://proxy.local:8443");
+        std::env::set_var("ALL_PROXY", "socks5://proxy.local:1080");
+        std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
+        std::env::set_var("http_proxy", "http://proxy.local:8080");
+        std::env::set_var("https_proxy", "http://proxy.local:8443");
+        std::env::set_var("all_proxy", "socks5://proxy.local:1080");
+        std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
+
+        let cmd = AcpBackend::new().sanitized_agent_command(None);
+        assert!(cmd.contains("HTTP_PROXY=http://proxy.local:8080"), "{cmd}");
+        assert!(cmd.contains("HTTPS_PROXY=http://proxy.local:8443"), "{cmd}");
+        assert!(cmd.contains("ALL_PROXY=socks5://proxy.local:1080"), "{cmd}");
+        assert!(cmd.contains("NO_PROXY=127.0.0.1,localhost,::1"), "{cmd}");
+        assert!(cmd.contains("http_proxy=http://proxy.local:8080"), "{cmd}");
+        assert!(cmd.contains("https_proxy=http://proxy.local:8443"), "{cmd}");
+        assert!(cmd.contains("all_proxy=socks5://proxy.local:1080"), "{cmd}");
+        assert!(cmd.contains("no_proxy=127.0.0.1,localhost,::1"), "{cmd}");
+
+        restore_proxy_family(saved);
+
+        // 清单漂移钉：AGENT_RUNTIME_ENV 中代理键（键名 case-insensitive 含
+        // "proxy"）恰为本文件代理族 8 键。
+        let mut in_list: Vec<&str> = imagent_core::agent_process::AGENT_RUNTIME_ENV
+            .iter()
+            .copied()
+            .filter(|k| k.to_ascii_lowercase().contains("proxy"))
+            .collect();
+        let mut family = PROXY_FAMILY_KEYS.to_vec();
+        in_list.sort_unstable();
+        family.sort_unstable();
+        assert_eq!(
+            in_list, family,
+            "AGENT_RUNTIME_ENV 代理段与本文件 PROXY_FAMILY_KEYS 漂移"
+        );
     }
 
     // ------------------------------------------------------------------
