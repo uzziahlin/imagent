@@ -51,11 +51,12 @@ pub use bitable::{BitableApi, BitableField};
 pub use card_session::sweep_live_cards;
 pub use config::{
     validate_workdir, Config, CotDetail, DelegateEntry, OfficialModels, PermissionMode, QuietHours,
-    ReplyMode, WebhookEntry,
+    ReplyMode, WebhookEntry, DELEGATE_REPLY_MARGIN_SECS, DELEGATE_SOCK_HARD_BUDGET_SECS,
+    DELEGATE_TIMEOUT_MAX_SECS,
 };
 pub use dedup::Dedup;
 pub use delegate::{DelegateApi, DelegateDesc, DelegateRequest};
-pub use dispatch::{Dispatcher, TaskBudgets, WebhookExposure};
+pub use dispatch::{Dispatcher, TaskBudgets, WebhookExposure, WEB_DEFAULT_CONV};
 pub use error::{CoreError, Result};
 pub use message::split_message;
 pub use metrics::Metrics;

@@ -17,6 +17,12 @@ mod peer;
 mod round;
 mod socket;
 
+// v1.63.x 单源化（缺陷 #3）：/rm 回执兜底落点常量定义在 `commands` 域（/rm
+// 命令契约的家），但 `commands` 是本模块的私有子模块，crate 根无法命名该
+// 路径（E0603）——经本行网关出树后，lib.rs re-export 到 crate 根供
+// imagent-web 直接引用（消 core/web 双址；上提先例见 [`rebind_delegate_run`]）。
+pub use commands::WEB_DEFAULT_CONV;
+
 #[cfg(test)]
 mod tests;
 

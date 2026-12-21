@@ -26,12 +26,13 @@ use imagent_core::{Backend, Config, DelegateApi, DelegateDesc, DelegateRequest, 
 /// 全局并发闸：同时在飞的副轮上限（等待期间不影响其它委托名——按先来先得）。
 const DELEGATE_MAX_CONCURRENT: usize = 4;
 
-/// v14 P2-9：命令路径排队兜底上限（秒）——与 core 的
-/// `imagent_core::config::DELEGATE_SOCK_HARD_BUDGET_SECS`（3720 = 条目预算上限
-/// 3600 + 回执余量 120，定义区含三处消费契约）**同值镜像**：core 的 config
-/// 模块对 bin 私有（lib.rs 未 re-export 该常量），无法直接引用；改动 core 该
-/// 常量必须同步改此处（单点真值仍在 config.rs 定义区）。
-const DELEGATE_QUEUE_WAIT_SECS: u64 = 3720;
+/// v14 P2-9：命令路径排队兜底上限（秒）——绑定 core 的
+/// [`imagent_core::DELEGATE_SOCK_HARD_BUDGET_SECS`]（= 条目预算上限 3600 +
+/// 回执余量 120，v14 P1-7 三常量派生，定义区含三处消费契约）。此前为本地
+/// 3720 手抄「同值镜像」（core config 模块对 bin 私有无法引用）；lib.rs
+/// re-export 三常量后改为派生常量引用——const 到 const 的编译期引用即天然
+/// 单事实源（core 侧改动直接传导此处，无需同步核对，亦无需额外断言）。
+const DELEGATE_QUEUE_WAIT_SECS: u64 = imagent_core::DELEGATE_SOCK_HARD_BUDGET_SECS;
 
 /// 副轮输出回传上限（Unicode chars）与头/尾保窗。
 const OUTPUT_MAX_CHARS: usize = 24_000;
@@ -185,9 +186,9 @@ impl DelegateApi for MainDelegateRunner {
         // ——闸位上限 4、满预算副轮在飞时第 5 条委托无限排队且零兜底（运行
         // 预算计时起点在过闸后，排队段不受任何预算约束，旧注释「预算超时兜底
         // 防永挂」并不成立——一并更正）。兜底上限 = queue_wait（build 装配自
-        // DELEGATE_QUEUE_WAIT_SECS，与 core 的 imagent_core::config::
-        // DELEGATE_SOCK_HARD_BUDGET_SECS 同值镜像——config 模块对 bin 私有无法
-        // 直接引用，见常量注释）：单轮预算 ≤3600s 且闸位 ≤4，正常排队必在此值
+        // DELEGATE_QUEUE_WAIT_SECS，引用 core 的
+        // imagent_core::DELEGATE_SOCK_HARD_BUDGET_SECS，单事实源见常量注释）：
+        // 单轮预算 ≤3600s 且闸位 ≤4，正常排队必在此值
         // 内轮到（并发释放，非串行累加）；超限属异常积压（副轮失控不释放闸
         // 位），回错误回执防永挂，超时 drop 掉的等待不占队列位。排队超时 =
         // 副轮

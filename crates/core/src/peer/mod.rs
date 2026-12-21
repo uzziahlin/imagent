@@ -2234,8 +2234,8 @@ struct HealthPushGate {
     last_pushed: Option<health::PeerChannelHealthState>,
     /// 与 `last_pushed` 不同、待节流窗放行的最新采样态。
     pending: Option<health::PeerChannelHealthState>,
-    /// 上次断面帧到达时刻（含快照帧并入的情形，见 [`Self::mark_flushed`]；
-    /// 单槽——全局单值断面无 per-key 维度）。
+    /// 上次断面帧到达时刻（含快照 / 钩子帧发出时并入的情形，见
+    /// [`Self::mark_flushed`]；单槽——全局单值断面无 per-key 维度）。
     last_push: Option<Instant>,
 }
 
@@ -2275,9 +2275,15 @@ impl HealthPushGate {
         true
     }
 
-    /// 同拍快照 / 钩子帧已发出时并入：该帧在 web 编帧时自取当拍断面段
-    /// （`peer_channel_frame_health`），pending 视为已送达（节流锚点同步
-    /// 前移，免同拍双帧）。
+    /// 快照 / 钩子帧发出时并入（调用点在帧发出后无条件调用）：该帧在 web
+    /// 编帧时恒自取当拍断面段（`peer_channel_frame_health`），pending 视为
+    /// 已送达——折叠进 `last_pushed` 并前移节流锚点，免节流窗满后对已送达
+    /// 状态再冗余补推一帧。pending 为空时 no-op（不前移锚点：未携带新断面
+    /// 信息的帧不该推迟首个 degraded 的补推）。v1.63.x 修正：调用点此前以
+    /// `health_push` 为门——而 health_push==true 时 tick 已内部折叠
+    /// pending，本方法恒为 no-op（死代码）；实际需要折叠的是 health_push
+    /// ==false 但快照 / 钩子帧已把当拍断面带给看板的情形（节流窗未满、
+    /// pending=Some），修正后无条件调用覆盖该路径。
     fn mark_flushed(&mut self, now: Instant) {
         if let Some(state) = self.pending.take() {
             self.last_pushed = Some(state);
@@ -2328,10 +2334,14 @@ async fn run_watch(
         let health_push = health_gate.tick(&health::peer_channel_health(now), now);
         if changed || !events.is_empty() || hook_flipped {
             on_windows(watcher.state.windows(), events);
-            // 快照帧在 web 编帧时自取当拍断面段——断面补推并入本帧，免同拍双帧。
-            if health_push {
-                health_gate.mark_flushed(now);
-            }
+            // 快照 / 钩子帧在 web 编帧时恒自取当拍断面段（windows 帧带
+            // peerChannelHealth 投影，见 platform 侧编帧）——帧发出即视为断面
+            // 送达：mark_flushed 折叠 pending 并前移节流锚点，免节流窗满后对
+            // 已送达状态再冗余补推一帧。与 health_push 是否为 true 无关：
+            // ==true 时 tick 已在内部折叠，mark_flushed 对空 pending 恒为
+            // no-op。「送达」与 health_push 路径同一信任模型（入队 best-effort
+            // 即算发出，丢帧由 SPA 重连的 windows_query / sync 重发兜底）。
+            health_gate.mark_flushed(now);
         } else if health_push {
             on_windows(watcher.state.windows(), vec![]);
         }
@@ -4613,6 +4623,63 @@ mod tests {
                 t + Duration::from_secs(45)
             ),
             "episode 持续：零补推"
+        );
+    }
+
+    /// P2-4 mark_flushed 修正钉（v1.63.x）：节流窗内状态变化（tick 因窗未满
+    /// 返回 false、pending=Some）时快照帧并入发出——发出后 mark_flushed 折叠
+    /// pending，窗满首拍零补推（修正前调用点以 health_push 为门，该路径不
+    /// 折叠，窗满后对已送达状态冗余补推一帧）；pending 为空的 mark_flushed
+    /// （无新断面信息的快照帧）不前移锚点，恢复态变化到窗即推。
+    #[cfg(unix)]
+    #[test]
+    fn health_gate_mark_flushed_folds_pending_and_skips_redundant_push() {
+        let t = Instant::now();
+        let mut gate = HealthPushGate::default();
+        assert!(!gate.tick(&hstate(health::PeerChannelHealthState::Ok), t));
+        // 首变化（节流槽空）立即推。
+        assert!(gate.tick(
+            &hstate(health::PeerChannelHealthState::HookStale),
+            t + Duration::from_secs(3)
+        ));
+        // 30s 窗内形状断链：tick 返回 false（延后），pending=Some——此拍快照
+        // 恰有窗口变化，run_watch 发出快照帧（自取当拍断面段）后 mark_flushed
+        // 折叠。
+        assert!(!gate.tick(
+            &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+            t + Duration::from_secs(10)
+        ));
+        gate.mark_flushed(t + Duration::from_secs(12));
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+                t + Duration::from_secs(15)
+            ),
+            "已并入快照帧送达：episode 稳定不推"
+        );
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::RegistryParseDegraded),
+                t + Duration::from_secs(43)
+            ),
+            "窗满首拍零补推（pending 已随快照帧折叠；修正前此拍冗余补推）"
+        );
+        // 无新断面信息的快照帧（pending=None）：mark_flushed 为 no-op，不前移
+        // 锚点——恢复（回到已送达 ok）的变化在窗满（t+12 +30s）后首拍即推。
+        gate.mark_flushed(t + Duration::from_secs(44));
+        assert!(
+            gate.tick(
+                &hstate(health::PeerChannelHealthState::Ok),
+                t + Duration::from_secs(46)
+            ),
+            "恢复帧按未前移的锚点（t+12）窗满即推"
+        );
+        assert!(
+            !gate.tick(
+                &hstate(health::PeerChannelHealthState::Ok),
+                t + Duration::from_secs(49)
+            ),
+            "episode 稳定不重推"
         );
     }
 

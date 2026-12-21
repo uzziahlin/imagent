@@ -83,11 +83,16 @@ pub(crate) const ASR_UNCONFIGURED_CODE: &str = "asr_unconfigured";
 pub(crate) const CONV_BUSY_CODE: &str = "conv_busy";
 /// v1.41.3 会话删除错误帧 code：网关侧落库失败（sessions / outbound_log）。
 pub(crate) const CONV_DELETE_FAILED_CODE: &str = "conv_delete_failed";
-/// v1.41.3 会话删除回执落点（SPA 常驻会话，web-ui 协议头注 DEFAULT_CONV 同源
-/// 硬编码）：conv_delete 帧不带发起者信息，回执落回被删会话会被 SPA 的 text
-/// 帧处理复活成幽灵条目——恒落 web:default 兜底（/rm 命令侧有发起者信息，
-/// 回执规则见 dispatch cmd_rm，两侧同一常量语义）。
-pub(crate) const WEB_DEFAULT_CONV: &str = "web:default";
+/// v1.41.3 会话删除回执落点（conv_delete / /rm 回执恒落 SPA 驾驶舱常驻会话：
+/// 回执落回被删会话会被 SPA 的 text 帧处理复活成幽灵条目；网关侧语义见
+/// history.rs `handle_conv_delete`，core 侧定义区与 /rm 规则见 dispatch
+/// cmd_rm）。v1.63.x 单源化（缺陷 #3）：原为本地手抄 `"web:default"`（与
+/// core dispatch::commands 双址同字面量、无漂移钉），改为 re-export core
+/// 常量——crate 内符号路径与消费方导入（`super::shared::WEB_DEFAULT_CONV`）
+/// 不变，双址漂移编译期即不可能（单一事实源）；`web:default` 字面量本身是
+/// web-ui 协议头 DEFAULT_CONV 的外部契约（SPA 硬编码，core 无法引用），由
+/// 钉测试 `web_default_conv_matches_core` 看护。
+pub(crate) use imagent_core::WEB_DEFAULT_CONV;
 
 /// v1.41.3 活跃轮探测回调（main 装配处后填——平台构造早于 dispatcher，经
 /// [`WebPlatform::set_round_probe`] 注入槽位；闭包持 `Dispatcher::round_active`）。
@@ -309,5 +314,15 @@ mod tests {
         );
         assert!(ids.register("web:a", "fresh"));
         assert!(!ids.register("web:a", "fresh"));
+    }
+
+    /// v1.63.x 漂移钉（缺陷 #3）：WEB_DEFAULT_CONV 已单源化——本模块 re-export
+    /// core 常量（编译期同一事实源，core/web 双址漂移编译期即不可能，无需跨
+    /// crate 值比对）。测试保留为协议字面量钉：`web:default` 是 web-ui 协议头
+    /// DEFAULT_CONV 的外部契约（SPA 硬编码，core 无法引用），core 侧改值必须
+    /// 同步核对 SPA 协议头与本断言。
+    #[test]
+    fn web_default_conv_matches_core() {
+        assert_eq!(WEB_DEFAULT_CONV, "web:default");
     }
 }

@@ -40,7 +40,11 @@ pub(super) use session::wait_round_finish;
 /// 删会话会被 SPA 的 text 帧处理复活成幽灵条目，删除语义即失效。硬编码与
 /// SPA 常量对齐（网关 web_default_session 可配，但 SPA 侧栏兜底会话恒为
 /// web:default，回执以 SPA 可渲染为准）。
-pub(super) const WEB_DEFAULT_CONV: &str = "web:default";
+/// v1.63.x 单源化（缺陷 #3）：本常量是唯一事实源，经 lib.rs re-export 到
+/// crate 根（`imagent_core::WEB_DEFAULT_CONV`），imagent-web 侧此前的手抄
+/// 本地副本改为直接引用——core/web 双址漂移编译期即不可能；SPA 协议头
+/// DEFAULT_CONV 是外部契约（web 侧钉测试看护字面量）。
+pub const WEB_DEFAULT_CONV: &str = "web:default";
 
 /// v1.41.3 会话删除的「进行中」错误码（web 网关 error 帧契约字面量，SPA
 /// ERROR_HINTS 按码渲染 toast；网关侧 conv_delete 泵同码——字面量在
